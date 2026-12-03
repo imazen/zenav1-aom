@@ -854,7 +854,7 @@ pub fn dump_trellis_calls() {
         .clone();
     let Some(counts) = counts else { return };
     let mut rows: Vec<_> = counts.into_iter().collect();
-    rows.sort_by(|a, b| b.1.cmp(&a.1));
+    rows.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
     for (site, count) in rows {
         aom_dsp::trace_out!("TRELLIS_CALLS {count:>10} {site}");
     }
