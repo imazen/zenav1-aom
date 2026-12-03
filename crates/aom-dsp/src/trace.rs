@@ -31,7 +31,7 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 /// A trace kind. Each maps to one documented `AOM_*` environment name
 /// ([`Trace::env_name`]) and to the identically gated print in the C oracle.
@@ -281,7 +281,8 @@ static FOCUS: [AtomicU64; 3] = [
     AtomicU64::new(FOCUS_NONE),
 ];
 static HDR_DUMP: RwLock<Option<std::path::PathBuf>> = RwLock::new(None);
-static SINK: RwLock<Option<Sink>> = RwLock::new(None);
+type SharedSink = Arc<dyn Fn(&str) + Send + Sync>;
+static SINK: RwLock<Option<SharedSink>> = RwLock::new(None);
 /// Set by the first [`install`] / [`clear`] (or the lazy env seed) so a later
 /// query never re-seeds over an explicit configuration.
 static INSTALLED: OnceLock<()> = OnceLock::new();
@@ -289,13 +290,23 @@ static INSTALLED: OnceLock<()> = OnceLock::new();
 /// Install `cfg` for the whole process, replacing whatever was there.
 pub fn install(cfg: TraceConfig) {
     let _ = INSTALLED.set(());
+    apply_config(cfg);
+}
+
+fn apply_config(cfg: TraceConfig) {
     for (slot, n) in FOCUS.iter().zip(cfg.focus) {
         slot.store(pack_node(n), Relaxed);
     }
-    *HDR_DUMP.write().unwrap_or_else(|e| e.into_inner()) = cfg.hdr_dump;
-    *SINK.write().unwrap_or_else(|e| e.into_inner()) = cfg.sink;
+    *HDR_DUMP.write().unwrap_or_else(PoisonError::into_inner) = cfg.hdr_dump;
+    let sink = cfg.sink.map(Arc::from);
+    let previous = std::mem::replace(
+        &mut *SINK.write().unwrap_or_else(PoisonError::into_inner),
+        sink,
+    );
     // Flags last: a site that sees the bit also sees the focus/sink it needs.
     FLAGS.store(cfg.flags, Relaxed);
+    // Dropping a caller-owned capture can unwind or invoke the trace API.
+    drop(previous);
 }
 
 /// Disable everything and restore the stderr sink.
@@ -317,15 +328,7 @@ fn seed_if_needed() {
         // pre-2026-09-24 behaviour for the in-tree harness without making the
         // published crates read the environment.
         if INSTALLED.get().is_none() {
-            INSTALLED.get_or_init(|| {
-                let cfg = TraceConfig::from_env();
-                for (slot, n) in FOCUS.iter().zip(cfg.focus) {
-                    slot.store(pack_node(n), Relaxed);
-                }
-                *HDR_DUMP.write().unwrap_or_else(|e| e.into_inner()) = cfg.hdr_dump;
-                *SINK.write().unwrap_or_else(|e| e.into_inner()) = cfg.sink;
-                FLAGS.store(cfg.flags, Relaxed);
-            });
+            INSTALLED.get_or_init(|| apply_config(TraceConfig::from_env()));
         }
     }
 }
@@ -347,14 +350,17 @@ pub fn focus(f: Focus) -> Option<(i32, i32)> {
 /// The header-dump path, if one is installed.
 pub fn hdr_dump_path() -> Option<std::path::PathBuf> {
     seed_if_needed();
-    HDR_DUMP.read().unwrap_or_else(|e| e.into_inner()).clone()
+    HDR_DUMP
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
 }
 
 /// Deliver one line to the installed sink (stderr when none). Sites reach this
 /// through [`trace_out!`](crate::trace_out); it is only ever called on an enabled path.
 pub fn emit(args: fmt::Arguments<'_>) {
-    let guard = SINK.read().unwrap_or_else(|e| e.into_inner());
-    match guard.as_ref() {
+    let sink = SINK.read().unwrap_or_else(PoisonError::into_inner).clone();
+    match sink {
         Some(sink) => sink(&args.to_string()),
         None => eprintln!("{args}"),
     }
@@ -416,6 +422,25 @@ mod tests {
         clear();
         assert!(!enabled(Trace::Pack));
         assert_eq!(focus(Focus::Tx), None);
+
+        struct PanicsOnDrop;
+        impl Drop for PanicsOnDrop {
+            fn drop(&mut self) {
+                panic!("sink capture panicked on drop");
+            }
+        }
+        let capture = PanicsOnDrop;
+        install(
+            TraceConfig::new()
+                .with(Trace::Pack)
+                .with_sink(Box::new(move |_| {
+                    let _capture = &capture;
+                })),
+        );
+        let unwind = std::panic::catch_unwind(clear);
+        assert!(unwind.is_err());
+        assert!(!SINK.is_poisoned());
+        assert!(!enabled(Trace::Pack));
     }
 
     #[test]

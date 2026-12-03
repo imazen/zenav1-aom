@@ -181,13 +181,19 @@ fn measure(cell: &EncodeCell) -> (Verdict, i64, String, u64) {
     let sink = std::sync::Arc::clone(&msg);
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        *sink.lock().unwrap() = info.to_string().lines().last().unwrap_or("").to_string();
+        *sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            info.to_string().lines().last().unwrap_or("").to_string();
     }));
     reset_multi_txb_leaf_counts();
     let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cell.port_encode(&c_tu)));
     std::panic::set_hook(hook);
     let multi_txb: u64 = multi_txb_leaf_counts().iter().sum();
-    let note = msg.lock().unwrap().clone();
+    let note = msg
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     match got {
         Ok(p) if p == real => (Verdict::Match, 0, String::new(), multi_txb),
         Ok(p) => (

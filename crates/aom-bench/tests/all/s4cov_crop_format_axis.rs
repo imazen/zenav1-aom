@@ -193,7 +193,10 @@ fn measure(cell: &EncodeCell, ctrls: &[(i32, i32)], tag: &str) -> (Row, Vec<u8>)
     let sink = std::sync::Arc::clone(&msg);
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        *sink.lock().unwrap() = info.to_string().lines().last().unwrap_or("").to_string();
+        *sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            info.to_string().lines().last().unwrap_or("").to_string();
     }));
     let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         cell.port_encode_with(&c_tu, &ToggleKnobs::default())
@@ -206,7 +209,13 @@ fn measure(cell: &EncodeCell, ctrls: &[(i32, i32)], tag: &str) -> (Row, Vec<u8>)
             p.len() as i64 - real.len() as i64,
             String::new(),
         ),
-        Err(_) => (Verdict::Panic, 0, msg.lock().unwrap().clone()),
+        Err(_) => (
+            Verdict::Panic,
+            0,
+            msg.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        ),
     };
     let row = Row {
         tag: tag.to_string(),
