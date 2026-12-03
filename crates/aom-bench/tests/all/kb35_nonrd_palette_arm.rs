@@ -239,7 +239,10 @@ fn measure(
     let sink = std::sync::Arc::clone(&msg);
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        *sink.lock().unwrap() = info.to_string().lines().last().unwrap_or("").to_string();
+        *sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            info.to_string().lines().last().unwrap_or("").to_string();
     }));
     reset_palette_gate_reach();
     let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -247,7 +250,10 @@ fn measure(
     }));
     std::panic::set_hook(hook);
     let reach = palette_gate_reach();
-    let note = msg.lock().unwrap().clone();
+    let note = msg
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     match got {
         Ok(p) if p == real => (Verdict::Match, 0, String::new(), reach),
         Ok(p) => (

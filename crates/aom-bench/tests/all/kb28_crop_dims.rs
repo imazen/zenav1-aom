@@ -381,7 +381,9 @@ fn measure(cell: &EncodeCell) -> (Verdict, i64, String) {
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let s = info.to_string();
-        *sink.lock().unwrap() = s
+        *sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = s
             .lines()
             .find(|l| l.contains("assertion") || l.contains("not implemented"))
             .unwrap_or_else(|| s.lines().last().unwrap_or(""))
@@ -398,7 +400,15 @@ fn measure(cell: &EncodeCell) -> (Verdict, i64, String) {
             p.len() as i64 - real.len() as i64,
             String::new(),
         ),
-        Err(_) => (Verdict::Panic, 0, format!("PANIC: {}", msg.lock().unwrap())),
+        Err(_) => (
+            Verdict::Panic,
+            0,
+            format!(
+                "PANIC: {}",
+                msg.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            ),
+        ),
     }
 }
 

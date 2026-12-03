@@ -848,12 +848,15 @@ pub struct XformQuantOptSummary {
 /// Temporary instrumentation: dump per-call-site trellis counters when
 /// `AOM_TRELLIS_CALLS` is set.
 pub fn dump_trellis_calls() {
-    if let Some(m) = TRELLIS_CALLS.lock().unwrap().as_ref() {
-        let mut v: Vec<_> = m.iter().collect();
-        v.sort_by(|a, b| b.1.cmp(a.1));
-        for (k, n) in v {
-            aom_dsp::trace_out!("TRELLIS_CALLS {n:>10} {k}");
-        }
+    let counts = TRELLIS_CALLS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let Some(counts) = counts else { return };
+    let mut rows: Vec<_> = counts.into_iter().collect();
+    rows.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    for (site, count) in rows {
+        aom_dsp::trace_out!("TRELLIS_CALLS {count:>10} {site}");
     }
 }
 
@@ -887,13 +890,17 @@ pub fn xform_quant_optimize_split_into(
 
     if aom_dsp::trace_on!(aom_dsp::trace::Trace::TrellisCalls) {
         let loc = std::panic::Location::caller();
-        let mut g = TRELLIS_CALLS.lock().unwrap();
+        let site = format!("{}:{}", loc.file(), loc.line());
+        let trellis_site = (eob != 0).then(|| format!("{site} TRELLIS"));
+        let mut g = TRELLIS_CALLS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let m = g.get_or_insert_with(std::collections::HashMap::new);
-        let key = format!("{}:{}", loc.file(), loc.line());
-        *m.entry(key).or_insert(0) += 1;
-        if eob != 0 {
-            let key = format!("{}:{} TRELLIS", loc.file(), loc.line());
-            *m.entry(key).or_insert(0) += 1;
+        let total = m.entry(site).or_insert(0);
+        *total = total.saturating_add(1);
+        if let Some(site) = trellis_site {
+            let trellis = m.entry(site).or_insert(0);
+            *trellis = trellis.saturating_add(1);
         }
     }
 
