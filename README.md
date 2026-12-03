@@ -1,4 +1,16 @@
-# zenav1-aom [![CI](https://img.shields.io/github/actions/workflow/status/imazen/zenav1-aom/ci.yml?style=flat-square&label=CI)](https://github.com/imazen/zenav1-aom/actions/workflows/ci.yml) [![crates.io](https://img.shields.io/crates/v/zenav1-aom?style=flat-square)](https://crates.io/crates/zenav1-aom) [![lib.rs](https://img.shields.io/crates/v/zenav1-aom?style=flat-square&label=lib.rs&color=blue)](https://lib.rs/crates/zenav1-aom) [![docs.rs](https://img.shields.io/docsrs/zenav1-aom?style=flat-square)](https://docs.rs/zenav1-aom) [![license](https://img.shields.io/crates/l/zenav1-aom?style=flat-square)](#license)
+# <img src="https://raw.githubusercontent.com/imazen/zenav1-aom/main/assets/icon.svg" width="32" height="32" align="absmiddle" alt=""> zenav1-aom
+
+<!-- crates.io:skip-start -->
+[![CI](https://img.shields.io/github/actions/workflow/status/imazen/zenav1-aom/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/imazen/zenav1-aom/actions/workflows/ci.yml)
+<!-- crates.io:skip-end -->
+
+<a href="#license--support">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://www.imazen.io/badges/zenav1-aom-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://www.imazen.io/badges/zenav1-aom-light.svg">
+    <img alt="Imazen Support zenav1-aom spec plate" src="https://www.imazen.io/badges/zenav1-aom.svg">
+  </picture>
+</a>
 
 Pure-Rust, bit-exact reimplementation of [libaom](https://aomedia.googlesource.com/aom)
 (the Alliance for Open Media AV1 reference codec), built module-by-module behind
@@ -259,9 +271,8 @@ pre-check while iterating; `just bench-gate3` is the port-vs-C paired benchmark.
 conventions themselves are in [`CONTRIBUTING.md`](CONTRIBUTING.md); the long-form
 loops in [`docs/ITERATION_PLAYBOOK.md`](docs/ITERATION_PLAYBOOK.md).
 
-## License
-
-Dual-licensed: [AGPL-3.0](LICENSE-AGPL3) or [commercial](LICENSE-COMMERCIAL).
+## License & Support
+Dual-licensed: [AGPL-3.0](https://github.com/imazen/zenav1-aom/blob/main/LICENSE-AGPL3) or [commercial](https://github.com/imazen/zenav1-aom/blob/main/LICENSE-COMMERCIAL).
 
 I've maintained and developed open-source image server software — and the 40+
 library ecosystem it depends on — full-time since 2011. Fifteen years of
@@ -282,7 +293,7 @@ Support sustainable and secure software; swap patch tuesday for patch leap-year.
   [Pricing & 60-day free trial →](https://www.imazen.io/pricing)
 - **AGPL v3** — Free and open. Share your source if you distribute.
 
-See [LICENSE-COMMERCIAL](LICENSE-COMMERCIAL) for details.
+See [LICENSE-COMMERCIAL](https://github.com/imazen/zenav1-aom/blob/main/LICENSE-COMMERCIAL) for details.
 
 Upstream C code from [libaom](https://aomedia.googlesource.com/aom) is
 BSD-2-Clause with the Alliance for Open Media Patent License 1.0 — see
@@ -297,3 +308,81 @@ engineered code — this port stands entirely on that foundation.
 If someone covers Imazen's 2026 AI + server costs, we'll release this port
 under MIT — or under the original upstream license (BSD-2-Clause + AOM
 Patent License 1.0). Contact support@imazen.io.
+
+## Part of the Imazen Ecosystem
+
+| | |
+|:--|:--|
+| **Codecs** ¹ | [zenjpeg] · [zenpng] · [zenwebp] · [zengif] · [zenavif] · [zenjxl] · [zenjxl-decoder] · [jxl-encoder] · [zenbitmaps] · [zentiff] · [ultrahdr] |
+| Internals & compression | [rav1d-safe] · [zenavif-parse] · [zenavif-serialize] · [zenav1-svt] · **zenav1-aom** · [zenflate] · [zenzstd] · [zenhash] |
+| Processing & color | [zenresize] · [zenquant] · [zenblend] · [zenfilters] · [zensally] · [zentone] · [zenpixels] · [zenpixels-convert] · [linear-srgb] · [garb] · [zenyuv] · [lcms] |
+| Pipeline, metrics & ML | [zenpipe] · [zencodec] · [zencodecs] · [zenlayout] · [zennode] · [zenwasm] · [zensim] · [zensim-regress] · [fast-ssim2] · [butteraugli] · [zenanalyze] · [zenpredict] · [zenpicker] · [zenanalyze-api] · [imazen-26] |
+| Rust foundations | [archmage] · [magetypes] · [magemath] · [enough] · [how-far] · [how-far-really] · [whereat] · [zenbench] · [winarm-cpufeatures] · [cargo-copter] · [cargo-read] |
+| Products & catalog | [Imageflow] ([.NET][imageflow-dotnet] · [Node][imageflow-node] · [Go][imageflow-go]) · [Imageflow Server] · [ImageResizer] (C#) · [All 80+ crates & support tiers](https://www.imazen.io/open-source) · [All Products Pack](https://www.imazen.io/pricing) |
+
+<sub>¹ 100% safe, pure-Rust codecs</sub>
+
+[Imazen Open Source](https://www.imazen.io/open-source) · [All Products Pack ($1+)](https://www.imazen.io/pricing) · [@imazen](https://github.com/imazen) · [@lilith](https://github.com/lilith) · [lib.rs/~lilith](https://lib.rs/~lilith)
+
+[zenjpeg]: https://github.com/imazen/zenjpeg
+[zenpng]: https://github.com/imazen/zenpng
+[zenwebp]: https://github.com/imazen/zenwebp
+[zengif]: https://github.com/imazen/zengif
+[zenavif]: https://github.com/imazen/zenavif
+[zenjxl]: https://github.com/imazen/zenjxl
+[zenjxl-decoder]: https://github.com/imazen/zenjxl-decoder
+[jxl-encoder]: https://github.com/imazen/jxl-encoder
+[zenbitmaps]: https://github.com/imazen/zenbitmaps
+[zentiff]: https://github.com/imazen/zenextras
+[ultrahdr]: https://github.com/imazen/ultrahdr
+[rav1d-safe]: https://github.com/imazen/rav1d-safe
+[zenavif-parse]: https://github.com/imazen/zenavif
+[zenavif-serialize]: https://github.com/imazen/zenavif
+[zenav1-svt]: https://github.com/imazen/zenav1-svt
+[zenflate]: https://github.com/imazen/zenflate
+[zenzstd]: https://github.com/imazen/zenzstd
+[zenhash]: https://github.com/imazen/zenhash
+[zenresize]: https://github.com/imazen/zenresize
+[zenquant]: https://github.com/imazen/zenquant
+[zenblend]: https://github.com/imazen/zenblend
+[zenfilters]: https://github.com/imazen/zenpipe
+[zensally]: https://github.com/imazen/zensally
+[zentone]: https://github.com/imazen/zentone
+[zenpixels]: https://github.com/imazen/zenpixels
+[zenpixels-convert]: https://github.com/imazen/zenpixels
+[linear-srgb]: https://github.com/imazen/linear-srgb
+[garb]: https://github.com/imazen/garb
+[zenyuv]: https://github.com/imazen/zenjpeg
+[lcms]: https://github.com/imazen/lcms
+[zenpipe]: https://github.com/imazen/zenpipe
+[zencodec]: https://github.com/imazen/zencodec
+[zencodecs]: https://github.com/imazen/zenpipe
+[zenlayout]: https://github.com/imazen/zenpipe
+[zennode]: https://github.com/imazen/zennode
+[zenwasm]: https://github.com/imazen/zenwasm
+[zensim]: https://github.com/imazen/zensim
+[zensim-regress]: https://github.com/imazen/zensim
+[fast-ssim2]: https://github.com/imazen/fast-ssim2
+[butteraugli]: https://github.com/imazen/butteraugli
+[zenanalyze]: https://github.com/imazen/zenanalyze
+[zenpredict]: https://github.com/imazen/zenanalyze
+[zenpicker]: https://github.com/imazen/zenanalyze
+[zenanalyze-api]: https://github.com/imazen/zenanalyze
+[imazen-26]: https://github.com/imazen/imazen-26
+[archmage]: https://github.com/imazen/archmage
+[magetypes]: https://github.com/imazen/archmage
+[magemath]: https://github.com/imazen/archmage
+[enough]: https://github.com/imazen/enough
+[how-far]: https://github.com/imazen/how-far
+[how-far-really]: https://github.com/imazen/how-far
+[whereat]: https://github.com/lilith/whereat
+[zenbench]: https://github.com/imazen/zenbench
+[winarm-cpufeatures]: https://github.com/imazen/winarm-cpufeatures
+[cargo-copter]: https://github.com/imazen/cargo-copter
+[cargo-read]: https://github.com/imazen/cargo-read
+[Imageflow]: https://github.com/imazen/imageflow
+[Imageflow Server]: https://github.com/imazen/imageflow-dotnet-server
+[ImageResizer]: https://github.com/imazen/resizer
+[imageflow-dotnet]: https://github.com/imazen/imageflow-dotnet
+[imageflow-node]: https://github.com/imazen/imageflow-node
+[imageflow-go]: https://github.com/imazen/imageflow-go
