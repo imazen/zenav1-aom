@@ -21,7 +21,7 @@ publish = false
 zenav1-aom-dsp = { path = "../aom-dsp", features = ["__internals"] }
 
 [dev-dependencies]
-zenbench = "0.1.9"
+zenbench = "0.1.12"
 archmage = { version = "0.9.33", features = ["testable_dispatch"] }
 
 [[bench]]
