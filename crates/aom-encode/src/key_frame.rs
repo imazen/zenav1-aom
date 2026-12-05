@@ -1173,11 +1173,11 @@ impl KeyFrameConfig {
     }
 }
 
-/// Source planes for [`encode_key_frame`]: tightly packed `u16` samples in the
-/// `bit_depth`-bit range (8-bit sources carry 8-bit values), `y.len() == w*h`
-/// and, when not monochrome, `u.len() == v.len() == cw*ch`. Same convention as
-/// `aom_sys_ref::ref_encode_av1_kf`, so a caller can hand the identical buffers
-/// to both sides of a differential.
+/// Borrowed Y, U and V planes containing right-aligned u16 codes.
+///
+/// [`Self::new`] expects tight rows. Use [`Self::with_strides`] for padded or
+/// cropped rows. The encoder reads only active samples and validates their
+/// range against the configured bit depth.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct KeyFramePlanes<'a> {
@@ -1187,14 +1187,100 @@ pub struct KeyFramePlanes<'a> {
     pub u: &'a [u16],
     /// Cr (empty when monochrome).
     pub v: &'a [u16],
+    strides: Option<[usize; 3]>,
 }
 
 impl<'a> KeyFramePlanes<'a> {
     /// Tightly packed `y`/`u`/`v` slices; pass `&[]` for `u` and `v` on a
     /// monochrome encode.
     pub const fn new(y: &'a [u16], u: &'a [u16], v: &'a [u16]) -> Self {
-        KeyFramePlanes { y, u, v }
+        KeyFramePlanes {
+            y,
+            u,
+            v,
+            strides: None,
+        }
     }
+
+    /// Borrow planes with independent row strides in samples, ordered Y, U, V.
+    /// Each slice must cover its last active sample. Chroma is empty for monochrome.
+    pub const fn with_strides(mut self, strides: [usize; 3]) -> Self {
+        self.strides = Some(strides);
+        self
+    }
+
+    pub(crate) const fn has_strides(self) -> bool {
+        self.strides.is_some()
+    }
+
+    pub(crate) fn layout(self, cfg: &KeyFrameConfig) -> [(&'a [u16], usize, usize, usize); 3] {
+        let (cw, ch) = cfg.chroma_dims();
+        let [sy, su, sv] = self.strides.unwrap_or([cfg.width, cw, cw]);
+        [
+            (self.y, cfg.width, cfg.height, sy),
+            (self.u, cw, ch, su),
+            (self.v, cw, ch, sv),
+        ]
+    }
+
+    pub(crate) fn packed(
+        self,
+        cfg: &KeyFrameConfig,
+        opts: &EncodeConfig<'_>,
+        native_memory: u64,
+    ) -> Result<PackedPlanes<'a>, KeyFrameError> {
+        let layout = self.layout(cfg);
+        let scratch = layout
+            .iter()
+            .filter(|(_, w, _, stride)| w != stride)
+            .map(|(_, w, h, _)| 2 * *w as u64 * *h as u64)
+            .sum::<u64>();
+        opts.check_memory(native_memory.saturating_add(scratch))?;
+        let mut packed = layout.map(|(data, _, _, _)| std::borrow::Cow::Borrowed(data));
+        for ((data, w, h, stride), plane) in layout.into_iter().zip(&mut packed) {
+            if w == 0 || stride == w {
+                continue;
+            }
+            *plane = std::borrow::Cow::Owned(copy_plane((data, w, h, stride), opts)?);
+        }
+        Ok(PackedPlanes(packed))
+    }
+}
+
+pub(crate) fn copy_plane(
+    (data, width, height, stride): (&[u16], usize, usize, usize),
+    opts: &EncodeConfig<'_>,
+) -> Result<Vec<u16>, KeyFrameError> {
+    let mut samples = reserve_samples(width, height)?;
+    for row in 0..height {
+        opts.check_stop()?;
+        samples.extend_from_slice(&data[row * stride..row * stride + width]);
+    }
+    Ok(samples)
+}
+
+pub(crate) struct PackedPlanes<'a>([std::borrow::Cow<'a, [u16]>; 3]);
+
+impl PackedPlanes<'_> {
+    pub(crate) fn as_planes(&self, cfg: &KeyFrameConfig) -> KeyFramePlanes<'_> {
+        let [y, u, v] = &self.0;
+        let (cw, ch) = cfg.chroma_dims();
+        KeyFramePlanes::new(&y[..cfg.width * cfg.height], &u[..cw * ch], &v[..cw * ch])
+    }
+}
+
+pub(crate) fn reserve_samples(width: usize, height: usize) -> Result<Vec<u16>, KeyFrameError> {
+    let bytes = width
+        .saturating_mul(height)
+        .saturating_mul(size_of::<u16>());
+    let mut samples = Vec::new();
+    let count = width
+        .checked_mul(height)
+        .ok_or(KeyFrameError::AllocFailed { bytes })?;
+    samples
+        .try_reserve_exact(count)
+        .map_err(|_| KeyFrameError::AllocFailed { bytes })?;
+    Ok(samples)
 }
 
 /// Why [`encode_key_frame`] refused. Every variant is a configuration this
@@ -1210,6 +1296,15 @@ pub enum KeyFrameError {
         expected: usize,
         /// What was handed in.
         got: usize,
+    },
+    /// A plane's row stride is smaller than its active width.
+    PlaneStride {
+        /// 0 = Y, 1 = U, 2 = V.
+        plane: usize,
+        /// Active width in samples.
+        width: usize,
+        /// Row stride in samples.
+        stride: usize,
     },
     /// A config field is outside this shell's gated envelope. Carries the
     /// field name and the reason.
@@ -1283,7 +1378,9 @@ impl KeyFrameError {
     /// added here.
     pub fn category(&self) -> &'static str {
         match self {
-            KeyFrameError::PlaneSize { .. } | KeyFrameError::SampleRange { .. } => "invalid-input",
+            KeyFrameError::PlaneSize { .. }
+            | KeyFrameError::PlaneStride { .. }
+            | KeyFrameError::SampleRange { .. } => "invalid-input",
             KeyFrameError::Unsupported(_) => "unsupported",
             KeyFrameError::LimitExceeded { .. } => "limit-exceeded",
             KeyFrameError::AllocFailed { .. } => "alloc-failed",
@@ -1304,6 +1401,7 @@ impl KeyFrameError {
     pub fn is_transient(&self) -> bool {
         match self {
             KeyFrameError::PlaneSize { .. }
+            | KeyFrameError::PlaneStride { .. }
             | KeyFrameError::SampleRange { .. }
             | KeyFrameError::Unsupported(_)
             | KeyFrameError::LimitExceeded { .. }
@@ -1325,6 +1423,11 @@ impl core::fmt::Display for KeyFrameError {
                 expected,
                 got,
             } => write!(f, "plane {plane}: expected {expected} samples, got {got}"),
+            KeyFrameError::PlaneStride {
+                plane,
+                width,
+                stride,
+            } => write!(f, "plane {plane}: stride {stride} is below width {width}"),
             KeyFrameError::SampleRange { plane, max, got } => write!(
                 f,
                 "plane {plane}: sample {got} exceeds the bit depth's maximum {max} \
@@ -2884,6 +2987,25 @@ impl<'a> EncodeConfig<'a> {
         self
     }
 
+    pub(crate) fn check_memory(&self, actual: u64) -> Result<(), KeyFrameError> {
+        if let Some(max) = self.limits.max_memory_bytes
+            && actual > max
+        {
+            return Err(KeyFrameError::LimitExceeded {
+                what: "memory_bytes",
+                actual,
+                max,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_stop(&self) -> Result<(), KeyFrameError> {
+        self.stop.map_or(Ok(()), |stop| {
+            stop.check().map_err(KeyFrameError::Cancelled)
+        })
+    }
+
     /// Pre-flight the dominant allocation under [`AllocMode::Fallible`].
     ///
     /// **Scope, stated rather than implied:** this reserves and releases ONE
@@ -3082,42 +3204,67 @@ pub(crate) fn validate_planes(
     planes: KeyFramePlanes<'_>,
     cfg: &KeyFrameConfig,
 ) -> Result<(), KeyFrameError> {
-    let (w, h) = (cfg.width, cfg.height);
-    let (cw, ch) = cfg.chroma_dims();
-    if planes.y.len() != w * h {
-        return Err(KeyFrameError::PlaneSize {
-            plane: 0,
-            expected: w * h,
-            got: planes.y.len(),
+    validate_plane_layout(planes, cfg)?;
+    let max = ((1u32 << cfg.bit_depth) - 1) as u16;
+    let check = |plane, samples: &[u16]| {
+        if let Some(&got) = samples.iter().find(|&&sample| sample > max) {
+            return Err(KeyFrameError::SampleRange { plane, max, got });
+        }
+        Ok(())
+    };
+    if planes.has_strides() {
+        for (plane, (data, width, height, stride)) in planes
+            .layout(cfg)
+            .into_iter()
+            .take(cfg.num_planes())
+            .enumerate()
+        {
+            for row in 0..height {
+                let start = row * stride;
+                check(plane, &data[start..start + width])?;
+            }
+        }
+    } else {
+        for (plane, data) in [planes.y, planes.u, planes.v].into_iter().enumerate() {
+            check(plane, data)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_plane_layout(
+    planes: KeyFramePlanes<'_>,
+    cfg: &KeyFrameConfig,
+) -> Result<(), KeyFrameError> {
+    for (plane, (data, width, height, stride)) in planes
+        .layout(cfg)
+        .into_iter()
+        .take(cfg.num_planes())
+        .enumerate()
+    {
+        if stride < width {
+            return Err(KeyFrameError::PlaneStride {
+                plane,
+                width,
+                stride,
+            });
+        }
+        let expected = height
+            .checked_sub(1)
+            .and_then(|last| stride.checked_mul(last))
+            .and_then(|start| start.checked_add(width));
+        let valid = expected.is_some_and(|size| {
+            if planes.has_strides() {
+                data.len() >= size
+            } else {
+                data.len() == size
+            }
         });
-    }
-    if !cfg.monochrome {
-        if planes.u.len() != cw * ch {
+        if !valid {
             return Err(KeyFrameError::PlaneSize {
-                plane: 1,
-                expected: cw * ch,
-                got: planes.u.len(),
-            });
-        }
-        if planes.v.len() != cw * ch {
-            return Err(KeyFrameError::PlaneSize {
-                plane: 2,
-                expected: cw * ch,
-                got: planes.v.len(),
-            });
-        }
-    }
-    // Sample range. One O(pixels) pass, which is nothing beside an encode, and
-    // it is the difference between a named refusal and an arithmetic-overflow
-    // PANIC deep in a distortion kernel — see `KeyFrameError::SampleRange`.
-    // Short-circuits, so an out-of-range plane exits at the first bad sample.
-    let max_sample: u16 = ((1u32 << cfg.bit_depth) - 1) as u16;
-    for (idx, plane) in [planes.y, planes.u, planes.v].into_iter().enumerate() {
-        if let Some(&got) = plane.iter().find(|&&v| v > max_sample) {
-            return Err(KeyFrameError::SampleRange {
-                plane: idx,
-                max: max_sample,
-                got,
+                plane,
+                expected: expected.unwrap_or(usize::MAX),
+                got: data.len(),
             });
         }
     }
@@ -3195,10 +3342,17 @@ fn encode_key_frame_impl(
     // `av1_superres_downscale`: libaom's optimized 8-bit scaler is
     // all-planes-or-none (`av1_has_optimized_scaler` on every plane), else the
     // non-normative `resize_plane`; bd10/12 always take `highbd_resize_plane`.
+    let packed;
+    let planes = if superres && planes.has_strides() {
+        packed = planes.packed(cfg, opts, cfg.estimate().peak_memory_bytes)?;
+        packed.as_planes(cfg)
+    } else {
+        planes
+    };
     let ds_y: Vec<u16>;
     let ds_u: Vec<u16>;
     let ds_v: Vec<u16>;
-    let (tight_y, tight_u, tight_v): (&[u16], &[u16], &[u16]) = if superres {
+    let (source_y, source_u, source_v): (&[u16], &[u16], &[u16]) = if superres {
         let use_opt = bd == 8
             && crate::resize::has_optimized_scaler(w as i32, h as i32, enc_w as i32, h as i32)
             && (cfg.monochrome
@@ -3220,10 +3374,15 @@ fn encode_key_frame_impl(
     } else {
         (planes.y, planes.u, planes.v)
     };
+    let [y_pitch, u_pitch, v_pitch] = if superres {
+        [enc_w, enc_cw, enc_cw]
+    } else {
+        planes.strides.unwrap_or([w, cw, cw])
+    };
     let mut src_y = vec![0u16; stride * buf_h];
     for r in 0..h {
         src_y[r * stride..r * stride + enc_w]
-            .copy_from_slice(&tight_y[r * enc_w..r * enc_w + enc_w]);
+            .copy_from_slice(&source_y[r * y_pitch..r * y_pitch + enc_w]);
     }
     extend_plane(&mut src_y, enc_w, h);
     let mut src_u = vec![0u16; stride * buf_h];
@@ -3231,9 +3390,9 @@ fn encode_key_frame_impl(
     if !cfg.monochrome {
         for r in 0..ch {
             src_u[r * stride..r * stride + enc_cw]
-                .copy_from_slice(&tight_u[r * enc_cw..r * enc_cw + enc_cw]);
+                .copy_from_slice(&source_u[r * u_pitch..r * u_pitch + enc_cw]);
             src_v[r * stride..r * stride + enc_cw]
-                .copy_from_slice(&tight_v[r * enc_cw..r * enc_cw + enc_cw]);
+                .copy_from_slice(&source_v[r * v_pitch..r * v_pitch + enc_cw]);
         }
         extend_plane(&mut src_u, enc_cw, ch);
         extend_plane(&mut src_v, enc_cw, ch);

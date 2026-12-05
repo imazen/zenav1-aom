@@ -6,28 +6,28 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenav1-aom-encode.txt 329 lines (supported surface) | zenav1-aom-encode.features.txt 0 added (features: avx512,census,rayon,trace-env) | zenav1-aom-encode.internal.txt 5156 lines (352 hidden + 8129 excluded-feature)
+# files: zenav1-aom-encode.txt 334 lines (supported surface) | zenav1-aom-encode.features.txt 0 added (features: avx512,census,rayon,trace-env) | zenav1-aom-encode.internal.txt 5156 lines (352 hidden + 8129 excluded-feature)
 # arch-unique surface: (none — portable on every target)
 
 ## summary
 #
 #   pub modules                                 3
 #   pub types (struct/enum/trait/alias)        31
-#   pub consts/statics                         11
+#   pub consts/statics                         12
 #   free functions                             24
 #   inherent methods                           63
-#   struct fields                             139
-#   enum variants                              25
+#   struct fields                             142
+#   enum variants                              26
 #   re-exports                                  1
 #   trait roster entries (type × trait)       134
 #   auto-trait-complete types                  30
 #   auto-trait exceptions                       1
 #
 # per-module pub lines:
-#   (root)                            7
-#   aom_encode                      290
+#   (root)                            8
+#   aom_encode                      294
 
-## items (297 lines)
+## items (302 lines)
 
 pub mod aom_encode
 pub use aom_encode::reconstruct_txb
@@ -54,6 +54,10 @@ pub aom_encode::key_frame::KeyFrameError::PlaneSize
 pub aom_encode::key_frame::KeyFrameError::PlaneSize::expected: usize
 pub aom_encode::key_frame::KeyFrameError::PlaneSize::got: usize
 pub aom_encode::key_frame::KeyFrameError::PlaneSize::plane: usize
+pub aom_encode::key_frame::KeyFrameError::PlaneStride
+pub aom_encode::key_frame::KeyFrameError::PlaneStride::plane: usize
+pub aom_encode::key_frame::KeyFrameError::PlaneStride::stride: usize
+pub aom_encode::key_frame::KeyFrameError::PlaneStride::width: usize
 pub aom_encode::key_frame::KeyFrameError::SampleRange
 pub aom_encode::key_frame::KeyFrameError::SampleRange::got: u16
 pub aom_encode::key_frame::KeyFrameError::SampleRange::max: u16
@@ -169,6 +173,7 @@ pub aom_encode::key_frame::KeyFramePlanes::u: &'a [u16]
 pub aom_encode::key_frame::KeyFramePlanes::v: &'a [u16]
 pub aom_encode::key_frame::KeyFramePlanes::y: &'a [u16]
 pub const fn aom_encode::key_frame::KeyFramePlanes<'a>::new(&'a [u16], &'a [u16], &'a [u16]) -> Self
+pub const fn aom_encode::key_frame::KeyFramePlanes<'a>::with_strides(self, [usize; 3]) -> Self
 #[non_exhaustive] pub struct aom_encode::key_frame::QualityTools
 pub aom_encode::key_frame::QualityTools::adaptive_sharpness: bool
 pub aom_encode::key_frame::QualityTools::cdef_adaptive: bool
