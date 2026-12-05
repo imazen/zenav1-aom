@@ -1,6 +1,6 @@
 # Reference oracle build config
 
-- Source: libaom, tag **v3.15.1**, git `44d0a57786f432d933ff64b653347c66f4d0fa1d`
+- Source: libaom, tag **v3.15.3**, git `b141d9c45db236335351c8a4b2a14b3ade27c937`
   — the pinned **`upstream/`** git submodule (canonical). The gitignored
   `reference/libaom` clone remains as a fallback.
 - Toolchain: gcc 15.2.0 / clang 21.1.8 / nasm 3.01, cmake 4.2.3

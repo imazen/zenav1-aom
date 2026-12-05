@@ -24,10 +24,11 @@ on:
 env:
   # Pinned libaom oracle commit (see reference/BUILD_CONFIG.md). Bump the cache
   # key salt (-vN) when the pin or build config changes.
-  LIBAOM_SHA: 44d0a57786f432d933ff64b653347c66f4d0fa1d
+  LIBAOM_SHA: b141d9c45db236335351c8a4b2a14b3ade27c937
 
 jobs:
   test-linux:
+    if: github.repository_owner == 'imazen'
     name: linux differential (x86-64)
     runs-on: ubuntu-latest
     # Was 5h47m then 6h00m (GitHub's hard cap, cancelled) on the debug profile.
@@ -64,7 +65,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: upstream/build
-          key: libaom-${{ runner.os }}-${{ env.LIBAOM_SHA }}-v3
+          key: libaom-${{ runner.os }}-${{ env.LIBAOM_SHA }}-v4
 
       - name: Build C libaom oracle (cargo-driven)
         run: cargo build -p zenav1-aom-sys-ref
@@ -133,6 +134,7 @@ jobs:
   # The FULL suite passing here proves SIMD work left the scalar path
   # untouched. Locally: `just test-scalar`.
   test-linux-scalar-pinned:
+    if: github.repository_owner == 'imazen'
     name: linux differential (forced-scalar pin)
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -153,7 +155,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: upstream/build
-          key: libaom-${{ runner.os }}-${{ env.LIBAOM_SHA }}-v3
+          key: libaom-${{ runner.os }}-${{ env.LIBAOM_SHA }}-v4
       - name: Build C libaom oracle (cargo-driven)
         run: cargo build -p zenav1-aom-sys-ref
       - name: Cache conformance corpus
@@ -184,6 +186,7 @@ jobs:
   # default envelope the flag is sworn not to touch. Same shape as
   # `test-linux`, one different invocation (the `just test-next-video` recipe).
   test-linux-experimental-video:
+    if: github.repository_owner == 'imazen'
     name: linux differential (x86-64, experimental-video)
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -202,7 +205,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: upstream/build
-          key: libaom-${{ runner.os }}-${{ env.LIBAOM_SHA }}-v3
+          key: libaom-${{ runner.os }}-${{ env.LIBAOM_SHA }}-v4
       - name: Build C libaom oracle (cargo-driven)
         run: cargo build -p zenav1-aom-sys-ref
       - name: Cache conformance corpus
@@ -291,6 +294,7 @@ jobs:
   # at all — without it the transform differential reports simd_perms=0 and
   # compares the scalar path against itself. See `aom_dsp::dispatch` docs.
   test-macos-aarch64:
+    if: github.repository_owner == 'imazen'
     name: aarch64 differential (workspace, ${{ matrix.mode }})
     # Same budget as the two linux differential legs (which measured 21m/36m on
     # --profile test-fast): this leg now runs the same workspace suite, so give
@@ -324,7 +328,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: upstream/build
-          key: libaom-${{ runner.os }}-${{ runner.arch }}-${{ env.LIBAOM_SHA }}-v3
+          key: libaom-${{ runner.os }}-${{ runner.arch }}-${{ env.LIBAOM_SHA }}-v4
       - name: Build C libaom oracle (cargo-driven)
         run: cargo build -p zenav1-aom-sys-ref
       # The aom-dsp differentials are self-contained (generated vectors + the C
@@ -364,6 +368,7 @@ jobs:
   # These runners are unverified-pending-CI at landing (labels + toolchains match
   # the org runner set; the first CI run confirms the pure-Rust build is green).
   portability:
+    if: github.repository_owner == 'imazen'
     name: portability ${{ matrix.name }} (pure-Rust, no C oracle)
     strategy:
       fail-fast: false
@@ -411,6 +416,7 @@ jobs:
   # the 20-minute legs finish. The tree was formatted in one commit on
   # 2026-09-25 (.git-blame-ignore-revs); keep it that way.
   rustfmt:
+    if: github.repository_owner == 'imazen'
     name: rustfmt --check
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -425,6 +431,7 @@ jobs:
   # Dependency policy: deny.toml (licences, advisories, no C toolchain on the
   # published path). Seconds; fails ahead of the differential legs.
   cargo-deny:
+    if: github.repository_owner == 'imazen'
     name: cargo deny (licences, advisories, bans)
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -437,6 +444,7 @@ jobs:
   # clippy -D warnings over every target in the harness feature set. Needs the
   # C oracle (the harnesses link it), so it shares the linux leg's oracle cache.
   clippy:
+    if: github.repository_owner == 'imazen'
     name: clippy -D warnings
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -456,13 +464,14 @@ jobs:
         uses: actions/cache@v6
         with:
           path: upstream/build
-          key: libaom-${{ runner.os }}-${{ env.LIBAOM_SHA }}-v3
+          key: libaom-${{ runner.os }}-${{ env.LIBAOM_SHA }}-v4
       - run: cargo build -p zenav1-aom-sys-ref
       - run: cargo clippy --profile test-fast --workspace --all-targets --features zenav1-aom-encode/__internals,zenav1-aom-decode/__internals -- -D warnings
 
   # rustdoc with warnings as errors on the four published crates (what docs.rs
   # will build): broken intra-doc links, missing docs on the consumer surfaces.
   rustdoc:
+    if: github.repository_owner == 'imazen'
     name: rustdoc -D warnings (published crates)
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -473,6 +482,7 @@ jobs:
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p zenav1-aom-dsp -p zenav1-aom-decode -p zenav1-aom-encode -p zenav1-aom
 
   public-api:
+    if: github.repository_owner == 'imazen'
     name: public API surface + crates.io publishability
     runs-on: ubuntu-latest
     steps:
@@ -501,6 +511,7 @@ jobs:
   # pointer-width bugs, per CLAUDE.md). Built via `cross` (Docker) — same pure-Rust,
   # no-C-oracle surface as the native runners above.
   portability-i686:
+    if: github.repository_owner == 'imazen'
     name: portability i686-unknown-linux-gnu (pure-Rust, no C oracle)
     runs-on: ubuntu-latest
     env:

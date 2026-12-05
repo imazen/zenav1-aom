@@ -9,10 +9,10 @@ session does not re-derive them.
 Known Bugs (KB-*) ledger. An entry belongs here only if the surprising behaviour
 is on libaom's side of the line.
 
-**Ground rule.** Every claim carries a `file:line` citation into the pinned
-`upstream/` submodule (libaom v3.14.1, `03087864` — **the submodule is now v3.15.1, `44d0a577`
-as of 2026-10-02; citations below were written against v3.14.1, so re-find the symbol before
-trusting a line number; see `docs/LIBAOM_3_15_DELTA.md`**) and a provenance tag:
+**Ground rule.** Each claim carries a `file:line` citation and a provenance tag.
+The citations below were written against libaom v3.14.1 (`03087864`). Re-find the
+symbol in the pinned `upstream/` submodule at v3.15.3 (`b141d9c4`). See
+[`LIBAOM_3_15_DELTA.md`](LIBAOM_3_15_DELTA.md) for the update history.
 
 | tag | meaning |
 |---|---|

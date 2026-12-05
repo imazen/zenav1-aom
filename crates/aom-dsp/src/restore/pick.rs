@@ -1124,9 +1124,9 @@ fn multiply_and_scale(x: i64, w1: i32, w2: i32) -> i64 {
     x * w1 as i64 + x * w2 as i64 / WIENER_TAP_SCALE_FACTOR
 }
 
-/// `linsolve_wiener` (pickrst.c): Gaussian elimination with partial pivoting
-/// and the b/278065963 overflow-reworked scaling; taps out in
-/// `WIENER_TAP_SCALE_FACTOR` fixed point. Returns false when singular.
+/// `linsolve_wiener` (pickrst.c): Gaussian elimination with partial pivoting.
+/// Large pivot rows use floating-point elimination to avoid integer overflow.
+/// Taps are in `WIENER_TAP_SCALE_FACTOR` fixed point. Returns false when singular.
 fn linsolve_wiener(n: usize, a: &mut [i64], stride: usize, b: &mut [i64], x: &mut [i64]) -> bool {
     for k in 0..n.saturating_sub(1) {
         // Partial pivoting: bring the row with the largest pivot to the top.
@@ -1146,30 +1146,28 @@ fn linsolve_wiener(n: usize, a: &mut [i64], stride: usize, b: &mut [i64], x: &mu
                 max_abs_akj = abs_akj;
             }
         }
-        let scale_threshold: i64 = 1 << 22;
-        let scaler_a: i64 = if max_abs_akj < scale_threshold {
-            1
-        } else {
-            1 << 6
-        };
-        let scaler_c: i64 = if max_abs_akj < scale_threshold {
-            1
-        } else {
-            1 << 7
-        };
-        let scaler = scaler_c * scaler_a;
-
         // Forward elimination (row-echelon form).
-        for i in k..n - 1 {
-            if a[k * stride + k] == 0 {
-                return false;
+        let pivot = a[k * stride + k];
+        if pivot == 0 {
+            return false;
+        }
+        if max_abs_akj < (1 << 22) {
+            for i in k + 1..n {
+                let c = a[i * stride + k];
+                for j in 0..n {
+                    a[i * stride + j] -= a[k * stride + j] * c / pivot;
+                }
+                b[i] -= c * b[k] / pivot;
             }
-            let c = a[(i + 1) * stride + k] / scaler_c;
-            let cd = a[k * stride + k];
-            for j in 0..n {
-                a[(i + 1) * stride + j] -= a[k * stride + j] / scaler_a * c / cd * scaler;
+        } else {
+            let pivot = pivot as f64;
+            for i in k + 1..n {
+                let c = a[i * stride + k] as f64;
+                for j in 0..n {
+                    a[i * stride + j] -= (a[k * stride + j] as f64 * c / pivot) as i64;
+                }
+                b[i] -= (c * b[k] as f64 / pivot) as i64;
             }
-            b[i + 1] -= c * b[k] / cd * scaler_c;
         }
     }
     // Back-substitution.
@@ -1184,6 +1182,21 @@ fn linsolve_wiener(n: usize, a: &mut [i64], stride: usize, b: &mut [i64], x: &mu
         x[i] = WIENER_TAP_SCALE_FACTOR * (b[i] - c) / a[i * stride + i];
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{linsolve_wiener, WIENER_TAP_SCALE_FACTOR};
+
+    #[test]
+    fn wiener_elimination_preserves_large_row_precision() {
+        let mut a = [8_000_000, 4_000_001, 4_000_001, 8_000_000];
+        // The right-hand side is the second column, giving the exact solution (0, 1).
+        let mut b = [a[1], a[3]];
+        let mut x = [0; 2];
+        assert!(linsolve_wiener(2, &mut a, 2, &mut b, &mut x));
+        assert_eq!(x, [0, WIENER_TAP_SCALE_FACTOR]);
+    }
 }
 
 /// `update_a_sep_sym` / `update_b_sep_sym` (pickrst.c): fix one direction's

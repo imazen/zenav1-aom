@@ -1,5 +1,20 @@
 > **Read first:** `docs/CYCLE_LEDGER_2026-09-08_11.md` (what the last cycle did and left open) and `docs/ITERATION_PLAYBOOK.md` (how to iterate). This file is the per-landing narrative, newest first, ~360 KB — grep it for a KB number or a benchmark name rather than reading it top to bottom. Landings before 2026-09-08 are in `docs/archive/STATUS_2026-07-14_to_2026-09-04.md` (moved 2026-09-25; nothing rewritten).
 
+## Oracle bump: libaom v3.15.1 → v3.15.3 (2026-12-04)
+
+The C oracle now uses v3.15.3 (`b141d9c4`). The Rust encoder follows the
+Wiener solver and high-bit-depth partition variance changes, with a
+regression test for each. See [the update history](docs/LIBAOM_3_15_DELTA.md).
+
+The default, forced-scalar, and `experimental-video` workspace runs each
+passed 1,567 tests. After the final variance aggregation change, all 15
+focused native-dispatch tests passed, including the speed-8/9 byte gates.
+
+On Linux x86-64, all 274 decoded intra frames across 235 conformance vectors
+matched libaom and the golden checksums byte for byte. With
+`experimental-video` enabled, all five inter conformance vectors returned
+their expected unsupported-feature errors.
+
 ## Oracle bump: libaom v3.14.1 → v3.15.1 (2026-10-02)
 
 The pinned C oracle is now v3.15.1 (`44d0a577`). Full record, per-item outcomes and the

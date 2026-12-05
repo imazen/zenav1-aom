@@ -4,7 +4,7 @@
 //! A plain `cargo test` builds everything with no manual step:
 //!   1. verify the C toolchain (cmake / nasm / a C compiler) is present, else
 //!      panic with the one-line install — not a cryptic linker error;
-//!   2. auto-init the `upstream/` git submodule (pinned libaom v3.15.1) if empty;
+//!   2. auto-init the `upstream/` git submodule (pinned libaom v3.15.3) if empty;
 //!   3. build libaom ONCE via cmake in the deterministic single-thread oracle
 //!      config (see reference/BUILD_CONFIG.md), cached by the submodule SHA so it
 //!      never rebuilds on an unchanged tree;
@@ -20,7 +20,7 @@ use std::process::{Command, Stdio};
 
 /// Pinned libaom oracle commit — must match `.gitmodules` / reference/BUILD_CONFIG.md.
 /// Used only as a fallback stamp key if `git` can't report the checked-out SHA.
-const PINNED_SHA: &str = "44d0a57786f432d933ff64b653347c66f4d0fa1d";
+const PINNED_SHA: &str = "b141d9c45db236335351c8a4b2a14b3ade27c937";
 
 /// Floating-point flags pinned on EVERY oracle translation unit (libaom itself
 /// and the shims). See reference/BUILD_CONFIG.md §floating point.

@@ -177,17 +177,13 @@ fn fill_variance(s2: u32, s: i32, c: i32, v: &mut VPartVar) {
     v.log2_count = c;
 }
 
-/// `get_variance` (var_based_part.c:109) — the C expression verbatim,
-/// including the u32 wrap of the `(sum*sum)>>log2` subtraction and the
-/// int truncation of the `256 * (...) >> log2` scale.
+/// `get_variance` (var_based_part.c): widen before scaling so high-bit-depth
+/// sums retain their precision until the final shift.
 #[inline]
 fn get_variance(v: &mut VPartVar) {
     let sum_sq = (i64::from(v.sum_error) * i64::from(v.sum_error)) >> v.log2_count;
     let diff = v.sum_square_error.wrapping_sub(sum_sq as u32);
-    // C: (int)(256 * diff >> log2_count) — `256 * (uint32)diff` is a u32
-    // multiply in C (both operands int-promoted; diff is unsigned so the
-    // arithmetic wraps mod 2^32), then >> log2_count, then (int) cast.
-    v.variance = (256u32.wrapping_mul(diff) >> v.log2_count) as i32;
+    v.variance = ((256 * i64::from(diff)) >> v.log2_count) as i32;
 }
 
 /// `sum_2_variances` (var_based_part.c:117).
@@ -195,7 +191,7 @@ fn get_variance(v: &mut VPartVar) {
 fn sum_2_variances(a: &VPartVar, b: &VPartVar, r: &mut VPartVar) {
     debug_assert_eq!(a.log2_count, b.log2_count);
     fill_variance(
-        a.sum_square_error + b.sum_square_error,
+        a.sum_square_error.wrapping_add(b.sum_square_error),
         a.sum_error + b.sum_error,
         a.log2_count + 1,
         r,
@@ -761,7 +757,13 @@ pub fn choose_var_based_partitioning_key(
 ///   step values persist (`set_partial_sb_partition`'s `r += bh` uses them);
 /// - on loop exit without a fit (all tried sizes too big), the returned
 ///   size is 0 (BLOCK_4X4) while `bh`/`bw` hold the LAST tried size's dims.
-fn find_partition_size(bsize: usize, rows_left: i32, cols_left: i32, bh: &mut i32, bw: &mut i32) -> usize {
+fn find_partition_size(
+    bsize: usize,
+    rows_left: i32,
+    cols_left: i32,
+    bh: &mut i32,
+    bw: &mut i32,
+) -> usize {
     if rows_left <= 0 || cols_left <= 0 {
         return bsize.min(BLOCK_8X8);
     }
@@ -1126,8 +1128,7 @@ mod tests {
     }
 
     /// `get_variance` matches the plain (sse - sum^2/n) * 256 / n definition
-    /// on in-range inputs (the C expression form is wrap-faithful; this
-    /// pins the arithmetic on representative values).
+    /// on representative inputs.
     #[test]
     fn get_variance_matches_definition() {
         // 16 4x4 leaves of a 16x16: log2_count accumulates to 4 at the 16x16
@@ -1151,6 +1152,30 @@ mod tests {
         get_variance(&mut v);
         // (10000 - 625) * 256 >> 4 = 9375 * 16 = 150000.
         assert_eq!(v.variance, 150_000);
+    }
+
+    #[test]
+    fn get_variance_keeps_12_bit_precision() {
+        // Combine two 64x64 groups against the constant prediction of 128.
+        // One alternates dark and bright 4x4 blocks, and one is all bright.
+        let low = -128;
+        let high = 4095 - 128;
+        let mixed = VPartVar {
+            sum_square_error: 128 * (low * low + high * high) as u32,
+            sum_error: 128 * (low + high),
+            log2_count: 8,
+            variance: 0,
+        };
+        let bright = VPartVar {
+            sum_square_error: 256 * (high * high) as u32,
+            sum_error: 256 * high,
+            log2_count: 8,
+            variance: 0,
+        };
+        let mut combined = VPartVar::default();
+        sum_2_variances(&mixed, &bright, &mut combined);
+        get_variance(&mut combined);
+        assert_eq!(combined.variance, 804_913_200);
     }
 
     /// Flat content ⇒ zero variance everywhere ⇒ the KEY tree bottoms out at

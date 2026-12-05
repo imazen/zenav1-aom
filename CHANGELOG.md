@@ -7,7 +7,7 @@
 The 2026-09-08 → 2026-09-25 cycle: the encoder became a backend zenavif can select
 by default, and the repository was made publishable. Bit-exactness against libaom
 v3.14.1 holds on every gate throughout; nothing from that cycle changes a byte of any
-default-envelope stream. **From 2026-10-02 the oracle is v3.15.1**, and the one stills
+default-envelope stream. **On 2026-10-02 the oracle moved to v3.15.1**, and the one stills
 behaviour change that follows from it — the `--cpu-used` 8/9 flat-edge transform cap, under
 *Fixed* — does change bytes on flat content at high quantizer, because v3.15.1 does.
 
@@ -42,6 +42,8 @@ behaviour change that follows from it — the `--cpu-used` 8/9 flat-edge transfo
 
 #### Changed
 
+- Updated the C reference to libaom v3.15.3 and matched its Wiener solver
+  and high-bit-depth partition variance arithmetic in the Rust encoder.
 - Upgraded `archmage` and `magetypes` dependencies to `0.9.33`.
 - **Pinned C oracle: libaom v3.14.1 → v3.15.1** (`44d0a577`, `ef159f4`; shims and pins
   `49bf89e`). `-DENABLE_APPS=1` is now explicit (v3.15 redefined `ENABLE_EXAMPLES`).
