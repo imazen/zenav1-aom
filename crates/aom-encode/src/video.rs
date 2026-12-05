@@ -335,6 +335,15 @@ impl LowDelayGoodEncoder {
         planes: KeyFramePlanes<'_>,
         opts: &EncodeConfig<'_>,
     ) -> Result<Vec<u8>, At<KeyFrameError>> {
+        if planes.has_strides() {
+            let cfg = self.cfg;
+            cfg.check_limits(&opts.limits).map_err(|err| at!(err))?;
+            crate::key_frame::validate_plane_layout(planes, &cfg).map_err(|err| at!(err))?;
+            let packed = planes
+                .packed(&cfg, opts, self.estimate().peak_memory_bytes)
+                .map_err(|err| at!(err))?;
+            return self.encode_planned(packed.as_planes(&cfg), opts, None, None, None);
+        }
         self.encode_planned(planes, opts, None, None, None)
     }
 

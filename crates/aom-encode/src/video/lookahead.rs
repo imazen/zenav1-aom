@@ -217,18 +217,20 @@ impl LookaheadGoodEncoder {
                 cfg.height.div_ceil(1 << cfg.ss_y),
             )
         };
-        let source = RefFrame::new(
-            planes.y.to_vec(),
-            planes.u.to_vec(),
-            planes.v.to_vec(),
-            cfg.width,
-            cw,
-            cfg.width,
-            cfg.height,
-            cw,
-            ch,
-            order,
-        );
+        let [y, u, v] = if planes.has_strides() {
+            let mut owned = [Vec::new(), Vec::new(), Vec::new()];
+            for (plane, layout) in owned
+                .iter_mut()
+                .zip(planes.layout(cfg))
+                .take(cfg.num_planes())
+            {
+                *plane = crate::key_frame::copy_plane(layout, opts).map_err(|err| at!(err))?;
+            }
+            owned
+        } else {
+            [planes.y.to_vec(), planes.u.to_vec(), planes.v.to_vec()]
+        };
+        let source = RefFrame::new(y, u, v, cfg.width, cw, cfg.width, cfg.height, cw, ch, order);
         if let Some(alt_ref) = self.alt_ref.as_mut() {
             return alt_ref.encode(&mut self.encoder, source, self.filter_keyframe, opts);
         }
