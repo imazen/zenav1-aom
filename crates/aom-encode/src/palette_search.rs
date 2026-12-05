@@ -15,8 +15,8 @@
 //! - `cost_and_tokenize_map`'s context derivation uses
 //!   `av1_fast_palette_color_index_context`, an optimized twin of
 //!   [`aom_dsp::entropy::partition::get_palette_color_index_context`] (the C
-//!   asserts they agree); this port reuses the entropy crate's exact-port
-//!   version.
+//!   asserts they agree). The encoder uses a table for interior tokens,
+//!   which is exhaustively checked against that context function.
 //! - `discount_color_cost` (`rt_sf`) is 0 on every non-realtime path this
 //!   port models; it is still threaded for shape.
 //! - The UV palette search (`av1_rd_pick_palette_intra_sbuv`) lives in
@@ -32,9 +32,7 @@ use crate::tx_search::{
     BLK_H_B, BLK_W_B, MI_SIZE_HIGH_B, MI_SIZE_WIDE_B, PaletteYrd, TxTypeSearchPolicy, TxfmYrdEnv,
     pick_uniform_tx_size_type_yrd_intra,
 };
-use aom_dsp::entropy::partition::{
-    PaletteNbrKf, get_palette_cache, index_color_cache,
-};
+use aom_dsp::entropy::partition::{PaletteNbrKf, get_palette_cache, index_color_cache};
 
 /// `PALETTE_MAX_SIZE` (blockd.h).
 pub const PALETTE_MAX_SIZE: usize = 8;
@@ -479,115 +477,50 @@ pub fn palette_color_cost_uv(
     cost_literal(total_bits)
 }
 
-/// `av1_fast_palette_color_index_context_on_edge` (tokenize.c:30): the
-/// single-neighbour arm — the context is always 0 and `color_idx` reduces to
-/// a three-way compare.
-#[inline]
-fn fast_palette_ctx_on_edge(color_map: &[u8], stride: usize, r: usize, c: usize) -> (i32, usize) {
-    let has_above = r >= 1;
-    let neighbor = if has_above {
-        color_map[(r - 1) * stride + c]
-    } else {
-        color_map[r * stride + c - 1]
-    };
-    let current = color_map[r * stride + c];
-    let mut color_idx = i32::from(current);
-    if neighbor > current {
-        color_idx += 1;
-    } else if neighbor == current {
-        color_idx = 0;
+// Interior palette tokens use three neighbours with weights 2, 2, 1.
+// For each tuple of three neighbours and the current index, store the
+// context and the index's rank by descending score, then ascending index.
+const fn make_palette_token_table() -> [u8; 4096] {
+    let mut table = [0; 4096];
+    let mut key = 0;
+    while key < table.len() {
+        let left = key >> 9;
+        let above = (key >> 6) & 7;
+        let above_left = (key >> 3) & 7;
+        let current = key & 7;
+        let mut score = [0; PALETTE_MAX_SIZE];
+        score[left] += 2;
+        score[above] += 2;
+        score[above_left] += 1;
+        let ctx = if left == above {
+            if left == above_left { 4 } else { 3 }
+        } else if left == above_left || above == above_left {
+            2
+        } else {
+            1
+        };
+        let mut rank = 0;
+        let mut color = 0;
+        while color < PALETTE_MAX_SIZE {
+            if score[color] > score[current] || (score[color] == score[current] && color < current)
+            {
+                rank += 1;
+            }
+            color += 1;
+        }
+        table[key] = (ctx * 8 + rank) as u8;
+        key += 1;
     }
-    // color_score * hash_multiplier = 2*1; av1_palette_color_index_context_
-    // lookup[2] == 0 (C asserts it and returns the constant).
-    (color_idx, 0)
+    table
 }
 
-/// `av1_fast_palette_color_index_context` (tokenize.c:78): the encoder twin of
-/// [`get_palette_color_index_context`] — the encoder does not need
-/// `color_order`, so C drops the per-pixel selection-sort entirely: dedup the
-/// three neighbours with if-chains, tiny fixed-array sort, same hash/lookup.
-/// C asserts the context and colour index agree with the general version.
-fn fast_palette_ctx(color_map: &[u8], stride: usize, r: usize, c: usize) -> (i32, usize) {
-    const INVALID: u8 = u8::MAX;
-    const NEIGHBORS: usize = 3;
-    let has_above = r >= 1;
-    let has_left = c >= 1;
-    debug_assert!(has_above || has_left);
-    if has_above ^ has_left {
-        return fast_palette_ctx_on_edge(color_map, stride, r, c);
-    }
-    // Order: left, top, top-left — usually already sorted.
-    let mut color_rank: [u8; NEIGHBORS] = [
-        color_map[r * stride + c - 1],
-        color_map[(r - 1) * stride + c],
-        color_map[(r - 1) * stride + c - 1],
-    ];
-    let mut score_rank: [u8; NEIGHBORS] = [2, 2, 1];
-    let mut num_invalid = 0usize;
-    if color_rank[0] == color_rank[1] {
-        score_rank[0] += score_rank[1];
-        color_rank[1] = INVALID;
-        num_invalid += 1;
-        if color_rank[0] == color_rank[2] {
-            score_rank[0] += score_rank[2];
-            num_invalid += 1;
-        }
-    } else if color_rank[0] == color_rank[2] {
-        score_rank[0] += score_rank[2];
-        num_invalid += 1;
-    } else if color_rank[1] == color_rank[2] {
-        score_rank[1] += score_rank[2];
-        num_invalid += 1;
-    }
-    let num_valid = NEIGHBORS - num_invalid;
-    if num_valid > 1 {
-        if color_rank[1] == INVALID {
-            score_rank[1] = score_rank[2];
-            color_rank[1] = color_rank[2];
-        }
-        if score_rank[0] < score_rank[1]
-            || (score_rank[0] == score_rank[1] && color_rank[0] > color_rank[1])
-        {
-            score_rank.swap(0, 1);
-            color_rank.swap(0, 1);
-        }
-        if num_valid > 2 {
-            if score_rank[0] < score_rank[2] {
-                score_rank.swap(0, 2);
-                color_rank.swap(0, 2);
-            }
-            if score_rank[1] < score_rank[2] {
-                score_rank.swap(1, 2);
-                color_rank.swap(1, 2);
-            }
-        }
-    }
-    let current = color_map[r * stride + c];
-    let mut color_idx = i32::from(current);
-    for idx in 0..num_valid {
-        if color_rank[idx] > current {
-            color_idx += 1;
-        } else if color_rank[idx] == current {
-            color_idx = idx as i32;
-            break;
-        }
-    }
-    let hash_multipliers: [u8; NEIGHBORS] = [1, 2, 2];
-    let mut hash: u8 = 0;
-    for idx in 0..num_valid {
-        hash += score_rank[idx] * hash_multipliers[idx];
-    }
-    debug_assert!(hash > 0);
-    // C: `9 - color_index_ctx_hash` (asserted == the lookup table).
-    (color_idx, (9 - hash) as usize)
-}
+static PALETTE_TOKEN: [u8; 4096] = make_palette_token_table();
 
-/// `av1_cost_color_map` (tokenize.c:257) for `PALETTE_MAP`: the wavefront
-/// colour-index token rate over the visible `rows x cols` region of the
-/// (extended, `plane_width`-stride) map, using the per-size/ctx colour-index
-/// cost table (`palette_y_color_cost` / `palette_uv_color_cost` row for
-/// `n - PALETTE_MIN_SIZE`). The first index is uniform-coded and costed
-/// separately (`write_uniform_cost` in the mode-info rate).
+/// `av1_cost_color_map` (tokenize.c:257) for `PALETTE_MAP`: the colour-index
+/// token rate over the visible `rows x cols` region of the extended map.
+/// The per-context costs are fixed throughout this prediction, so the sum
+/// can be accumulated in raster order. The uniform-coded first index is
+/// costed separately in the mode-info rate.
 pub fn cost_color_map(
     color_map: &[u8],
     plane_width: usize,
@@ -596,24 +529,36 @@ pub fn cost_color_map(
     n: usize,
     color_cost: &[[i32; 8]; 5],
 ) -> i32 {
-    let mut this_rate = 0i32;
-    for k in 1..(rows + cols - 1) {
-        let j_hi = k.min(cols - 1);
-        let j_lo = (k + 1).saturating_sub(rows);
-        let mut j = j_hi;
-        loop {
-            let i = k - j;
-            let (color_new_idx, color_ctx) =
-                fast_palette_ctx(color_map, plane_width, i, j);
-            debug_assert!((color_new_idx as usize) < n);
-            this_rate += color_cost[color_ctx][color_new_idx as usize];
-            if j == j_lo {
-                break;
-            }
-            j -= 1;
-        }
+    let edge_cost = |neighbor: u8, current: u8| {
+        let rank = if neighbor == current {
+            0
+        } else {
+            usize::from(current) + usize::from(neighbor > current)
+        };
+        debug_assert!(rank < n);
+        color_cost[0][rank]
+    };
+    let mut above = &color_map[..cols];
+    let mut rate = 0;
+    for pair in above.windows(2) {
+        rate += edge_cost(pair[0], pair[1]);
     }
-    this_rate
+    for row in 1..rows {
+        let current = &color_map[row * plane_width..][..cols];
+        rate += edge_cost(above[0], current[0]);
+        for (top, bottom) in above.windows(2).zip(current.windows(2)) {
+            let key = usize::from(bottom[0]) << 9
+                | usize::from(top[1]) << 6
+                | usize::from(top[0]) << 3
+                | usize::from(bottom[1]);
+            let token = usize::from(PALETTE_TOKEN[key]);
+            let rank = token & 7;
+            debug_assert!(rank < n);
+            rate += color_cost[token >> 3][rank];
+        }
+        above = current;
+    }
+    rate
 }
 
 // ---------------------------------------------------------------------------
@@ -1793,4 +1738,37 @@ pub fn rd_pick_palette_intra_sbuv(
         }
     }
     TXS_POOL_PAL_UV.with(|c| *c.borrow_mut() = txs);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aom_dsp::entropy::partition::get_palette_color_index_context;
+
+    #[test]
+    fn palette_map_cost_matches_token_contexts() {
+        let costs = core::array::from_fn(|ctx| {
+            core::array::from_fn(|rank| ((ctx * 8 + rank + 1) as i32).pow(3))
+        });
+        for n in PALETTE_MIN_SIZE..=PALETTE_MAX_SIZE {
+            for above_left in 0..n as u8 {
+                for above in 0..n as u8 {
+                    for left in 0..n as u8 {
+                        for current in 0..n as u8 {
+                            let map = [above_left, above, 0, left, current];
+                            let expected: i32 = [(0, 1), (1, 0), (1, 1)]
+                                .into_iter()
+                                .map(|(r, c)| {
+                                    let (_, index, ctx) =
+                                        get_palette_color_index_context(&map, 3, r, c, n as i32);
+                                    costs[ctx][index as usize]
+                                })
+                                .sum();
+                            assert_eq!(cost_color_map(&map, 3, 2, 2, n, &costs), expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
