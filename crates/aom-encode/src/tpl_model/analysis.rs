@@ -592,7 +592,7 @@ impl TplBlockScratch {
         bit_depth: u8,
     ) {
         let (w, h) = (BLOCK_PIXELS >> sx, BLOCK_PIXELS >> sy);
-        crate::inter_rd::predict_inter_plane(
+        crate::inter_pred_enc::predict_inter_plane(
             reference,
             plane,
             (x, y),

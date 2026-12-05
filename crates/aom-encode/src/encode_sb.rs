@@ -368,7 +368,7 @@ pub struct LeafWinner {
     /// The block's switchable motion mode, with the model for warped blocks.
     pub motion_mode: crate::inter_rd::BlockMotionMode,
     /// Already coded luma neighbors used by a shared sub-8x8 chroma predictor.
-    pub sub8x8_chroma_motion: Option<crate::inter_rd::Sub8x8ChromaMotion>,
+    pub sub8x8_chroma_motion: Option<crate::inter_pred_enc::Sub8x8ChromaMotion>,
     /// `ctx->rd_stats` (the PICK_MODE_CONTEXT's own raw mode-search RD,
     /// BEFORE any enclosing stage adds its partition-type `pt_cost` —
     /// `leaf_pick_sb_modes`'s own returned [`PartRdStats`], unconditionally
@@ -1448,7 +1448,7 @@ pub fn encode_b_intra_dry(
             if let Some(compound) = compound {
                 compound.predict(env, (mi_row, mi_col), bsize, 0, &mut pred);
             } else {
-                crate::inter_rd::predict_inter_plane_with_warp(
+                crate::inter_pred_enc::predict_inter_plane_with_warp(
                     rf,
                     0,
                     (px_x, px_y),
@@ -1515,7 +1515,7 @@ pub fn encode_b_intra_dry(
                 if let Some(compound) = compound {
                     compound.predict(env, (mi_row, mi_col), bsize, plane, &mut cpred);
                 } else {
-                    crate::inter_rd::predict_inter_chroma(
+                    crate::inter_pred_enc::predict_inter_chroma(
                         rf,
                         env.ref_frame,
                         plane,
@@ -3284,7 +3284,7 @@ fn encode_b_inter_coeff(
                     .expect("an inter leaf needs its prediction reference");
                 let x = (((mi_col - (mi_col & env.ss_x as i32)) as usize) * 4) >> env.ss_x;
                 let y = (((mi_row - (mi_row & env.ss_y as i32)) as usize) * 4) >> env.ss_y;
-                crate::inter_rd::predict_inter_chroma(
+                crate::inter_pred_enc::predict_inter_chroma(
                     rf,
                     env.ref_frame,
                     plane,

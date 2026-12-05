@@ -32,7 +32,9 @@
 //! # Differential coverage
 //! `tests/inter_pred_enc_diff.rs`, tier 1 against the real exported C.
 
+use crate::inter_frame::{PredictionReferences, RefFrame};
 use aom_dsp::convolve::SUB_PEL_FILTERS_8;
+use aom_dsp::inter::warp::WarpedMotionParams;
 
 /// `FILTER_BITS` (`aom_dsp/aom_filter.h`).
 const FILTER_BITS: i32 = 7;
@@ -933,4 +935,288 @@ pub fn enc_calc_subpel_params(
     let offset =
         (subpel.pos_y >> SCALE_SUBPEL_BITS) * ref_stride + (subpel.pos_x >> SCALE_SUBPEL_BITS);
     (subpel, offset)
+}
+
+/// Copy the co-located reference block into `dst` — the degenerate zero-MV
+/// inter predictor. A full-pel MV of (0,0) makes
+/// `av1_enc_build_inter_predictor` a plain block copy: no subpel filter taps
+/// and no interior edge extension, so this is exact rather than an
+/// approximation of the MC path.
+///
+/// Reads past the reference CROP are coordinate-clamped (edge replication) —
+/// exactly what C's border-extended reference buffer contains there
+/// (`aom_extend_frame_borders` replicates edge pixels), so a padded sub-8x8
+/// chroma tail or an edge block reads the same values C's MC reads.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn copy_colocated(
+    refp: &[u16],
+    ref_stride: usize,
+    ref_w: usize,
+    ref_h: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    dst: &mut [u16],
+    // `dst`'s row stride — the FULL block width, which differs from `w`
+    // whenever the block is partly outside the frame.
+    dst_stride: usize,
+) {
+    debug_assert!(ref_w > 0 && ref_h > 0, "empty reference plane");
+    for r in 0..h {
+        let sy = (y + r).min(ref_h - 1);
+        let s = sy * ref_stride;
+        let d = r * dst_stride;
+        for c in 0..w {
+            dst[d + c] = refp[s + (x + c).min(ref_w - 1)];
+        }
+    }
+}
+
+/// Rebuild the single-reference predictor used for both RD and reconstruction.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn predict_inter_plane(
+    reference: &RefFrame,
+    plane: usize,
+    origin: (usize, usize),
+    size: (usize, usize),
+    mv: (i32, i32),
+    subsampling: (usize, usize),
+    filter: u8,
+    bd: u8,
+    dst: &mut [u16],
+    stride: usize,
+) {
+    predict_inter_plane_with_warp(
+        reference,
+        plane,
+        origin,
+        size,
+        mv,
+        subsampling,
+        filter,
+        bd,
+        None,
+        dst,
+        stride,
+    );
+}
+
+pub(crate) fn predict_inter_plane_with_warp(
+    reference: &RefFrame,
+    plane: usize,
+    origin: (usize, usize),
+    size: (usize, usize),
+    mv: (i32, i32),
+    subsampling: (usize, usize),
+    filter: u8,
+    bd: u8,
+    warp: Option<&WarpedMotionParams>,
+    dst: &mut [u16],
+    stride: usize,
+) {
+    use aom_dsp::inter::{build_inter_predictor, scale::ScaleFactors};
+
+    let (pixels, ref_stride, ref_w, ref_h) = match plane {
+        0 => (
+            &reference.y,
+            reference.stride,
+            reference.width,
+            reference.height,
+        ),
+        1 => (
+            &reference.u,
+            reference.stride_uv,
+            reference.width_uv,
+            reference.height_uv,
+        ),
+        _ => (
+            &reference.v,
+            reference.stride_uv,
+            reference.width_uv,
+            reference.height_uv,
+        ),
+    };
+    if let Some(wm) = warp.filter(|_| size.0.min(size.1) >= 8) {
+        use aom_dsp::inter::{
+            single_ref_rounds,
+            warp::{WarpConvolveParams, highbd_warp_affine, warp_affine},
+        };
+        let (x, y) = (origin.0 as i32, origin.1 as i32);
+        let (width, height) = size;
+        let (ss_x, ss_y) = subsampling;
+        if bd == 8 {
+            warp_affine(
+                &wm.wmmat, pixels, ref_w, ref_h, ref_stride, dst, 0, stride, x, y, width, height,
+                ss_x, ss_y, wm.alpha, wm.beta, wm.gamma, wm.delta,
+            );
+        } else {
+            let (round_0, round_1) = single_ref_rounds(u32::from(bd));
+            highbd_warp_affine(
+                &wm.wmmat,
+                pixels,
+                ref_w,
+                ref_h,
+                ref_stride,
+                dst,
+                stride,
+                &mut [],
+                0,
+                x,
+                y,
+                width,
+                height,
+                ss_x,
+                ss_y,
+                u32::from(bd),
+                &WarpConvolveParams {
+                    round_0,
+                    round_1,
+                    is_compound: false,
+                    do_average: false,
+                    use_dist_wtd_comp_avg: false,
+                    fwd_offset: 0,
+                    bck_offset: 0,
+                },
+                wm.alpha,
+                wm.beta,
+                wm.gamma,
+                wm.delta,
+            );
+        }
+        return;
+    }
+    if mv == (0, 0) {
+        copy_colocated(
+            pixels, ref_stride, ref_w, ref_h, origin.0, origin.1, size.0, size.1, dst, stride,
+        );
+        return;
+    }
+    let sf = ScaleFactors::for_frame(ref_w as i32, ref_h as i32, ref_w as i32, ref_h as i32);
+    build_inter_predictor(
+        pixels,
+        ref_stride,
+        ref_w,
+        ref_h,
+        dst,
+        0,
+        stride,
+        origin.0,
+        origin.1,
+        size.0,
+        size.1,
+        mv.0,
+        mv.1,
+        mv.0,
+        mv.1,
+        subsampling.0,
+        subsampling.1,
+        usize::from(filter),
+        usize::from(filter),
+        u32::from(bd),
+        &sf,
+    );
+}
+
+/// Motion of the already coded luma blocks sharing a sub-8x8 chroma block.
+#[derive(Clone, Copy, Debug)]
+pub struct Sub8x8ChromaMotion {
+    neighbors: [(i16, i16, u8, i8); 3],
+    cols: u8,
+    rows: u8,
+}
+
+impl Sub8x8ChromaMotion {
+    pub(crate) fn from_neighbors(
+        bsize: usize,
+        (ss_x, ss_y): (usize, usize),
+        cell: impl Fn(i32, i32) -> crate::intrabc_search::DvCell,
+    ) -> Option<Self> {
+        use crate::tx_search::{MI_SIZE_HIGH_B, MI_SIZE_WIDE_B};
+
+        let cols = 1 + usize::from(MI_SIZE_WIDE_B[bsize] == 1 && ss_x != 0);
+        let rows = 1 + usize::from(MI_SIZE_HIGH_B[bsize] == 1 && ss_y != 0);
+        if cols * rows == 1 {
+            return None;
+        }
+        let mut neighbors = [(0, 0, 0, 0); 3];
+        for (i, neighbor) in neighbors[..cols * rows - 1].iter_mut().enumerate() {
+            let row = (i / cols + 1) as i32 - rows as i32;
+            let col = (i % cols + 1) as i32 - cols as i32;
+            let d = cell(row, col);
+            if d.use_intrabc || d.ref_frame0 <= 0 || d.ref_frame1 > 0 {
+                return None;
+            }
+            *neighbor = (d.dv_row, d.dv_col, d.interp_filter, d.ref_frame0);
+        }
+        Some(Self {
+            neighbors,
+            cols: cols as u8,
+            rows: rows as u8,
+        })
+    }
+}
+
+/// Build a chroma predictor with each covering luma block's motion when all
+/// of them use inter prediction. Mixed intra/inter groups use the current MV.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn predict_inter_chroma(
+    reference: &RefFrame,
+    references: Option<&PredictionReferences<'_>>,
+    plane: usize,
+    (x, y): (usize, usize),
+    (width, height): (usize, usize),
+    mv: (i32, i32),
+    subsampling: (usize, usize),
+    filter: u8,
+    bd: u8,
+    shared: Option<Sub8x8ChromaMotion>,
+    warp: Option<&WarpedMotionParams>,
+    dst: &mut [u16],
+) {
+    if let Some(shared) = shared {
+        let (cols, rows) = (usize::from(shared.cols), usize::from(shared.rows));
+        let count = cols * rows;
+        let bw = width / cols;
+        let bh = height / rows;
+        for i in 0..count {
+            let bx = i % cols * bw;
+            let by = i / cols * bh;
+            let (mv, filter, reference) = if i + 1 == count {
+                (mv, filter, reference)
+            } else {
+                let (row, col, filter, reference_id) = shared.neighbors[i];
+                let reference = references
+                    .and_then(|refs| refs[(reference_id - 1) as usize])
+                    .expect("covering block's reference must be available");
+                ((i32::from(row), i32::from(col)), filter, reference)
+            };
+            predict_inter_plane(
+                reference,
+                plane,
+                (x + bx, y + by),
+                (bw, bh),
+                mv,
+                subsampling,
+                filter,
+                bd,
+                &mut dst[by * width + bx..],
+                width,
+            );
+        }
+    } else {
+        predict_inter_plane_with_warp(
+            reference,
+            plane,
+            (x, y),
+            (width, height),
+            mv,
+            subsampling,
+            filter,
+            bd,
+            warp,
+            dst,
+            width,
+        );
+    }
 }

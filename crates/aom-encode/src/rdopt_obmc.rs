@@ -464,7 +464,7 @@ impl ObmcNeighbors {
                     let reference = references[(mode.ref_frame0 - 1) as usize]
                         .expect("OBMC neighbor needs its prediction reference");
                     let (row, col) = self.mi_origin;
-                    crate::inter_rd::predict_inter_plane(
+                    crate::inter_pred_enc::predict_inter_plane(
                         reference,
                         plane,
                         (

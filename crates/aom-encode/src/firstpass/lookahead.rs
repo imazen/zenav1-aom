@@ -396,7 +396,7 @@ fn inter_reconstruct(
     transform: &mut TransformBlock<'_>,
 ) {
     let offset = row * stride + col;
-    crate::inter_rd::predict_inter_plane(
+    crate::inter_pred_enc::predict_inter_plane(
         &reference.recon,
         0,
         (col, row),

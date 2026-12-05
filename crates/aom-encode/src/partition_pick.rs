@@ -1837,7 +1837,7 @@ fn leaf_pick_sb_modes(
     // writes on the same CDF context slices the RD priced.
     let sub8x8_chroma_motion =
         if cfg.inter.is_some_and(|ic| ic.cpu_used > 0) && is_chroma_ref && !env.monochrome {
-            crate::inter_rd::Sub8x8ChromaMotion::from_neighbors(
+            crate::inter_pred_enc::Sub8x8ChromaMotion::from_neighbors(
                 bsize,
                 (env.ss_x, env.ss_y),
                 |row, col| grid.dv_at(mi_row + row, mi_col + col),

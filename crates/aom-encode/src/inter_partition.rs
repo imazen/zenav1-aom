@@ -889,7 +889,7 @@ impl SimpleMotionFrame<'_> {
             model.speed,
         );
         let mut pred = vec![0; w * h];
-        crate::inter_rd::predict_inter_plane(
+        crate::inter_pred_enc::predict_inter_plane(
             luma,
             0,
             (col as usize, row as usize),

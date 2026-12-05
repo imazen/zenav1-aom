@@ -240,7 +240,7 @@ pub aom_encode::encode_sb::LeafWinner::replay: core::option::Option<alloc::boxed
 pub aom_encode::encode_sb::LeafWinner::skip_mode_second_mv: core::option::Option<(i32, i32)>
 pub aom_encode::encode_sb::LeafWinner::skip_txfm: bool
 pub aom_encode::encode_sb::LeafWinner::skippable: bool
-pub aom_encode::encode_sb::LeafWinner::sub8x8_chroma_motion: core::option::Option<aom_encode::inter_rd::Sub8x8ChromaMotion>
+pub aom_encode::encode_sb::LeafWinner::sub8x8_chroma_motion: core::option::Option<aom_encode::inter_pred_enc::Sub8x8ChromaMotion>
 pub aom_encode::encode_sb::LeafWinner::tx_size: usize
 pub aom_encode::encode_sb::LeafWinner::tx_type_map: alloc::vec::Vec<u8>
 pub aom_encode::encode_sb::LeafWinner::use_filter_intra: bool
@@ -3243,6 +3243,8 @@ pub fn aom_encode::inter_pack::InterMotionSyntax::fmt(&self, &mut core::fmt::For
 pub fn aom_encode::inter_pack::write_inter_leaf_mode_info(&mut aom_dsp::entropy::enc::OdEcEnc, &mut aom_encode::inter_costs::InterFrameCdfs, &mut [u16], &aom_encode::inter_pack::InterLeafCtx, &aom_encode::inter_pack::InterLeafSyntax)
 pub fn aom_encode::inter_pred_enc::InterBlockParams::clone(&self) -> aom_encode::inter_pred_enc::InterBlockParams
 pub fn aom_encode::inter_pred_enc::InterBlockParams::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub fn aom_encode::inter_pred_enc::Sub8x8ChromaMotion::clone(&self) -> aom_encode::inter_pred_enc::Sub8x8ChromaMotion
+pub fn aom_encode::inter_pred_enc::Sub8x8ChromaMotion::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn aom_encode::inter_pred_enc::SubpelParams::assert_fields_are_eq(&self)
 pub fn aom_encode::inter_pred_enc::SubpelParams::clone(&self) -> aom_encode::inter_pred_enc::SubpelParams
 pub fn aom_encode::inter_pred_enc::SubpelParams::eq(&self, &aom_encode::inter_pred_enc::SubpelParams) -> bool
@@ -3272,8 +3274,6 @@ pub fn aom_encode::inter_rd::InterBest::assert_fields_are_eq(&self)
 pub fn aom_encode::inter_rd::InterBest::clone(&self) -> aom_encode::inter_rd::InterBest
 pub fn aom_encode::inter_rd::InterBest::eq(&self, &aom_encode::inter_rd::InterBest) -> bool
 pub fn aom_encode::inter_rd::InterBest::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-pub fn aom_encode::inter_rd::Sub8x8ChromaMotion::clone(&self) -> aom_encode::inter_rd::Sub8x8ChromaMotion
-pub fn aom_encode::inter_rd::Sub8x8ChromaMotion::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn aom_encode::inter_rd::rd_pick_inter_mode_sb(&aom_encode::inter_rd::InterLeafArgs<'_>, i64) -> core::option::Option<aom_encode::inter_rd::InterBest>
 pub fn aom_encode::interp_rd::SwitchableInterpCosts::assert_fields_are_eq(&self)
 pub fn aom_encode::interp_rd::SwitchableInterpCosts::clone(&self) -> aom_encode::interp_rd::SwitchableInterpCosts
@@ -4721,6 +4721,7 @@ pub struct aom_encode::inter_pack::InterLeafSyntax
 pub struct aom_encode::inter_pack::InterMotionSyntax
 pub struct aom_encode::inter_partition::InterPartitionModel
 pub struct aom_encode::inter_pred_enc::InterBlockParams
+pub struct aom_encode::inter_pred_enc::Sub8x8ChromaMotion
 pub struct aom_encode::inter_pred_enc::SubpelParams
 pub struct aom_encode::inter_pred_enc::WedgeFromBufCtx
 pub struct aom_encode::inter_rd::BlockMotionMode
@@ -4728,7 +4729,6 @@ pub struct aom_encode::inter_rd::InterBest
 pub struct aom_encode::inter_rd::InterLeafArgs<'a>
 pub struct aom_encode::inter_rd::InterMotionSearch<'a>
 pub struct aom_encode::inter_rd::InterTransformSearch<'a>
-pub struct aom_encode::inter_rd::Sub8x8ChromaMotion
 pub struct aom_encode::interp_rd::SwitchableInterpCosts(pub [[i32; 3]; 16])
 pub struct aom_encode::intra_rd::Block4x4VarInfo
 pub struct aom_encode::intra_rd::IntraCandidate
@@ -4988,11 +4988,11 @@ aom_encode::inter_pack::InterLeafCtx: Clone, Copy, Debug, Default, TrivialClone
 aom_encode::inter_pack::InterLeafSyntax: Clone, Copy, Debug, TrivialClone
 aom_encode::inter_pack::InterMotionSyntax: Clone, Copy, Debug, Eq, PartialEq, TrivialClone
 aom_encode::inter_pred_enc::InterBlockParams: Clone, Copy, Debug, TrivialClone
+aom_encode::inter_pred_enc::Sub8x8ChromaMotion: Clone, Copy, Debug, TrivialClone
 aom_encode::inter_pred_enc::SubpelParams: Clone, Copy, Debug, Eq, PartialEq, TrivialClone
 aom_encode::inter_pred_enc::WedgeFromBufCtx: Clone, Copy, Debug, TrivialClone
 aom_encode::inter_rd::BlockMotionMode: Clone, Debug, Default, Eq, PartialEq
 aom_encode::inter_rd::InterBest: Clone, Debug, Eq, PartialEq
-aom_encode::inter_rd::Sub8x8ChromaMotion: Clone, Copy, Debug, TrivialClone
 aom_encode::interp_rd::SwitchableInterpCosts: Clone, Debug, Eq, PartialEq
 aom_encode::intra_rd::Block4x4VarInfo: Clone, Copy, Debug, PartialEq, TrivialClone
 aom_encode::intra_rd::IntraCandidate: Clone, Copy, Debug, TrivialClone
