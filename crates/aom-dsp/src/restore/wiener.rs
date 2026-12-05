@@ -17,12 +17,6 @@
 //! this port computes `h + 7` for both (verified byte-identical to both C
 //! variants in tests/wiener_diff.rs).
 
-// The generic i32x8 body is only emitted for the wasm128 tier — on x86-64 the
-// v3 mirror and the scalar port cover dispatch, and aarch64 has a hand-written
-// NEON arm, so the prelude is only referenced under wasm32.
-#[cfg(target_arch = "wasm32")]
-use archmage::prelude::*;
-
 /// `FILTER_BITS` (av1/common/filter.h).
 const FILTER_BITS: i32 = 7;
 /// `SUBPEL_TAPS` (the fixed kernel length).
@@ -445,25 +439,13 @@ fn wiener_impl<P: crate::restore::pick::LrPixel>(
     let intermediate_height = h + SUBPEL_TAPS - 1;
     debug_assert_eq!(temp.len(), intermediate_height * MAX_SB_SIZE);
 
-    // One-bounds-check `[u16; 8]` fixed-array load + `as i32` widen (LLVM:
-    // vpmovzxwd) instead of 8 checked scalar loads via `from_fn`; the
-    // lane VALUES are identical, so the arithmetic is untouched.
-    let widen = |s: &[P]| -> i32x8 {
-        let a: [P; 8] = s[..8].try_into().unwrap();
-        i32x8::from_array_t(
-            token,
-            [
-                a[0] as i32,
-                a[1] as i32,
-                a[2] as i32,
-                a[3] as i32,
-                a[4] as i32,
-                a[5] as i32,
-                a[6] as i32,
-                a[7] as i32,
-            ],
-        )
-    };
+    // The horizontal pass reads source pixels, while the vertical pass reads
+    // the u16 intermediate. Widen each fixed array using its pixel type.
+    fn widen<P: crate::restore::pick::LrPixel>(pixels: &[P]) -> [i32; 8] {
+        let pixels: &[P; 8] = pixels[..8].try_into().unwrap();
+        pixels.map(P::to_i32)
+    }
+    let lanes = |pixels| i32x8::from_array_t(token, pixels);
     // Fixed-array narrow store (single 16-byte copy) — same `v as u16` lane
     // narrowing as the previous per-element loop, one bounds check.
     macro_rules! store8 {
@@ -498,9 +480,9 @@ fn wiener_impl<P: crate::restore::pick::LrPixel>(
             let x0 = xs.min(w - 8); // overlap-back tail (recomputes identical values)
             let s0 = row + x0;
             // rounding = (src[+3] << FILTER_BITS) + (1 << (bd + FILTER_BITS - 1))
-            let mut sum = widen(&src[s0 + 3..s0 + 11]).shl_const::<7>() + hbias;
+            let mut sum = lanes(widen(&src[s0 + 3..])).shl_const::<7>() + hbias;
             for k in 0..SUBPEL_TAPS {
-                sum = sum + widen(&src[s0 + k..s0 + k + 8]) * htap[k];
+                sum = sum + lanes(widen(&src[s0 + k..])) * htap[k];
             }
             let r = shr_round_by!(sum, round_0, h_half).clamp(zero, lim_v);
             store8!(temp, y * MAX_SB_SIZE + x0, r);
@@ -524,10 +506,10 @@ fn wiener_impl<P: crate::restore::pick::LrPixel>(
             let x0 = xs.min(w - 8);
             let base = y * MAX_SB_SIZE + x0;
             let c0 = base + 3 * MAX_SB_SIZE;
-            let mut sum = widen(&temp[c0..c0 + 8]).shl_const::<7>() - vbias;
+            let mut sum = lanes(widen(&temp[c0..])).shl_const::<7>() - vbias;
             for k in 0..SUBPEL_TAPS {
                 let o = base + k * MAX_SB_SIZE;
-                sum = sum + widen(&temp[o..o + 8]) * vtap[k];
+                sum = sum + lanes(widen(&temp[o..])) * vtap[k];
             }
             let r = shr_round_by!(sum, round_1, v_half).clamp(zero, pixel_max);
             store8!(dst, dst_off + y * dst_stride + x0, r);
