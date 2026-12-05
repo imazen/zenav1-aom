@@ -1,5 +1,5 @@
 # zenav1-aom-encode public API — additions from non-default features
-# features: avx512,census,rayon,trace-env
+# features: avx512,census,rayon,trace-env,zenpixels
 # (regenerated on every `cargo test` by zenutils-apidoc; ZEN_API_DOC=check verifies, =off skips).
 # Encodings: crate-name prefix stripped; auto traits collapse to a
 # count + exceptions; trait impls collapse to one roster line per
@@ -7,4 +7,25 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 
-(no additional public surface)
+## summary
+#
+#   pub modules                                 1
+#   free functions                              4
+#   inherent methods                            6
+#
+# per-module pub lines:
+#   aom_encode                       11
+
+## items (11 lines)
+
+pub fn aom_encode::key_frame::ColorDescription::from_cicp(zenpixels::cicp::Cicp, zenpixels::sample::plane::ChromaSiting) -> core::result::Result<Self, whereat::at::At<aom_encode::key_frame::KeyFrameError>>
+pub fn aom_encode::key_frame::KeyFrameConfig::from_pixels(&zenpixels::buffer::PixelView<'_>, i32) -> core::result::Result<Self, whereat::at::At<aom_encode::key_frame::KeyFrameError>>
+pub fn aom_encode::key_frame::KeyFrameConfig::from_planar(&zenpixels::buffer::PlanarView<'_>, i32) -> core::result::Result<Self, whereat::at::At<aom_encode::key_frame::KeyFrameError>>
+pub mod aom_encode::pixels
+pub fn aom_encode::pixels::encode_pixels(&zenpixels::buffer::PixelView<'_>, &aom_encode::key_frame::KeyFrameConfig) -> core::result::Result<alloc::vec::Vec<u8>, whereat::at::At<aom_encode::key_frame::KeyFrameError>>
+pub fn aom_encode::pixels::encode_pixels_with(&zenpixels::buffer::PixelView<'_>, &aom_encode::key_frame::KeyFrameConfig, &aom_encode::key_frame::EncodeConfig<'_>) -> core::result::Result<alloc::vec::Vec<u8>, whereat::at::At<aom_encode::key_frame::KeyFrameError>>
+pub fn aom_encode::pixels::encode_planar(&zenpixels::buffer::PlanarView<'_>, &aom_encode::key_frame::KeyFrameConfig) -> core::result::Result<alloc::vec::Vec<u8>, whereat::at::At<aom_encode::key_frame::KeyFrameError>>
+pub fn aom_encode::pixels::encode_planar_with(&zenpixels::buffer::PlanarView<'_>, &aom_encode::key_frame::KeyFrameConfig, &aom_encode::key_frame::EncodeConfig<'_>) -> core::result::Result<alloc::vec::Vec<u8>, whereat::at::At<aom_encode::key_frame::KeyFrameError>>
+pub fn aom_encode::video::GoodVideoConfig::from_planar(&zenpixels::buffer::PlanarView<'_>, i32) -> core::result::Result<Self, whereat::at::At<aom_encode::key_frame::KeyFrameError>>
+pub fn aom_encode::video::LookaheadGoodEncoder::encode_planar(&mut self, &zenpixels::buffer::PlanarView<'_>, &aom_encode::key_frame::EncodeConfig<'_>) -> core::result::Result<core::option::Option<alloc::vec::Vec<u8>>, whereat::at::At<aom_encode::key_frame::KeyFrameError>>
+pub fn aom_encode::video::LowDelayGoodEncoder::encode_planar(&mut self, &zenpixels::buffer::PlanarView<'_>, &aom_encode::key_frame::EncodeConfig<'_>) -> core::result::Result<alloc::vec::Vec<u8>, whereat::at::At<aom_encode::key_frame::KeyFrameError>>

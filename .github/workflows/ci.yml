@@ -96,7 +96,7 @@ jobs:
       # nextest puts every test in one pool — 57.4 min -> 341 s locally, and
       # it is what `just gate-landing` has run since 2026-09-09.
       - name: Test workspace (differential vs C oracle)
-        run: cargo nextest run --cargo-profile test-fast --workspace --no-fail-fast
+        run: cargo nextest run --cargo-profile test-fast --workspace --features zenav1-aom/zenpixels --no-fail-fast
 
       # The default-off `whereat` feature adds two located-error decode entries.
       # Nothing in `cargo test --workspace` enables it, so without this step the
@@ -466,7 +466,7 @@ jobs:
           path: upstream/build
           key: libaom-${{ runner.os }}-${{ env.LIBAOM_SHA }}-v4
       - run: cargo build -p zenav1-aom-sys-ref
-      - run: cargo clippy --profile test-fast --workspace --all-targets --features zenav1-aom-encode/__internals,zenav1-aom-decode/__internals -- -D warnings
+      - run: cargo clippy --profile test-fast --workspace --all-targets --features zenav1-aom-encode/__internals,zenav1-aom-decode/__internals,zenav1-aom/zenpixels -- -D warnings
 
   # rustdoc with warnings as errors on the four published crates (what docs.rs
   # will build): broken intra-doc links, missing docs on the consumer surfaces.

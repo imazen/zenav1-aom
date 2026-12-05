@@ -1,6 +1,6 @@
 use std::num::NonZeroU32;
 
-use crate::key_frame::{ColorDescription, KeyFrameConfig};
+use crate::key_frame::{ColorDescription, KeyFrameConfig, KeyFrameError};
 
 /// Settings shared by the low-delay and lookahead GOOD video encoders.
 #[derive(Clone, Copy, Debug)]
@@ -13,6 +13,20 @@ pub struct GoodVideoConfig {
 }
 
 impl GoodVideoConfig {
+    /// Derive the fixed format of a GOOD stream from its first zenpixels frame.
+    #[cfg(feature = "zenpixels")]
+    pub fn from_planar(
+        pixels: &zenpixels::PlanarView<'_>,
+        cq: i32,
+    ) -> Result<Self, whereat::At<KeyFrameError>> {
+        let frame = KeyFrameConfig::from_planar(pixels, cq)?;
+        let config = Self::new(frame.width, frame.height, frame.bit_depth, cq)
+            .with_chroma_sampling((!frame.monochrome).then_some((frame.ss_x, frame.ss_y)))
+            .with_color(frame.color);
+        config.validate().map_err(|err| whereat::at!(err))?;
+        Ok(config)
+    }
+
     /// Configure a single-tile video stream at constant quality (CQ 1–63).
     /// Defaults to 4:2:0, 30 fps, GOOD speed 3, 128×128 superblocks, CDEF
     /// and loop restoration. Both encoders validate the settings at creation.
@@ -131,5 +145,34 @@ impl GoodVideoConfig {
     pub fn with_cdf_update_mode(mut self, mode: u32) -> Self {
         self.frame.tools.cdf_update_mode = mode;
         self
+    }
+
+    pub(super) fn validate(&self) -> Result<Option<i32>, KeyFrameError> {
+        self.frame.validate_frame_parameters()?;
+        if !(0..=3).contains(&self.frame.cpu_used) {
+            return Err(KeyFrameError::Unsupported(
+                "GOOD video speed must be 0 through 3",
+            ));
+        }
+        if !self.frame_rate.is_finite() || self.frame_rate <= 0.0 {
+            return Err(KeyFrameError::Unsupported(
+                "video fps must be positive and finite",
+            ));
+        }
+        let tiles = self.frame.derive_tiles()?;
+        if tiles.rows != 1 || tiles.cols != 1 {
+            return Err(KeyFrameError::Unsupported(
+                "GOOD video requires a single tile",
+            ));
+        }
+        if self.frame.cq_level == 0 {
+            return Err(KeyFrameError::Unsupported(
+                "GOOD video requires a CQ level from 1 through 63",
+            ));
+        }
+        self.frame_limit
+            .map(|limit| i32::try_from(limit.get()))
+            .transpose()
+            .map_err(|_| KeyFrameError::Unsupported("video frame limit"))
     }
 }

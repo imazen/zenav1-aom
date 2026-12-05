@@ -36,8 +36,10 @@ enough = "0.4.4"
 # the `*_at` entries return `whereat::At<DecodeError>` linking the failure to
 # this crate + commit + decode-boundary location.
 whereat = { version = "0.1.5", optional = true }
+zenpixels = { version = "0.5.0", optional = true, default-features = false }
 
 [features]
+zenpixels = ["dep:zenpixels", "dep:whereat"]
 # Enable `whereat::At<DecodeError>`-returning `*_at` entries (repo/commit-linked
 # located errors). Off by default — the bare + `_with` entries always return the
 # plain category-bearing `DecodeError`.

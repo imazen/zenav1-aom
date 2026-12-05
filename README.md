@@ -62,6 +62,29 @@ Depending on any published crate pulls in **no C toolchain and no `build.rs`** â
 the C libaom oracle is a dev-dependency of the harnesses only, never a normal
 dependency of the shipping crates.
 
+### Pixel interfaces
+
+Enable the `zenpixels` feature to pass borrowed `PlanarView` frames to the
+still and GOOD video encoders and borrow decoded frames as `PlanarView`.
+Planar input supports independent row strides, 8-, 10-, and 12-bit mono,
+YCbCr 4:4:4, 4:2:2, and 4:2:0, interleaved chroma such as P010, and planar
+RGB. The still encoder also accepts packed gray, RGB, and BGR `PixelView`s.
+
+```rust,ignore
+use zenav1_aom::encode::{key_frame::KeyFrameConfig, pixels::encode_planar};
+
+let config = KeyFrameConfig::from_planar(&source, 30)?;
+let obu = encode_planar(&source, &config)?;
+let decoded = zenav1_aom::decode::frame::decode_frame_obus(&obu)?;
+let pixels = decoded.planar_view()?;
+```
+
+The adapters preserve integer codes, carry AV1 color and chroma siting, and
+reject an input whose declared format disagrees with the configured stream.
+Use `FrameDecode::cicp()` for the raw H.273 codes. The tight-slice interface
+remains available through `KeyFramePlanes::new`, with `with_strides` for
+padded rows.
+
 ## Feature support at a glance
 
 Three tables: what the **shipping encoder API** does, what the **decoder** does,

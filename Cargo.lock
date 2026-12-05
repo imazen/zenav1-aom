@@ -1105,6 +1105,7 @@ dependencies = [
  "zenav1-aom-dsp",
  "zenav1-aom-encode",
  "zenav1-aom-sys-ref",
+ "zenpixels 0.5.0",
 ]
 
 [[package]]
@@ -1132,6 +1133,7 @@ name = "zenav1-aom-encode"
 version = "0.0.1"
 dependencies = [
  "archmage",
+ "bytemuck",
  "enough",
  "smallvec",
  "whereat",
@@ -1140,6 +1142,7 @@ dependencies = [
  "zenav1-aom-sys-ref",
  "zenavif-parse",
  "zenavif-serialize",
+ "zenpixels 0.5.0",
 ]
 
 [[package]]
@@ -1211,7 +1214,7 @@ dependencies = [
  "almost-enough",
  "enough",
  "whereat",
- "zenpixels",
+ "zenpixels 0.2.16",
 ]
 
 [[package]]
@@ -1219,6 +1222,16 @@ name = "zenpixels"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5851fd39b312749a3c367a0cd3522bd95d43276cfa613e9c18df748447cef3a8"
+dependencies = [
+ "bytemuck",
+ "whereat",
+]
+
+[[package]]
+name = "zenpixels"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f5805966a788263fabc9324acc8512472b281959206770bb739b3f8da2426590"
 dependencies = [
  "bytemuck",
  "whereat",
