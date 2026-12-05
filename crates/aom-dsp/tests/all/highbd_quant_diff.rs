@@ -2,6 +2,7 @@
 //! av1_highbd_quantize_fp + aom_highbd_quantize_b (no quant matrix), log_scale
 //! 0/1/2. Wider coefficient range than lowbd (12-bit transform magnitudes).
 
+use aom_dsp::quant::simd::av1_highbd_quantize_fp_no_qmatrix_dispatch;
 use aom_dsp::quant::{aom_highbd_quantize_b_no_qmatrix, av1_highbd_quantize_fp_no_qmatrix};
 use aom_sys_ref as c;
 
@@ -54,7 +55,49 @@ fn highbd_quantize_fp_differential() {
                 assert_eq!(eob, ew, "hbd fp eob n={n} ls={log_scale}");
                 assert_eq!(q, qw, "hbd fp qcoeff n={n} ls={log_scale}");
                 assert_eq!(dq, dqw, "hbd fp dqcoeff n={n} ls={log_scale}");
+                let eob = av1_highbd_quantize_fp_no_qmatrix_dispatch(
+                    &quant, &dequant, &round, log_scale, &scan, &coeff, &mut q, &mut dq,
+                );
+                assert_eq!(eob, ew, "hbd fp dispatch eob n={n} ls={log_scale}");
+                assert_eq!(q, qw, "hbd fp dispatch qcoeff n={n} ls={log_scale}");
+                assert_eq!(dq, dqw, "hbd fp dispatch dqcoeff n={n} ls={log_scale}");
             }
+        }
+    }
+}
+
+#[test]
+fn highbd_quantize_fp_dispatch_preserves_sparse_eob_and_wrapping() {
+    let mut rng = Rng(0x_86bd_70b3_9da4_1932);
+    for scale in 0..=2 {
+        for _ in 0..512 {
+            let scan = perm(&mut rng, 64);
+            let mut coeff = [0; 64];
+            for c in coeff.iter_mut().step_by(7) {
+                *c = rng.next() as i32;
+            }
+            coeff[13] = i32::MIN;
+            let round = [rng.next() as i16, rng.next() as i16];
+            let quant = [rng.next() as i16, rng.next() as i16];
+            let dequant = [rng.next() as i16, rng.next() as i16];
+            let mut q = [0; 64];
+            let mut dq = [0; 64];
+            let eob = av1_highbd_quantize_fp_no_qmatrix(
+                &quant, &dequant, &round, scale, &scan, &coeff, &mut q, &mut dq,
+            );
+            let mut got_q = [i32::MAX; 64];
+            let mut got_dq = [i32::MAX; 64];
+            let got_eob = av1_highbd_quantize_fp_no_qmatrix_dispatch(
+                &quant,
+                &dequant,
+                &round,
+                scale,
+                &scan,
+                &coeff,
+                &mut got_q,
+                &mut got_dq,
+            );
+            assert_eq!((got_eob, got_q, got_dq), (eob, q, dq), "scale {scale}");
         }
     }
 }

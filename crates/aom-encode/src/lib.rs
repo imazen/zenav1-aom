@@ -152,8 +152,8 @@ use aom_dsp::entropy::enc::OdEcEnc;
 use aom_dsp::quant::{
     aom_highbd_quantize_b_adaptive_helper, aom_highbd_quantize_b_no_qmatrix,
     aom_highbd_quantize_b_qm, aom_quantize_b_adaptive_helper, aom_quantize_b_no_qmatrix,
-    aom_quantize_b_qm, av1_highbd_quantize_dc, av1_highbd_quantize_fp_no_qmatrix,
-    av1_highbd_quantize_fp_qm, av1_quantize_dc, av1_quantize_fp_qm,
+    aom_quantize_b_qm, av1_highbd_quantize_dc, av1_highbd_quantize_fp_qm, av1_quantize_dc,
+    av1_quantize_fp_qm,
 };
 use aom_dsp::transform::inv_txfm2d::av1_fwht4x4;
 use aom_dsp::transform::txfm2d::av1_fwd_txfm2d_into;
@@ -616,9 +616,11 @@ pub fn xform_quant_into(
             qcoeff,
             dqcoeff,
         ),
-        (QuantKind::Fp, _, _, true) => av1_highbd_quantize_fp_no_qmatrix(
-            qp.quant, qp.dequant, qp.round, log_scale, sc, src, qcoeff, dqcoeff,
-        ),
+        (QuantKind::Fp, _, _, true) => {
+            aom_dsp::quant::simd::av1_highbd_quantize_fp_no_qmatrix_dispatch(
+                qp.quant, qp.dequant, qp.round, log_scale, sc, src, qcoeff, dqcoeff,
+            )
+        }
         (QuantKind::B, Some(qm), Some(iqm), false) => aom_quantize_b_qm(
             qp.zbin,
             qp.round,
