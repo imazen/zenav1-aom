@@ -44,6 +44,77 @@
 
 use archmage::prelude::*;
 
+/// Quantize a high-bit-depth transform block. `scan` must be a permutation
+/// of the coefficient positions, as in the AV1 scan tables.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn av1_highbd_quantize_fp_no_qmatrix_dispatch(
+    quant: &[i16; 2],
+    dequant: &[i16; 2],
+    round: &[i16; 2],
+    log_scale: i32,
+    scan: &[i16],
+    coeff: &[i32],
+    qcoeff: &mut [i32],
+    dqcoeff: &mut [i32],
+) -> u16 {
+    let n = coeff.len();
+    if n == 0 {
+        return 0;
+    }
+    let _ = crate::dispatch::scalar_forced();
+    for (class, range) in [0..1, 1..n].into_iter().enumerate() {
+        let dequant = i32::from(dequant[class]);
+        let gate_shift = 1 + log_scale;
+        let threshold = (dequant + (1 << gate_shift) - 1) >> gate_shift;
+        quantize_highbd_fp_raster(
+            &coeff[range.clone()],
+            &mut qcoeff[range.clone()],
+            &mut dqcoeff[range],
+            i64::from(crate::quant::round_power_of_two(
+                i32::from(round[class]),
+                log_scale,
+            )),
+            i64::from(quant[class]),
+            dequant,
+            threshold,
+            log_scale,
+        );
+    }
+    scan[..n]
+        .iter()
+        .rposition(|&position| qcoeff[position as usize] != 0)
+        .map_or(0, |position| (position + 1) as u16)
+}
+
+// Raster order gives the vectorizer contiguous loads and stores. A reverse
+// scan of the quantized block then finds the same EOB as a forward scan of
+// the source coefficients. Keep the wide quantization product and the signed
+// wrapping dequantization product from the scalar kernel.
+#[archmage::autoversion]
+#[allow(clippy::too_many_arguments)]
+fn quantize_highbd_fp_raster(
+    coeff: &[i32],
+    qcoeff: &mut [i32],
+    dqcoeff: &mut [i32],
+    round: i64,
+    quant: i64,
+    dequant: i32,
+    threshold: i32,
+    log_scale: i32,
+) {
+    let shift = 16 - log_scale;
+    for ((&c, q), dq) in coeff.iter().zip(qcoeff).zip(dqcoeff) {
+        let sign = c >> 31;
+        let magnitude = c.wrapping_abs();
+        let qmag = (((i64::from(magnitude) + round) * quant) >> shift) as i32;
+        let qmag = if magnitude >= threshold { qmag } else { 0 };
+        let dqmag = qmag.wrapping_mul(dequant) >> log_scale;
+        *q = (qmag ^ sign).wrapping_sub(sign);
+        *dq = (dqmag ^ sign).wrapping_sub(sign);
+    }
+}
+
 /// `av1_quantize_fp_no_qmatrix` with runtime SIMD dispatch. Bit-identical to
 /// [`crate::quant::av1_quantize_fp_no_qmatrix`] (the differentially-validated scalar
 /// port) at every dispatch tier; under `AOM_FORCE_SCALAR` it IS that function.

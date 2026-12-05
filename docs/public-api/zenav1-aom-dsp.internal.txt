@@ -12,15 +12,15 @@
 #   pub modules                                 7
 #   pub types (struct/enum/trait/alias)         1
 #   pub consts/statics                          6
-#   free functions                             63
+#   free functions                             64
 #   inherent methods                           29
 #   trait roster entries (type × trait)        52
 #   auto-trait-complete types                   1
 #
 # per-module pub lines:
-#   aom_dsp                         106
+#   aom_dsp                         107
 
-## items (80 lines)
+## items (81 lines)
 
 pub const aom_dsp::transform::cospi::COS_BIT_MIN: i32
 pub const aom_dsp::transform::cospi::NEW_INV_SQRT2: i32
@@ -56,6 +56,7 @@ pub fn aom_dsp::intra::edge::upsample_intra_edge(&mut [u8], usize, usize)
 pub fn aom_dsp::intra::edge::use_upsample(i32, i32, i32, i32) -> i32
 pub fn aom_dsp::quant::QuantTuning::assert_fields_are_eq(&self)
 pub fn aom_dsp::quant::QuantizerSettings::assert_fields_are_eq(&self)
+pub fn aom_dsp::quant::simd::av1_highbd_quantize_fp_no_qmatrix_dispatch(&[i16; 2], &[i16; 2], &[i16; 2], i32, &[i16], &[i32], &mut [i32], &mut [i32]) -> u16
 pub fn aom_dsp::restore::wiener::WienerScratch::clone(&self) -> aom_dsp::restore::wiener::WienerScratch
 pub fn aom_dsp::restore::wiener::WienerScratch::default() -> aom_dsp::restore::wiener::WienerScratch
 pub fn aom_dsp::restore::wiener::WienerScratch::new() -> Self

@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenav1-aom-dsp.txt 1874 lines (supported surface) | zenav1-aom-dsp.features.txt 0 added (features: avx512,census,rayon,trace-env) | zenav1-aom-dsp.internal.txt 132 lines (77 hidden + 89 excluded-feature)
+# files: zenav1-aom-dsp.txt 1874 lines (supported surface) | zenav1-aom-dsp.features.txt 0 added (features: avx512,census,rayon,trace-env) | zenav1-aom-dsp.internal.txt 133 lines (78 hidden + 89 excluded-feature)
 # arch-unique surface: aarch64 5 | x86_64 8
 
 ## summary
