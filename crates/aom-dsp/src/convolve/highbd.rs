@@ -105,37 +105,79 @@ pub fn highbd_convolve_2d_sr(
     round_1: i32,
     bd: u32,
 ) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let _ = crate::dispatch::scalar_forced();
+    highbd_convolve_2d_rows(
+        src, src_off, src_stride, dst, dst_stride, w, h, x_filter, y_filter, round_0, round_1, bd,
+    );
+}
+
+#[archmage::autoversion]
+#[allow(clippy::too_many_arguments)]
+fn highbd_convolve_2d_rows(
+    src: &[u16],
+    src_off: usize,
+    src_stride: usize,
+    dst: &mut [u16],
+    dst_stride: usize,
+    w: usize,
+    h: usize,
+    x_filter: &[i16],
+    y_filter: &[i16],
+    round_0: i32,
+    round_1: i32,
+    bd: u32,
+) {
     let taps_x = x_filter.len();
     let taps_y = y_filter.len();
     let im_h = h + taps_y - 1;
-    let im_stride = w;
     let fo_vert = taps_y / 2 - 1;
     let fo_horiz = taps_x / 2 - 1;
     let bits = FILTER_BITS * 2 - round_0 - round_1;
 
-    let mut im = vec![0i16; im_h * im_stride];
-    let src_horiz = src_off as isize - (fo_vert * src_stride) as isize;
-    for y in 0..im_h {
-        for x in 0..w {
-            let base = src_horiz + (y * src_stride) as isize + x as isize - fo_horiz as isize;
-            let mut sum = 1i32 << (bd as i32 + FILTER_BITS - 1);
-            for (k, f) in x_filter.iter().enumerate() {
-                sum += i32::from(*f) * i32::from(src[(base + k as isize) as usize]);
+    let mut im = vec![0i16; im_h * w];
+    let mut block_row = [0; 128];
+    let mut wide_row;
+    let acc = if let Some(row) = block_row.get_mut(..w) {
+        row
+    } else {
+        wide_row = vec![0; w];
+        wide_row.as_mut_slice()
+    };
+    let src_horiz = src_off - fo_vert * src_stride - fo_horiz;
+
+    // Visit each tap in the original order, accumulating adjacent outputs
+    // together so both source loads and intermediate stores are contiguous.
+    for (y, row) in im.chunks_exact_mut(w).enumerate() {
+        let base = src_horiz + y * src_stride;
+        acc.fill(1 << (bd as i32 + FILTER_BITS - 1));
+        for (k, &f) in x_filter.iter().enumerate().filter(|&(_, &f)| f != 0) {
+            let source = &src[base + k..][..w];
+            for (sum, &pixel) in acc.iter_mut().zip(source) {
+                *sum += i32::from(f) * i32::from(pixel);
             }
-            im[y * im_stride + x] = rpo2(sum, round_0) as i16;
+        }
+        for (pixel, &sum) in row.iter_mut().zip(acc.iter()) {
+            *pixel = rpo2(sum, round_0) as i16;
         }
     }
 
     let offset_bits = bd as i32 + 2 * FILTER_BITS - round_0;
     let round_offset = (1i32 << (offset_bits - round_1)) + (1i32 << (offset_bits - round_1 - 1));
     for y in 0..h {
-        for x in 0..w {
-            let mut sum = 1i32 << offset_bits;
-            for (k, f) in y_filter.iter().enumerate() {
-                sum += i32::from(*f) * i32::from(im[(y + k) * im_stride + x]);
+        acc.fill(1 << offset_bits);
+        for (k, &f) in y_filter.iter().enumerate().filter(|&(_, &f)| f != 0) {
+            let source = &im[(y + k) * w..][..w];
+            for (sum, &pixel) in acc.iter_mut().zip(source) {
+                *sum += i32::from(f) * i32::from(pixel);
             }
+        }
+        let row = &mut dst[y * dst_stride..][..w];
+        for (pixel, &sum) in row.iter_mut().zip(acc.iter()) {
             let res = rpo2(sum, round_1) - round_offset;
-            dst[y * dst_stride + x] = clip_pixel_highbd(rpo2(res, bits), bd);
+            *pixel = clip_pixel_highbd(rpo2(res, bits), bd);
         }
     }
 }
