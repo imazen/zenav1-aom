@@ -1117,10 +1117,11 @@ mod tests {
             error_per_bit: 1,
             sad_per_bit: 1,
             linear_mv_cost: None,
+            second_pred: None,
             skip_rows: false,
         };
         // start at (0,0); the exact match is at fullmv (row=-16, col=0).
-        let (sme, r, c) = full_pixel_diamond(&sr, 0, 0, 4, SiteCfg::Nstep);
+        let (sme, r, c) = full_pixel_diamond(&sr, 0, 0, 4, SiteCfg::Nstep, &mut None);
         assert_eq!((r, c), (-16, 0), "diamond must land on the exact-repeat MV");
         // variance at the match is 0 (+ mv cost, which is 0 with zero tables).
         assert_eq!(sme, 0);
@@ -1290,6 +1291,8 @@ pub struct DvCell {
     pub mode: u8,
     pub use_intrabc: bool,
     pub skip_txfm: bool,
+    pub(crate) skip_mode: bool,
+    pub(crate) second_mv: Option<(i16, i16)>,
     /// The block's DV (1/8 pel), meaningful when `use_intrabc`.
     pub dv_row: i16,
     pub dv_col: i16,
@@ -1320,9 +1323,9 @@ impl DvCell {
             // `MB_MODE_INFO`, which is exactly why the scan can read one field.
             mv0_row: i32::from(self.dv_row),
             mv0_col: i32::from(self.dv_col),
-            mv1_row: 0,
-            mv1_col: 0,
-            compound_idx: 0,
+            mv1_row: self.second_mv.map_or(0, |mv| i32::from(mv.0)),
+            mv1_col: self.second_mv.map_or(0, |mv| i32::from(mv.1)),
+            compound_idx: i32::from(self.second_mv.is_some()),
             comp_group_idx: 0,
         }
     }
@@ -1392,12 +1395,16 @@ const NSTEP_8PT_RADII: [i32; 16] = [
 ///   8 pts with `tan = radius` at every radius. Returns `(sites[(row,col); 13],
 /// num_search_pts)`.
 fn nstep_stage_sites(radius: i32, eight_pt: bool) -> ([(i32, i32); 13], usize) {
-    let (tan, pts) = if eight_pt || radius <= 5 {
+    let (tangent, points) = if eight_pt || radius <= 5 {
         (radius, 8usize)
     } else {
         (((0.41f64 * radius as f64) as i32).max(1), 12usize)
     };
-    let s = [
+    (tangent_sites(radius, tangent), points)
+}
+
+fn tangent_sites(radius: i32, tan: i32) -> [(i32, i32); 13] {
+    [
         (0, 0),
         (-radius, 0),
         (radius, 0),
@@ -1411,8 +1418,7 @@ fn nstep_stage_sites(radius: i32, eight_pt: bool) -> ([(i32, i32); 13], usize) {
         (radius, -tan),
         (tan, radius),
         (-tan, -radius),
-    ];
-    (s, pts)
+    ]
 }
 
 /// Full-pel search-site configurations (`search_site_config`,
@@ -1426,6 +1432,8 @@ pub(crate) enum SiteCfg {
     Nstep,
     /// `init_motion_compensation_nstep`, level 1: 16 stages, always 8 points.
     Nstep8Pt,
+    /// `av1_init_motion_fpf`, halving radii with tangent points.
+    FirstPass,
     /// `init_dsmotion_compensation`, level 0: `MAX_FIRST_STEP = 1024` halving
     /// to 1 — 11 stages, 8 points.
     Diamond,
@@ -1442,7 +1450,7 @@ impl SiteCfg {
         match self {
             SiteCfg::Nstep => &NSTEP_RADII,
             SiteCfg::Nstep8Pt => &NSTEP_8PT_RADII,
-            SiteCfg::Diamond => &DIAMOND_RADII,
+            SiteCfg::Diamond | SiteCfg::FirstPass => &DIAMOND_RADII,
             SiteCfg::ClampedDiamond => &CLAMPED_DIAMOND_RADII,
         }
     }
@@ -1450,6 +1458,13 @@ impl SiteCfg {
         match self {
             SiteCfg::Nstep => nstep_stage_sites(radius, false),
             SiteCfg::Nstep8Pt => nstep_stage_sites(radius, true),
+            SiteCfg::FirstPass => {
+                let tangent = ((0.41 * f64::from(radius)) as i32).max(1);
+                (
+                    tangent_sites(radius, tangent),
+                    if radius == 1 { 8 } else { 12 },
+                )
+            }
             // `search_site_mvs[13]` of init_dsmotion_compensation (mcomp.c:405):
             // center, 4 axis, 4 diagonals — 8 points at every radius.
             SiteCfg::Diamond | SiteCfg::ClampedDiamond => {
@@ -1478,7 +1493,10 @@ impl SiteCfg {
     /// The mesh follow-on of `av1_full_pixel_search` is NSTEP-only
     /// (mcomp.c:1828 `search_method == NSTEP || search_method == NSTEP_8PT`).
     fn allows_mesh(self) -> bool {
-        matches!(self, SiteCfg::Nstep | SiteCfg::Nstep8Pt)
+        matches!(
+            self,
+            SiteCfg::Nstep | SiteCfg::Nstep8Pt | SiteCfg::FirstPass
+        )
     }
     fn from_method(m: crate::speed_features::MvSearchMethod) -> Self {
         use crate::speed_features::MvSearchMethod as M;
@@ -1561,6 +1579,7 @@ struct FullPelSearch<'a> {
     sad_per_bit: i32,
     /// Temporal filtering prices motion by distance from the zero vector.
     linear_mv_cost: Option<(u32, u32)>,
+    second_pred: Option<&'a [u16]>,
     /// `use_downsampled_sad == 2` (mcomp.c:127): the search SADs (`sdf` /
     /// `sdx4df`) are the skip-row kind — `2 * SAD(even rows)`.
     skip_rows: bool,
@@ -1608,6 +1627,17 @@ impl FullPelSearch<'_> {
     /// `vfp->sdf`: the full SAD regardless of `skip_rows`.
     #[inline]
     fn sad_full(&self, r: i32, c: i32) -> u32 {
+        if let Some(second_pred) = self.second_pred {
+            return aom_dsp::dist::highbd_sad_avg(
+                &self.src[self.src_off..],
+                self.src_stride,
+                &self.refb[self.ref_at(r, c)..],
+                self.ref_stride,
+                second_pred,
+                self.w,
+                self.h,
+            ) >> (self.bit_depth - 8);
+        }
         sad_wxh(
             self.src,
             self.src_off,
@@ -1621,6 +1651,20 @@ impl FullPelSearch<'_> {
     }
     #[inline]
     fn var_and_sse(&self, r: i32, c: i32) -> (u32, u32) {
+        if self.second_pred.is_some() {
+            return aom_dsp::dist::highbd_sub_pixel_avg_variance(
+                &self.refb[self.ref_at(r, c)..],
+                self.ref_stride,
+                0,
+                0,
+                &self.src[self.src_off..],
+                self.src_stride,
+                self.w,
+                self.h,
+                self.bit_depth,
+                self.second_pred,
+            );
+        }
         aom_dsp::dist::highbd_variance(
             &self.src[self.src_off..],
             self.src_stride,
@@ -1672,6 +1716,7 @@ fn diamond_search_sad(
     start_sad: u32,
     search_step: usize,
     cfg: SiteCfg,
+    second: &mut Option<(i32, i32)>,
 ) -> (u32, i32, i32, i32) {
     let radii = cfg.radii();
     let tot_steps = radii.len() - search_step;
@@ -1712,6 +1757,7 @@ fn diamond_search_sad(
 
         // UPDATE_SEARCH_STEP (mcomp.c:1315).
         if best_site != 0 {
+            *second = Some((best_row, best_col));
             best_row += site[best_site].0;
             best_col += site[best_site].1;
             is_off_center = true;
@@ -1732,7 +1778,7 @@ fn diamond_search_sad(
     (bestsad, best_row, best_col, num_center_steps)
 }
 
-/// `full_pixel_diamond` (mcomp.c:1481, single-ref, no cost_list / second_best).
+/// `full_pixel_diamond` (mcomp.c:1481, single-ref, no cost_list).
 /// Returns `(bestsme_var_cost, best_row, best_col)`.
 fn full_pixel_diamond(
     s: &FullPelSearch,
@@ -1740,12 +1786,13 @@ fn full_pixel_diamond(
     start_col: i32,
     step_param: usize,
     cfg: SiteCfg,
+    second: &mut Option<(i32, i32)>,
 ) -> (i64, i32, i32) {
     let (start_row, start_col) = s.clamp(start_row, start_col);
     let start_sad = s.sad_mv_cost(start_row, start_col) + s.sad(start_row, start_col);
 
     let (_sad0, mut best_row, mut best_col, n0) =
-        diamond_search_sad(s, start_row, start_col, start_sad, step_param, cfg);
+        diamond_search_sad(s, start_row, start_col, start_sad, step_param, cfg, second);
     let mut bestsme = s.var_cost(best_row, best_col);
 
     let further_steps = cfg.radii().len() as i32 - 1 - step_param as i32;
@@ -1759,6 +1806,7 @@ fn full_pixel_diamond(
             start_sad,
             step_param + n as usize,
             cfg,
+            second,
         );
         let thissme = s.var_cost(tr, tc);
         if thissme < bestsme {
@@ -1781,6 +1829,7 @@ fn exhaustive_mesh_search(
     start_col: i32,
     range: i32,
     step: i32,
+    second: &mut Option<(i32, i32)>,
 ) -> (u32, i32, i32) {
     let col_step = if step > 1 { step } else { 4 };
     let (start_row, start_col) = s.clamp(start_row, start_col);
@@ -1808,6 +1857,7 @@ fn exhaustive_mesh_search(
                 if sad < best_sad {
                     let cost = sad + s.sad_mv_cost(mr, mc);
                     if cost < best_sad {
+                        *second = Some((best_row, best_col));
                         best_sad = cost;
                         best_row = mr;
                         best_col = mc;
@@ -1832,6 +1882,7 @@ fn full_pixel_exhaustive(
     start_row: i32,
     start_col: i32,
     patterns: &[(i32, i32); 4],
+    second: &mut Option<(i32, i32)>,
 ) -> (i64, i32, i32) {
     const K_MIN_RANGE: i32 = 7;
     const K_MAX_RANGE: i32 = 256;
@@ -1849,12 +1900,13 @@ fn full_pixel_exhaustive(
     range = range.max((5 * best_row.abs().max(best_col.abs())) / 4);
     range = range.min(K_MAX_RANGE);
     let interval = interval.max(range / baseline_interval_divisor);
-    let (mut best_sad, r, c) = exhaustive_mesh_search(s, best_row, best_col, range, interval);
+    let (mut best_sad, r, c) =
+        exhaustive_mesh_search(s, best_row, best_col, range, interval, second);
     best_row = r;
     best_col = c;
     if interval > K_MIN_INTERVAL && range > K_MIN_RANGE {
         for &(rg, iv) in &patterns[1..] {
-            let (bs, r2, c2) = exhaustive_mesh_search(s, best_row, best_col, rg, iv);
+            let (bs, r2, c2) = exhaustive_mesh_search(s, best_row, best_col, rg, iv, second);
             best_sad = bs;
             best_row = r2;
             best_col = c2;
@@ -1892,9 +1944,10 @@ fn full_pixel_search_with_mesh(
     mi_h: usize,
     mesh_thresh: i64,
     mesh_patterns: &[(i32, i32); 4],
+    second: &mut Option<(i32, i32)>,
 ) -> (i64, i32, i32) {
     let (mut var, mut best_row, mut best_col) =
-        full_pixel_diamond(s, start_row, start_col, step_param, cfg);
+        full_pixel_diamond(s, start_row, start_col, step_param, cfg, second);
     let log2_mi = (mi_w.trailing_zeros() + mi_h.trailing_zeros()) as i64;
     let run_mesh = cfg.allows_mesh() && var > (mesh_thresh >> (10 - log2_mi));
     if s.skip_rows {
@@ -1916,11 +1969,12 @@ fn full_pixel_search_with_mesh(
                 mi_h,
                 mesh_thresh,
                 mesh_patterns,
+                second,
             );
         }
     }
     if run_mesh {
-        let (var_ex, mr, mc) = full_pixel_exhaustive(s, best_row, best_col, mesh_patterns);
+        let (var_ex, mr, mc) = full_pixel_exhaustive(s, best_row, best_col, mesh_patterns, second);
         if var_ex < var {
             var = var_ex;
             best_row = mr;
@@ -1995,9 +2049,17 @@ pub fn full_pixel_search_inter(
         error_per_bit,
         sad_per_bit,
         linear_mv_cost: None,
+        second_pred: None,
         skip_rows: false,
     };
-    full_pixel_diamond(&s, full_ref_row, full_ref_col, step_param, SiteCfg::Nstep)
+    full_pixel_diamond(
+        &s,
+        full_ref_row,
+        full_ref_col,
+        step_param,
+        SiteCfg::Nstep,
+        &mut None,
+    )
 }
 
 /// Full-pel luma search from a zero predictor for the 16×16 blocks in
@@ -2038,6 +2100,7 @@ pub(crate) fn simple_motion_search_sse(
         error_per_bit,
         sad_per_bit,
         linear_mv_cost: None,
+        second_pred: None,
         skip_rows,
     };
     let (_, row, col) = full_pixel_search_with_mesh(
@@ -2050,6 +2113,7 @@ pub(crate) fn simple_motion_search_sse(
         4,
         1 << 26,
         &good_quality_mesh_pattern(speed),
+        &mut None,
     );
     (row, col, search.var_and_sse(row, col).1)
 }
@@ -2073,13 +2137,36 @@ pub(crate) fn good_fullpel_motion_search(
     method: SiteCfg,
     speed: i32,
     mesh_threshold: i64,
-) -> ((i32, i32), (u32, u32)) {
+    second: &mut Option<(i32, i32)>,
+) -> ((i32, i32), (u32, u32), i64) {
+    let search = fullpel_motion_inputs(p, bit_depth, skip_rows, None);
+    let (cost, y, x) = full_pixel_search_with_mesh(
+        &search,
+        fullpel_start.0,
+        fullpel_start.1,
+        p.step_param,
+        method,
+        p.w / 4,
+        p.h / 4,
+        mesh_threshold,
+        &good_quality_mesh_pattern(speed),
+        second,
+    );
+    ((y * 8, x * 8), search.var_and_sse(y, x), cost)
+}
+
+fn fullpel_motion_inputs<'a>(
+    p: &crate::inter_me::SingleMotionSearchParams<'a>,
+    bit_depth: u8,
+    skip_rows: bool,
+    second_pred: Option<&'a [u16]>,
+) -> FullPelSearch<'a> {
     let (row, col) = p.ref_mv;
     let mut limits = p.mv_limits;
     set_mv_search_range(&mut limits, row, col);
     let full_ref_row = get_fullmv_from_mv(row);
     let full_ref_col = get_fullmv_from_mv(col);
-    let search = FullPelSearch {
+    FullPelSearch {
         src: p.src,
         src_off: p.src_off,
         refb: p.refb,
@@ -2098,20 +2185,21 @@ pub(crate) fn good_fullpel_motion_search(
         error_per_bit: p.error_per_bit,
         sad_per_bit: p.sad_per_bit,
         linear_mv_cost: None,
+        second_pred,
         skip_rows,
-    };
-    let (_, y, x) = full_pixel_search_with_mesh(
-        &search,
-        fullpel_start.0,
-        fullpel_start.1,
-        p.step_param,
-        method,
-        p.w / 4,
-        p.h / 4,
-        mesh_threshold,
-        &good_quality_mesh_pattern(speed),
-    );
-    ((y * 8, x * 8), search.var_and_sse(y, x))
+    }
+}
+
+pub(crate) fn compound_fullpel_motion_search(
+    p: &crate::inter_me::SingleMotionSearchParams<'_>,
+    start: (i32, i32),
+    bit_depth: u8,
+    method: SiteCfg,
+    second_pred: &[u16],
+) -> ((i32, i32), (u32, u32)) {
+    let search = fullpel_motion_inputs(p, bit_depth, false, Some(second_pred));
+    let (_, row, col) = full_pixel_diamond(&search, start.0, start.1, 5, method, &mut None);
+    ((row * 8, col * 8), search.var_and_sse(row, col))
 }
 
 pub(crate) fn temporal_filter_fullpel_search(
@@ -2144,10 +2232,18 @@ pub(crate) fn temporal_filter_fullpel_search(
         error_per_bit: 0,
         sad_per_bit: 0,
         linear_mv_cost: Some(linear_mv_cost),
+        second_pred: None,
         skip_rows,
     };
     let run = |search: &FullPelSearch| {
-        full_pixel_diamond(search, start.0, start.1, p.step_param, SiteCfg::Nstep)
+        full_pixel_diamond(
+            search,
+            start.0,
+            start.1,
+            p.step_param,
+            SiteCfg::Nstep,
+            &mut None,
+        )
     };
     let (mut cost, mut y, mut x) = run(&search);
     if skip_rows {
@@ -2165,7 +2261,7 @@ pub(crate) fn temporal_filter_fullpel_search(
         } else {
             good_quality_mesh_pattern(speed)
         };
-        let (mesh_cost, my, mx) = full_pixel_exhaustive(&search, y, x, &patterns);
+        let (mesh_cost, my, mx) = full_pixel_exhaustive(&search, y, x, &patterns, &mut None);
         if mesh_cost < cost {
             (y, x) = (my, mx);
         }
@@ -2322,6 +2418,9 @@ pub struct IntrabcLeafArgs<'a> {
     pub mi_col: i32,
     pub mi_rows: i32,
     pub mi_cols: i32,
+    /// Visible pixels from the block origin when transform border padding is enabled.
+    pub luma_pixels_to_frame_edge: Option<(usize, usize)>,
+    pub chroma_pixels_to_frame_edge: Option<(usize, usize)>,
     /// Tile bounds in mi units (single-tile: 0..mi_rows/cols).
     pub tile: DvTileBounds,
     pub mib_size_log2: i32,
@@ -2381,6 +2480,8 @@ pub struct IntrabcLeafArgs<'a> {
     pub tx_type_costs: &'a aom_dsp::txb::TxTypeCosts,
     pub sharpness: i32,
     pub enable_optimize_b: TrellisOptType,
+    /// Select the reduced chroma coefficient-optimization multiplier.
+    pub use_chroma_trellis_rd_mult: bool,
     pub qm_levels: Option<[usize; 3]>,
     /// Entropy neighbour ctx slices at this block (per plane, like the
     /// intra leaf) for the coeff-arm txb_skip/dc_sign contexts. FULL tile
@@ -2665,8 +2766,14 @@ pub fn rd_pick_intrabc_mode_sb(
                 // (av1_enc_build_inter_predictor) predicts from the recon.
                 let ref_off =
                     (a.off_y as i64 + i64::from(fm_r) * a.stride as i64 + i64::from(fm_c)) as usize;
-                let var = variance_wxh(
-                    a.src_y, a.off_y, a.stride, a.src_y, ref_off, a.stride, bw, bh,
+                let (var, _) = aom_dsp::dist::highbd_variance(
+                    &a.src_y[a.off_y..],
+                    a.stride,
+                    &a.src_y[ref_off..],
+                    a.stride,
+                    bw,
+                    bh,
+                    a.bd,
                 );
                 let cost = i64::from(var)
                     + i64::from(mv_err_cost(
@@ -2701,7 +2808,7 @@ pub fn rd_pick_intrabc_mode_sb(
                 ref_stride: a.stride,
                 w: bw,
                 h: bh,
-                bit_depth: 8,
+                bit_depth: a.bd,
                 limits: lim,
                 dv: a.dv_costs,
                 ref_row_sub: ref_r,
@@ -2711,6 +2818,7 @@ pub fn rd_pick_intrabc_mode_sb(
                 error_per_bit: a.error_per_bit,
                 sad_per_bit: a.sad_per_bit,
                 linear_mv_cost: None,
+                second_pred: None,
                 // `use_downsampled_sad == 2 && block_size_high[bsize] >= 16`
                 // (mcomp.c:127).
                 skip_rows: a.mv_sf.use_downsampled_sad == 2 && bh >= 16,
@@ -2725,6 +2833,7 @@ pub fn rd_pick_intrabc_mode_sb(
                 mi_h,
                 a.mv_sf.exhaustive_searches_thresh,
                 &INTRABC_MESH_PATTERNS[a.mv_sf.mesh_speed],
+                &mut None,
             );
             // C updates `bestsme` here too; nothing reads it again in this
             // envelope, so only the winner move is kept.
@@ -2820,6 +2929,22 @@ pub fn rd_pick_intrabc_mode_sb(
                 }
             }
         }
+        if let Some((cols, rows)) = a.luma_pixels_to_frame_edge {
+            let (cols, rows) = (bw.min(cols), bh.min(rows));
+            if cols < bw || rows < bh {
+                // av1_subtract_plane pads before predict_skip_txfm reads
+                // the full block. The SSE above uses the visible samples.
+                crate::border_pad::fill_residue_outside_frame(
+                    &mut luma_resid,
+                    bw,
+                    bw,
+                    bh,
+                    cols,
+                    rows,
+                    0, // DCT_DCT
+                );
+            }
+        }
         // C's `predict_skip_txfm` arm (LUMA) forces skip_txfm=1 and BYPASSES
         // the coeff arm — inside `av1_pick_uniform_tx_size_type_yrd` it is
         // additionally gated on `!xd->lossless[mbmi->segment_id]`
@@ -2897,8 +3022,9 @@ pub fn rd_pick_intrabc_mode_sb(
                     0,
                 );
                 let env = crate::var_tx::VarTxEnv {
-                    pixels_to_frame_edge: None,
-                    is_lf_update: false,
+                    pixels_to_frame_edge: a.luma_pixels_to_frame_edge,
+                    update_type: crate::rd::FrameUpdateType::Kf,
+                    tx_type_probs: None,
                     bsize: a.bsize,
                     max_blocks_wide: ymbw,
                     max_blocks_high: ymbh,
@@ -3055,8 +3181,8 @@ pub fn rd_pick_intrabc_mode_sb(
             );
             let uenv = crate::var_tx::InterUvEnv {
                 refine_plane_budget: false,
-                pixels_to_frame_edge: None,
-                use_chroma_trellis_rd_mult: true,
+                pixels_to_frame_edge: a.chroma_pixels_to_frame_edge,
+                use_chroma_trellis_rd_mult: a.use_chroma_trellis_rd_mult,
                 plane_bsize,
                 uv_tx_size: uv_tx,
                 max_blocks_wide: vis_w,

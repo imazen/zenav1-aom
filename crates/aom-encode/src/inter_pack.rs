@@ -80,7 +80,10 @@ pub struct InterMotionSyntax {
 
 impl InterMotionSyntax {
     pub(crate) fn drl_rate(self, mode: i32, costs: &crate::inter_costs::InterModeCosts) -> i32 {
-        let start = i32::from(mode == NEARMV);
+        let start = i32::from(aom_dsp::entropy::partition::have_nearmv_in_inter_mode(mode));
+        if start == 0 && mode != NEWMV && mode != crate::rdopt_mv::PredMode::NewNewMv as i32 {
+            return 0;
+        }
         let mut rate = 0;
         for i in start..start + 2 {
             if self.count <= i + 1 {
@@ -99,6 +102,57 @@ impl InterMotionSyntax {
             }
         }
         rate
+    }
+}
+
+/// Write a regular two-reference prediction with the plain compound average.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_compound_prediction(
+    enc: &mut OdEcEnc,
+    cdfs: &mut InterFrameCdfs,
+    info: &InterLeafSyntax,
+    ref1: i8,
+    second_delta: (i32, i32),
+    compound_context: usize,
+    reference_context: crate::inter_costs::compound::CompoundRefContexts,
+    intra_inter_ctx: usize,
+) {
+    use aom_dsp::entropy::partition as ep;
+
+    ep::write_is_inter(enc, &mut cdfs.intra_inter[intra_inter_ctx], false, false, 1);
+    let comp_inter = cdfs
+        .comp_inter
+        .as_mut()
+        .expect("compound needs reference-mode selection");
+    aom_dsp::entropy::cdf::write_symbol(enc, 1, &mut comp_inter[compound_context], 2);
+    cdfs.compound
+        .write_reference(enc, reference_context, [info.ref_frame0, ref1]);
+    ep::write_inter_compound_mode(
+        enc,
+        &mut cdfs.compound.mode[info.mode_context as usize],
+        info.inter_mode,
+    );
+    if let Some(mv) = info.motion {
+        ep::write_drl_idx(
+            enc,
+            &mut cdfs.drl,
+            info.inter_mode,
+            mv.ref_idx,
+            mv.count,
+            &mv.weight,
+        );
+        let [row, col] = &mut cdfs.nmv_components;
+        ep::write_inter_block_mvs(
+            enc,
+            info.inter_mode,
+            true,
+            [mv.delta.0, second_delta.0],
+            [mv.delta.1, second_delta.1],
+            mv.precision,
+            &mut cdfs.nmv_joints,
+            row,
+            col,
+        );
     }
 }
 
@@ -135,7 +189,7 @@ pub fn write_inter_leaf_mode_info(
     // --- step 3: write_skip ---
     write_skip(enc, skip_cdf, false, info.skip_txfm);
 
-    write_inter_leaf_prediction(enc, inter_cdfs, ctx, info);
+    write_inter_leaf_prediction(enc, inter_cdfs, ctx, info, None);
 }
 
 /// Write the prediction fields after skip and any post-skip CDEF literal.
@@ -144,6 +198,7 @@ pub(crate) fn write_inter_leaf_prediction(
     inter_cdfs: &mut InterFrameCdfs,
     ctx: &InterLeafCtx,
     info: &InterLeafSyntax,
+    comp_ctx: Option<usize>,
 ) {
     // --- step 7: write_is_inter ---
     write_is_inter(
@@ -165,6 +220,16 @@ pub(crate) fn write_inter_leaf_prediction(
         "inter pack envelope covers the single-reference inter modes only (got mode {})",
         info.inter_mode
     );
+
+    if let Some(ctx) = comp_ctx
+        && let Some(cdf) = &mut inter_cdfs.comp_inter
+    {
+        if inter_cdfs.signal_reference_mode {
+            aom_dsp::entropy::cdf::write_symbol(enc, 0, &mut cdf[ctx], 2);
+        } else if enc.allow_update_cdf {
+            aom_dsp::entropy::cdf::update_cdf(&mut cdf[ctx], 0, 2);
+        }
+    }
 
     // --- step 8: write_ref_frames (single-reference cascade) ---
     // The blob carries each single-ref slot pre-selected by its own prediction

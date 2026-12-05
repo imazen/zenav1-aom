@@ -270,6 +270,8 @@ pub struct CflPredict<'a> {
 /// data (one struct shared by both planes; the per-candidate mode fields are
 /// arguments). Frame-interior blocks.
 pub struct UvRdEnv<'a> {
+    /// Actual frame edges when the encoder pads transform residuals.
+    pub frame_edge: Option<crate::border_pad::FrameEdge>,
     // intra_avail geometry (LUMA bsize + actual mi position; chroma
     // availability flags are the `xd->chroma_up/left_available` values).
     pub sb_size: usize,
@@ -656,296 +658,353 @@ pub fn txfm_rd_in_plane_uv_p(
             while blk_row < unit_h {
                 let mut blk_col = chunk_c;
                 while blk_col < unit_w {
-            if exit_early {
-                return None; // intra: exit_early alone invalidates
-            }
-            let txb_off = env.ref_off[pi] + (blk_row * env.ref_stride + blk_col) * 4;
-            if let Some(pal) = palette {
-                // av1_predict_intra_block's use_palette arm (plane 1/2): the
-                // colour-index map fill — no spatial prediction.
-                let colors = if plane == 1 {
-                    pal.colors_u
-                } else {
-                    pal.colors_v
-                };
-                let (x, y) = (blk_col * 4, blk_row * 4);
-                for r in 0..txh {
-                    for c in 0..txw {
-                        recon[txb_off + r * env.ref_stride + c] =
-                            colors[pal.map[(r + y) * pal.map_stride + c + x] as usize];
+                    if exit_early {
+                        return None; // intra: exit_early alone invalidates
                     }
-                }
-            } else {
-                predict_uv_txb(
-                    env,
-                    recon,
-                    plane,
-                    uv_mode,
-                    angle_delta_uv,
-                    cfl.as_deref_mut(),
-                    tx_size,
-                    blk_row,
-                    blk_col,
-                    txb_off,
-                );
-            }
-            if uv_dbg_target().is_some_and(|(r, c)| r == env.mi_row && c == env.mi_col)
-
-            {
-                let mut ph = 0u64;
-                for r in 0..txh {
-                    for c in 0..txw {
-                        ph = ph
-                            .wrapping_mul(31)
-                            .wrapping_add(recon[txb_off + r * env.ref_stride + c] as u64);
-                    }
-                }
-                let (pw, phx) = plane_px_dims(env.bsize, env.ss_x, env.ss_y);
-                let mut sh = 0u64;
-                let srcp = env.src(plane);
-                for r in 0..phx as usize {
-                    for c in 0..pw as usize {
-                        sh = sh
-                            .wrapping_mul(31)
-                            .wrapping_add(srcp[env.src_off[pi] + r * env.src_stride + c] as u64);
-                    }
-                }
-                let mut ah = 0u64;
-                let mut lh = 0u64;
-                if txb_off > env.ref_stride {
-                    for c in -1..(2 * txw) as isize {
-                        ah = ah.wrapping_mul(31).wrapping_add(
-                            recon[(txb_off as isize - env.ref_stride as isize + c) as usize]
-                                as u64,
+                    let txb_off = env.ref_off[pi] + (blk_row * env.ref_stride + blk_col) * 4;
+                    if let Some(pal) = palette {
+                        // av1_predict_intra_block's use_palette arm (plane 1/2): the
+                        // colour-index map fill — no spatial prediction.
+                        let colors = if plane == 1 {
+                            pal.colors_u
+                        } else {
+                            pal.colors_v
+                        };
+                        let (x, y) = (blk_col * 4, blk_row * 4);
+                        for r in 0..txh {
+                            for c in 0..txw {
+                                recon[txb_off + r * env.ref_stride + c] =
+                                    colors[pal.map[(r + y) * pal.map_stride + c + x] as usize];
+                            }
+                        }
+                    } else {
+                        predict_uv_txb(
+                            env,
+                            recon,
+                            plane,
+                            uv_mode,
+                            angle_delta_uv,
+                            cfl.as_deref_mut(),
+                            tx_size,
+                            blk_row,
+                            blk_col,
+                            txb_off,
                         );
                     }
-                    for r in -1..(2 * txh) as isize {
-                        lh = lh.wrapping_mul(31).wrapping_add(
-                            recon[(txb_off as isize + r * env.ref_stride as isize - 1) as usize]
-                                as u64,
+                    if uv_dbg_target().is_some_and(|(r, c)| r == env.mi_row && c == env.mi_col) {
+                        let mut ph = 0u64;
+                        for r in 0..txh {
+                            for c in 0..txw {
+                                ph = ph
+                                    .wrapping_mul(31)
+                                    .wrapping_add(recon[txb_off + r * env.ref_stride + c] as u64);
+                            }
+                        }
+                        let (pw, phx) = plane_px_dims(env.bsize, env.ss_x, env.ss_y);
+                        let mut sh = 0u64;
+                        let srcp = env.src(plane);
+                        for r in 0..phx as usize {
+                            for c in 0..pw as usize {
+                                sh = sh.wrapping_mul(31).wrapping_add(
+                                    srcp[env.src_off[pi] + r * env.src_stride + c] as u64,
+                                );
+                            }
+                        }
+                        let mut ah = 0u64;
+                        let mut lh = 0u64;
+                        if txb_off > env.ref_stride {
+                            for c in -1..(2 * txw) as isize {
+                                ah = ah.wrapping_mul(31).wrapping_add(
+                                    recon[(txb_off as isize - env.ref_stride as isize + c) as usize]
+                                        as u64,
+                                );
+                            }
+                            for r in -1..(2 * txh) as isize {
+                                lh = lh.wrapping_mul(31).wrapping_add(
+                                    recon[(txb_off as isize + r * env.ref_stride as isize - 1)
+                                        as usize] as u64,
+                                );
+                            }
+                        }
+                        aom_dsp::trace_out!(
+                            "[ppred] mi({},{}) pl{} uv={} adelta={} blk({},{}) pred={:x} src={:x} ab={:x} lf={:x}",
+                            env.mi_row,
+                            env.mi_col,
+                            plane,
+                            uv_mode,
+                            angle_delta_uv,
+                            blk_row,
+                            blk_col,
+                            ph,
+                            sh,
+                            ah,
+                            lh
                         );
+                        {
+                            let mode2 = get_uv_mode(uv_mode) as usize;
+                            let (wpx2, hpx2) = plane_px_dims(env.bsize, env.ss_x, env.ss_y);
+                            let (ab2, ar2, ac2) = uv_avail_geom(
+                                env.bsize, env.mi_row, env.mi_col, env.ss_x, env.ss_y,
+                            );
+                            let (nt, ntr, nl, nbl) = intra_avail(
+                                env.sb_size,
+                                ab2,
+                                ar2,
+                                ac2,
+                                env.chroma_up_available,
+                                env.chroma_left_available,
+                                env.tile_col_end,
+                                env.tile_row_end,
+                                env.partition,
+                                tx_size,
+                                env.ss_x as i32,
+                                env.ss_y as i32,
+                                blk_row as i32,
+                                blk_col as i32,
+                                wpx2,
+                                hpx2,
+                                env.mi_cols,
+                                env.mi_rows,
+                                mode2,
+                                angle_delta_uv * 3,
+                                false,
+                            );
+                            aom_dsp::trace_out!(
+                                "[pav] mi({},{}) pl{} uv={} adelta={} blk({},{}) nt={} ntr={} nl={} nbl={} ft={} def={}",
+                                env.mi_row,
+                                env.mi_col,
+                                plane,
+                                uv_mode,
+                                angle_delta_uv,
+                                blk_row,
+                                blk_col,
+                                nt,
+                                ntr,
+                                nl,
+                                nbl,
+                                env.filter_type,
+                                env.disable_edge_filter
+                            );
+                        }
+                        if txb_off > env.ref_stride {
+                            eprint!("[pab] mi({},{}) pl{}:", env.mi_row, env.mi_col, plane);
+                            for c in -1..(2 * txw) as isize {
+                                eprint!(
+                                    " {}",
+                                    recon
+                                        [(txb_off as isize - env.ref_stride as isize + c) as usize]
+                                );
+                            }
+                            aom_dsp::trace_out!("");
+                        }
                     }
-                }
-                aom_dsp::trace_out!(
-                    "[ppred] mi({},{}) pl{} uv={} adelta={} blk({},{}) pred={:x} src={:x} ab={:x} lf={:x}",
-                    env.mi_row, env.mi_col, plane, uv_mode, angle_delta_uv,
-                    blk_row, blk_col, ph, sh, ah, lh
-                );
-                {
-                    let mode2 = get_uv_mode(uv_mode) as usize;
-                    let (wpx2, hpx2) = plane_px_dims(env.bsize, env.ss_x, env.ss_y);
-                    let (ab2, ar2, ac2) =
-                        uv_avail_geom(env.bsize, env.mi_row, env.mi_col, env.ss_x, env.ss_y);
-                    let (nt, ntr, nl, nbl) = intra_avail(
-                        env.sb_size, ab2, ar2, ac2,
-                        env.chroma_up_available, env.chroma_left_available,
-                        env.tile_col_end, env.tile_row_end, env.partition, tx_size,
-                        env.ss_x as i32, env.ss_y as i32, blk_row as i32, blk_col as i32,
-                        wpx2, hpx2, env.mi_cols, env.mi_rows, mode2, angle_delta_uv * 3, false,
+                    // av1_subtract_txb — the prediction stays in the recon plane and
+                    // is read at `ref_stride` (C's `pd->dst` form). The tight snapshot
+                    // this replaced was a per-row copy OUT of `recon`, taken only to
+                    // feed this subtract and the search's `pred` — and `residual`'s
+                    // re-zero was dead work: subtract overwrites `[0, txw*txh)` before
+                    // any read (the len must still land exactly on txw*txh —
+                    // `xform_quant_into` asserts it).
+                    let src = env.src(plane);
+                    let src_txb_off = env.src_off[pi] + (blk_row * env.src_stride + blk_col) * 4;
+                    if walk.residual.len() < txw * txh {
+                        walk.residual.resize(txw * txh, 0);
+                    }
+                    let residual = &mut walk.residual[..txw * txh];
+                    aom_dsp::dist::highbd_subtract_block(
+                        txh,
+                        txw,
+                        residual,
+                        txw,
+                        &src[src_txb_off..],
+                        env.src_stride,
+                        &recon[txb_off..],
+                        env.ref_stride,
                     );
-                    aom_dsp::trace_out!(
-                        "[pav] mi({},{}) pl{} uv={} adelta={} blk({},{}) nt={} ntr={} nl={} nbl={} ft={} def={}",
-                        env.mi_row, env.mi_col, plane, uv_mode, angle_delta_uv,
-                        blk_row, blk_col, nt, ntr, nl, nbl, env.filter_type,
-                        env.disable_edge_filter
-                    );
-                }
-                if txb_off > env.ref_stride {
-                    eprint!("[pab] mi({},{}) pl{}:", env.mi_row, env.mi_col, plane);
-                    for c in -1..(2 * txw) as isize {
-                        eprint!(
-                            " {}",
-                            recon[(txb_off as isize - env.ref_stride as isize + c) as usize]
+                    if uv_dbg_target().is_some_and(|(r, c)| r == env.mi_row && c == env.mi_col) {
+                        let mut rh = 0u64;
+                        let mut sh = 0u64;
+                        for r in 0..txh {
+                            for c in 0..txw {
+                                rh = rh
+                                    .wrapping_mul(31)
+                                    .wrapping_add(residual[r * txw + c] as u16 as u64);
+                                sh = sh
+                                    .wrapping_mul(31)
+                                    .wrapping_add(src[src_txb_off + r * env.src_stride + c] as u64);
+                            }
+                        }
+                        aom_dsp::trace_out!(
+                            "[pres] mi({},{}) pl{} uv={} adelta={} blk({},{}) res={:x} src={:x}",
+                            env.mi_row,
+                            env.mi_col,
+                            plane,
+                            uv_mode,
+                            angle_delta_uv,
+                            blk_row,
+                            blk_col,
+                            rh,
+                            sh
                         );
                     }
-                    aom_dsp::trace_out!("");
-                }
-            }
-            // av1_subtract_txb — the prediction stays in the recon plane and
-            // is read at `ref_stride` (C's `pd->dst` form). The tight snapshot
-            // this replaced was a per-row copy OUT of `recon`, taken only to
-            // feed this subtract and the search's `pred` — and `residual`'s
-            // re-zero was dead work: subtract overwrites `[0, txw*txh)` before
-            // any read (the len must still land exactly on txw*txh —
-            // `xform_quant_into` asserts it).
-            let src = env.src(plane);
-            let src_txb_off = env.src_off[pi] + (blk_row * env.src_stride + blk_col) * 4;
-            if walk.residual.len() < txw * txh {
-                walk.residual.resize(txw * txh, 0);
-            }
-            let residual = &mut walk.residual[..txw * txh];
-            aom_dsp::dist::highbd_subtract_block(
-                txh,
-                txw,
-                residual,
-                txw,
-                &src[src_txb_off..],
-                env.src_stride,
-                &recon[txb_off..],
-                env.ref_stride,
-            );
-            if uv_dbg_target().is_some_and(|(r, c)| r == env.mi_row && c == env.mi_col)
 
-            {
-                let mut rh = 0u64;
-                let mut sh = 0u64;
-                for r in 0..txh {
-                    for c in 0..txw {
-                        rh = rh
-                            .wrapping_mul(31)
-                            .wrapping_add(residual[r * txw + c] as u16 as u64);
-                        sh = sh
-                            .wrapping_mul(31)
-                            .wrapping_add(src[src_txb_off + r * env.src_stride + c] as u64);
+                    let bctx = crate::BlockContext {
+                        plane_bsize,
+                        plane,
+                        above: &t_above[blk_col..],
+                        left: &t_left[blk_row..],
+                    };
+                    // Chroma frame-edge visible extent of THIS txb (subsampled).
+                    let (mut vis_c, mut vis_r) = get_txb_visible_dimensions(
+                        MI_W[plane_bsize] * 4,
+                        MI_H[plane_bsize] * 4,
+                        txw,
+                        txh,
+                        blk_row,
+                        blk_col,
+                        mb_to_right,
+                        mb_to_bottom,
+                        env.ss_x as u32,
+                        env.ss_y as u32,
+                    );
+                    if let Some(edge) = env.frame_edge {
+                        (vis_c, vis_r) = edge.visible(
+                            (env.ss_x, env.ss_y),
+                            (MI_W[plane_bsize] * 4, MI_H[plane_bsize] * 4),
+                            (blk_col, blk_row),
+                            (txw, txh),
+                        );
                     }
-                }
-                aom_dsp::trace_out!(
-                    "[pres] mi({},{}) pl{} uv={} adelta={} blk({},{}) res={:x} src={:x}",
-                    env.mi_row, env.mi_col, plane, uv_mode, angle_delta_uv,
-                    blk_row, blk_col, rh, sh
-                );
-            }
+                    let inp = TxTypeSearchInputs {
+                        residual,
+                        src,
+                        src_off: src_txb_off,
+                        src_stride: env.src_stride,
+                        pred: &recon[txb_off..],
+                        pred_stride: env.ref_stride,
+                        pred_u8: None,
+                        tx_size,
+                        plane,
+                        uv_mode,
+                        mode: env.luma_mode,
+                        use_filter_intra: env.luma_use_fi,
+                        filter_intra_mode: env.luma_fi_mode,
+                        lossless: env.lossless,
+                        reduced_tx_set_used: env.reduced_tx_set_used,
+                        bd: env.bd,
+                        rows: env.rows(plane),
+                        bctx: &bctx,
+                        rdmult: env.rdmult,
+                        coeff_costs: env.coeff_costs,
+                        tx_type_costs: env.tx_type_costs,
+                        visible_cols: vis_c,
+                        visible_rows: vis_r,
+                        qm_level: env.qm_levels.map(|l| l[plane]),
+                        predict_skip_zero_blk_rate,
+                    };
+                    // Same unguarded C subtraction as `txfm_rd_in_plane_intra`'s luma
+                    // walk (tx_search.c `block_rd_txfm` is plane-generic) -- replicate
+                    // C's raw int64_t wraparound with `wrapping_sub`, not
+                    // `saturating_sub`. See the detailed comment at
+                    // `tx_search::txfm_rd_in_plane_intra`'s analogous call site.
+                    let win = crate::tx_search::search_tx_type_intra_with_padding(
+                        &inp,
+                        pol,
+                        ref_best_rd.wrapping_sub(current_rd),
+                        env.frame_edge.is_some(),
+                        None,
+                        search,
+                    )
+                    .expect("search_tx_type always yields a winner");
 
-            let bctx = crate::BlockContext {
-                plane_bsize,
-                plane,
-                above: &t_above[blk_col..],
-                left: &t_left[blk_row..],
-            };
-            // Chroma frame-edge visible extent of THIS txb (subsampled).
-            let (vis_c, vis_r) = get_txb_visible_dimensions(
-                MI_W[plane_bsize] * 4,
-                MI_H[plane_bsize] * 4,
-                txw,
-                txh,
-                blk_row,
-                blk_col,
-                mb_to_right,
-                mb_to_bottom,
-                env.ss_x as u32,
-                env.ss_y as u32,
-            );
-            let inp = TxTypeSearchInputs {
-                residual,
-                src,
-                src_off: src_txb_off,
-                src_stride: env.src_stride,
-                pred: &recon[txb_off..],
-                pred_stride: env.ref_stride,
-                pred_u8: None,
-                tx_size,
-                plane,
-                uv_mode,
-                mode: env.luma_mode,
-                use_filter_intra: env.luma_use_fi,
-                filter_intra_mode: env.luma_fi_mode,
-                lossless: env.lossless,
-                reduced_tx_set_used: env.reduced_tx_set_used,
-                bd: env.bd,
-                rows: env.rows(plane),
-                bctx: &bctx,
-                rdmult: env.rdmult,
-                coeff_costs: env.coeff_costs,
-                tx_type_costs: env.tx_type_costs,
-                visible_cols: vis_c,
-                visible_rows: vis_r,
-                qm_level: env.qm_levels.map(|l| l[plane]),
-                predict_skip_zero_blk_rate,
-            };
-            // Same unguarded C subtraction as `txfm_rd_in_plane_intra`'s luma
-            // walk (tx_search.c `block_rd_txfm` is plane-generic) -- replicate
-            // C's raw int64_t wraparound with `wrapping_sub`, not
-            // `saturating_sub`. See the detailed comment at
-            // `tx_search::txfm_rd_in_plane_intra`'s analogous call site.
-            let win = crate::tx_search::search_tx_type_intra_into(
-                &inp,
-                pol,
-                ref_best_rd.wrapping_sub(current_rd),
-                search,
-            )
-            .expect("search_tx_type always yields a winner");
+                    if uv_dbg_target().is_some_and(|(r, c)| r == env.mi_row && c == env.mi_col) {
+                        let h = search.best_qcoeff[..win.best_eob as usize]
+                            .iter()
+                            .fold(0u64, |acc, &c| acc.wrapping_mul(31).wrapping_add(c as u64));
+                        aom_dsp::trace_out!(
+                            "[ptxb] mi({},{}) pl{} bs{} uv={} adelta={} blk({},{}) txs={} eob={} rate={} dist={} ch={:x}",
+                            env.mi_row,
+                            env.mi_col,
+                            plane,
+                            plane_bsize,
+                            uv_mode,
+                            angle_delta_uv,
+                            blk_row,
+                            blk_col,
+                            tx_size,
+                            win.best_eob,
+                            win.rate,
+                            win.dist,
+                            h
+                        );
+                    }
 
-            if uv_dbg_target().is_some_and(|(r, c)| r == env.mi_row && c == env.mi_col)
+                    // recon_intra: reconstruct the winner over the prediction.
+                    if win.best_eob > 0 {
+                        // `inverse_transform_block_facade` re-derives the tx type via
+                        // `av1_get_tx_type` (tx_search.c:910): for intra chroma that is
+                        // the UV-MODE-DERIVED type, not `best_tx_type` — the two agree
+                        // only because the chroma mask is normally `1 << derived`.
+                        // `use_intra_dct_only` pins the forward transform to DCT_DCT
+                        // while the reconstruction inverse still applies the derived
+                        // type, matching what the decoder computes from uv_mode.
+                        let recon_tx_type = crate::tx_search::uv_intra_tx_type(
+                            uv_mode,
+                            env.lossless,
+                            tx_size,
+                            env.reduced_tx_set_used,
+                        );
+                        // KB-PERF-51, the chroma twin: reconstruct IN PLACE.
+                        //
+                        // `recon[txb_off..]` already holds this txb's prediction —
+                        // BOTH arms above write it there directly (the palette fill and
+                        // `predict_uv_txb`), and the `pred` snapshot a few lines down is
+                        // a COPY OUT of `recon` taken for the subtract and the search.
+                        // `av1_inverse_transform_add` takes a destination stride, so the
+                        // `tight` round trip was pure overhead here exactly as in the
+                        // luma walk, and nothing writes `recon` in between.
+                        aom_dsp::transform::inv_txfm2d::av1_inverse_transform_add_into(
+                            &search.best_dqcoeff,
+                            &mut recon[txb_off..],
+                            env.ref_stride,
+                            recon_tx_type,
+                            tx_size,
+                            i32::from(env.bd),
+                            win.best_eob as usize,
+                            env.lossless,
+                            &mut search.inv,
+                        );
+                    }
 
-            {
-                let h = search.best_qcoeff[..win.best_eob as usize].iter().fold(
-                    0u64,
-                    |acc, &c| acc.wrapping_mul(31).wrapping_add(c as u64),
-                );
-                aom_dsp::trace_out!(
-                    "[ptxb] mi({},{}) pl{} bs{} uv={} adelta={} blk({},{}) txs={} eob={} rate={} dist={} ch={:x}",
-                    env.mi_row, env.mi_col, plane, plane_bsize, uv_mode,
-                    angle_delta_uv, blk_row, blk_col, tx_size, win.best_eob,
-                    win.rate, win.dist, h
-                );
-            }
+                    winners.push(TxbWinner {
+                        tx_type: win.best_tx_type,
+                        eob: win.best_eob,
+                        txb_ctx: win.best_txb_ctx,
+                    });
 
-            // recon_intra: reconstruct the winner over the prediction.
-            if win.best_eob > 0 {
-                // `inverse_transform_block_facade` re-derives the tx type via
-                // `av1_get_tx_type` (tx_search.c:910): for intra chroma that is
-                // the UV-MODE-DERIVED type, not `best_tx_type` — the two agree
-                // only because the chroma mask is normally `1 << derived`.
-                // `use_intra_dct_only` pins the forward transform to DCT_DCT
-                // while the reconstruction inverse still applies the derived
-                // type, matching what the decoder computes from uv_mode.
-                let recon_tx_type = crate::tx_search::uv_intra_tx_type(
-                    uv_mode,
-                    env.lossless,
-                    tx_size,
-                    env.reduced_tx_set_used,
-                );
-                // KB-PERF-51, the chroma twin: reconstruct IN PLACE.
-                //
-                // `recon[txb_off..]` already holds this txb's prediction —
-                // BOTH arms above write it there directly (the palette fill and
-                // `predict_uv_txb`), and the `pred` snapshot a few lines down is
-                // a COPY OUT of `recon` taken for the subtract and the search.
-                // `av1_inverse_transform_add` takes a destination stride, so the
-                // `tight` round trip was pure overhead here exactly as in the
-                // luma walk, and nothing writes `recon` in between.
-                aom_dsp::transform::inv_txfm2d::av1_inverse_transform_add_into(
-                    &search.best_dqcoeff,
-                    &mut recon[txb_off..],
-                    env.ref_stride,
-                    recon_tx_type,
-                    tx_size,
-                    i32::from(env.bd),
-                    win.best_eob as usize,
-                    env.lossless,
-                    &mut search.inv,
-                );
-            }
+                    // av1_set_txb_context (interior).
+                    for a in t_above[blk_col..blk_col + txw_unit].iter_mut() {
+                        *a = win.best_txb_ctx as i8;
+                    }
+                    for l in t_left[blk_row..blk_row + txh_unit].iter_mut() {
+                        *l = win.best_txb_ctx as i8;
+                    }
 
-            winners.push(TxbWinner {
-                tx_type: win.best_tx_type,
-                eob: win.best_eob,
-                txb_ctx: win.best_txb_ctx,
-            });
+                    // Intra rd accumulation: signalled non-skip.
+                    let this = RdStats {
+                        rate: win.rate,
+                        dist: win.dist,
+                        sse: win.sse,
+                        skip_txfm: false,
+                    };
+                    stats.merge(&this);
+                    let rd = rdcost(env.rdmult, win.rate, win.dist);
+                    current_rd += rd;
+                    if current_rd > ref_best_rd {
+                        exit_early = true;
+                    }
 
-            // av1_set_txb_context (interior).
-            for a in t_above[blk_col..blk_col + txw_unit].iter_mut() {
-                *a = win.best_txb_ctx as i8;
-            }
-            for l in t_left[blk_row..blk_row + txh_unit].iter_mut() {
-                *l = win.best_txb_ctx as i8;
-            }
-
-            // Intra rd accumulation: signalled non-skip.
-            let this = RdStats {
-                rate: win.rate,
-                dist: win.dist,
-                sse: win.sse,
-                skip_txfm: false,
-            };
-            stats.merge(&this);
-            let rd = rdcost(env.rdmult, win.rate, win.dist);
-            current_rd += rd;
-            if current_rd > ref_best_rd {
-                exit_early = true;
-            }
-
-            blk_col += txw_unit;
+                    blk_col += txw_unit;
                 }
                 blk_row += txh_unit;
             }
@@ -991,7 +1050,11 @@ pub fn txfm_uvrd(
     ref_best_rd: i64,
     pol: &TxTypeSearchPolicy,
     txs: &mut crate::tx_search::IntraTxScratch,
-) -> Option<(RdStats, crate::tx_search::TxbWinners, crate::tx_search::TxbWinners)> {
+) -> Option<(
+    RdStats,
+    crate::tx_search::TxbWinners,
+    crate::tx_search::TxbWinners,
+)> {
     txfm_uvrd_p(
         env,
         recon_u,
@@ -1019,7 +1082,11 @@ pub fn txfm_uvrd_p(
     pol: &TxTypeSearchPolicy,
     palette: Option<&PaletteUvPred>,
     txs: &mut crate::tx_search::IntraTxScratch,
-) -> Option<(RdStats, crate::tx_search::TxbWinners, crate::tx_search::TxbWinners)> {
+) -> Option<(
+    RdStats,
+    crate::tx_search::TxbWinners,
+    crate::tx_search::TxbWinners,
+)> {
     debug_assert_ne!(
         uv_mode, UV_CFL_PRED,
         "CfL evaluates through cfl_rd_pick_alpha"
@@ -1363,8 +1430,9 @@ pub fn cfl_pick_plane_parameter(
             if !(0..CFL_MAGS_SIZE as i32).contains(&cfl_idx) {
                 break;
             }
-            let (cfl_cost, _) =
-                cfl_compute_rd(env, recon, plane, ctx, cache, tx_size, cfl_idx, true, pol, txs);
+            let (cfl_cost, _) = cfl_compute_rd(
+                env, recon, plane, ctx, cache, tx_size, cfl_idx, true, pol, txs,
+            );
             if cfl_cost < best_cfl_cost {
                 best_cfl_cost = cfl_cost;
                 est_best_cfl_idx = cfl_idx;
@@ -1417,8 +1485,9 @@ pub fn cfl_pick_plane_rd(
             if !(0..CFL_MAGS_SIZE as i32).contains(&cfl_idx) {
                 break;
             }
-            let (_, s) =
-                cfl_compute_rd(env, recon, plane, ctx, cache, tx_size, cfl_idx, false, pol, txs);
+            let (_, s) = cfl_compute_rd(
+                env, recon, plane, ctx, cache, tx_size, cfl_idx, false, pol, txs,
+            );
             arr[cfl_idx as usize] = s.expect("full mode returns stats");
         }
     }
@@ -1720,8 +1789,15 @@ fn pick_intra_angle_routine_sbuv(
     if uv_dbg_target().is_some_and(|(r, c)| r == env.mi_row && c == env.mi_col) {
         aom_dsp::trace_out!(
             "[pad] mi({},{}) bs{} uvmode={} adelta={} rd={} rate={} dist={} tok_rate={}",
-            env.mi_row, env.mi_col, env.bsize, uv_mode, angle_delta_uv, this_rd,
-            this_rate, tokenonly.dist, tokenonly.rate
+            env.mi_row,
+            env.mi_col,
+            env.bsize,
+            uv_mode,
+            angle_delta_uv,
+            this_rd,
+            this_rate,
+            tokenonly.dist,
+            tokenonly.rate
         );
     }
     if this_rd < *best_rd {
@@ -1988,9 +2064,16 @@ pub fn rd_pick_intra_sbuv_mode(
                 visits.push(visit);
                 continue;
             }
-            let Some((stats, _wu, _wv)) =
-                txfm_uvrd(env, recon_u, recon_v, uv_mode, 0, best.best_rd, pol, &mut txs)
-            else {
+            let Some((stats, _wu, _wv)) = txfm_uvrd(
+                env,
+                recon_u,
+                recon_v,
+                uv_mode,
+                0,
+                best.best_rd,
+                pol,
+                &mut txs,
+            ) else {
                 visits.push(visit);
                 continue;
             };
@@ -2015,8 +2098,15 @@ pub fn rd_pick_intra_sbuv_mode(
         if uv_dbg_target().is_some_and(|(r, c)| r == env.mi_row && c == env.mi_col) {
             aom_dsp::trace_out!(
                 "[puv] mi({},{}) bs{} uvmode={} rd={} rate={} dist={} cfl_idx={} cfl_sig={}",
-                env.mi_row, env.mi_col, env.bsize, uv_mode, this_rd, this_rate,
-                tokenonly.1, cfl_fields.0, cfl_fields.1
+                env.mi_row,
+                env.mi_col,
+                env.bsize,
+                uv_mode,
+                this_rd,
+                this_rate,
+                tokenonly.1,
+                cfl_fields.0,
+                cfl_fields.1
             );
         }
         visits.push(visit);

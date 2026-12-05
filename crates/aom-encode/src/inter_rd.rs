@@ -22,10 +22,21 @@ use crate::inter_costs::{
 };
 use crate::inter_frame::{PredictionReferences, RefFrame};
 use crate::inter_pack::InterMotionSyntax;
+use crate::partition_pick::PartitionModeCache;
+use crate::rdopt_model::InterModeRdModel;
 use crate::rdopt_obmc::{ObmcNeighbors, ObmcPrediction, ObmcSearch};
 use aom_dsp::entropy::dv_ref::{WarpSamples, select_samples};
 use aom_dsp::inter::warp::WarpedMotionParams;
 use std::sync::Arc;
+
+use self::deferred::{DeferredInterSearch, InterModeEstimate};
+
+pub(crate) mod compound;
+mod deferred;
+pub(crate) mod skip_mode;
+
+pub(crate) type InterRdModels =
+    std::sync::Mutex<[InterModeRdModel; aom_dsp::blocksize::BLOCK_SIZES_ALL]>;
 
 /// `SIMPLE_TRANSLATION` (enums.h:398) — the only motion mode the §3 config
 /// allows (`switchable_motion_mode = 0`, obmc/warp CLI-disabled).
@@ -39,6 +50,7 @@ pub struct BlockMotionMode {
     pub(crate) use_global_warp: bool,
     pub(crate) skip_interp_filter: bool,
     pub(crate) obmc: Option<Arc<ObmcNeighbors>>,
+    pub(crate) compound: Option<CompoundMotion>,
 }
 
 impl BlockMotionMode {
@@ -111,6 +123,10 @@ pub struct InterLeafArgs<'a> {
     /// Motion search state and the local dynamic reference list when enabled.
     pub motion_search: Option<InterMotionSearch<'a>>,
     pub(crate) motion_mode: Option<MotionModeSearch<'a>>,
+    pub(crate) search_single: bool,
+    pub(crate) search_fixed_mv: bool,
+    pub(crate) tpl_prune: Option<TplModePrune>,
+    pub(crate) compound_pairs: &'a [CompoundPair],
 
     // --- RD inputs ---
     pub rdmult: i32,
@@ -153,35 +169,339 @@ pub struct InterMotionSearch<'a> {
     pub(crate) precision: i32,
     pub(crate) stack: [(i32, i32); 4],
     pub(crate) weight: [u16; 4],
+    pub(crate) nearest_reference: bool,
+}
+
+/// Motion information for the second reference of a regular compound block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CompoundMotion {
+    pub(crate) second_ref: i8,
+    pub(crate) second_mv: (i32, i32),
+    pub(crate) second_delta: (i32, i32),
+}
+
+pub(crate) struct CompoundPair {
+    pub(crate) refs: [i8; 2],
+    pub(crate) stack: aom_dsp::entropy::dv_ref::InterMvRefs,
+    pub(crate) reference_rate: i32,
+    pub(crate) average_rate: i32,
+    pub(crate) interp_ctx: usize,
+    pub(crate) tpl_prune: Option<TplModePrune>,
+    pub(crate) allow_extended_modes: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TplModePrune {
+    pub(crate) best_cost: i64,
+    pub(crate) ref_cost: i64,
+    pub(crate) includes_last2: bool,
+}
+
+impl TplModePrune {
+    fn skip(self, mode: crate::rdopt_mv::PredMode, search: &InterTransformSearch<'_>) -> bool {
+        use crate::rdopt_mv::PredMode;
+        if search.cpu_used < 3 || search.boosted() {
+            return self.includes_last2 && self.ref_cost > self.best_cost;
+        }
+        if mode.have_newmv() {
+            return false;
+        }
+        let factor = if self.includes_last2
+            || matches!(mode, PredMode::GlobalMv | PredMode::GlobalGlobalMv)
+        {
+            4
+        } else {
+            6
+        };
+        self.ref_cost > (self.best_cost * factor) >> 2
+    }
 }
 
 /// Neighbor contexts and quantization state for inter transform search.
 pub struct InterTransformSearch<'a> {
     env: &'a crate::encode_sb::SbEncodeEnv<'a>,
     pub(crate) cpu_used: i32,
+    update_type: crate::rd::FrameUpdateType,
     above_ectx: &'a [Vec<i8>; 3],
     left_ectx: &'a [[i8; 32]; 3],
     above_tctx: &'a [u8],
     left_tctx: &'a [u8],
     pub(crate) sub8x8_chroma_motion: Option<Sub8x8ChromaMotion>,
+    tpl_intra_prune_costs: Option<(i64, i64)>,
+    pub(crate) tpl: Option<(&'a crate::tpl_model::TplParams, i32)>,
+    tx_type_probs: Option<&'a crate::tx_type_probs::TxTypeTable>,
+    inter_rd_models: Option<&'a InterRdModels>,
+    cached_prediction: Option<PartitionModeCache>,
 }
 
 impl<'a> InterTransformSearch<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         env: &'a crate::encode_sb::SbEncodeEnv<'a>,
         tile: &'a crate::encode_sb::TileCtxState,
         cpu_used: i32,
+        update_type: crate::rd::FrameUpdateType,
         sub8x8_chroma_motion: Option<Sub8x8ChromaMotion>,
+        tpl_intra_prune_costs: Option<(i64, i64)>,
+        tpl: Option<(&'a crate::tpl_model::TplParams, i32)>,
+        tx_type_probs: Option<&'a crate::tx_type_probs::TxTypeTable>,
+        inter_rd_models: Option<&'a InterRdModels>,
+        cached_prediction: Option<PartitionModeCache>,
     ) -> Self {
         Self {
             env,
             cpu_used,
+            update_type,
             above_ectx: &tile.above_ectx,
             left_ectx: &tile.left_ectx,
             above_tctx: &tile.above_tctx,
             left_tctx: &tile.left_tctx,
             sub8x8_chroma_motion,
+            tpl_intra_prune_costs,
+            tpl,
+            tx_type_probs,
+            inter_rd_models,
+            cached_prediction,
         }
+    }
+
+    pub(crate) fn boosted(&self) -> bool {
+        matches!(
+            self.update_type,
+            crate::rd::FrameUpdateType::Gf | crate::rd::FrameUpdateType::Arf
+        )
+    }
+
+    fn cached_compound_newmv(&self, reference: i8) -> bool {
+        use crate::rdopt_mv::{PredMode, get_single_mode};
+        let Some(PartitionModeCache::Inter { mode, refs }) = self.cached_prediction else {
+            return false;
+        };
+        refs[1] > 0
+            && refs.iter().enumerate().any(|(index, &r)| {
+                r == reference
+                    && PredMode::from_i32(mode).and_then(|mode| get_single_mode(mode, index))
+                        == Some(PredMode::NewMv)
+            })
+    }
+
+    fn allows_single_mode(&self, mode: i32, reference: i8) -> bool {
+        match self.cached_prediction {
+            None => true,
+            Some(PartitionModeCache::Intra(_)) => false,
+            Some(PartitionModeCache::Inter { mode: cached, refs }) if refs[1] <= 0 => {
+                cached == mode && refs[0] == reference
+            }
+            Some(PartitionModeCache::Inter { .. }) => self.cached_compound_newmv(reference),
+        }
+    }
+
+    fn allows_compound_mode(&self, mode: i32, refs: [i8; 2]) -> bool {
+        self.cached_prediction.is_none_or(|cached|
+            matches!(cached, PartitionModeCache::Inter { mode: m, refs: r } if m == mode && r == refs)
+        )
+    }
+
+    /// Fixed DCT estimate used by `av1_single_motion_search` to choose between
+    /// its two refined MVs. The final inter transform search runs afterward.
+    pub(crate) fn estimate_motion_tx_rd(
+        &self,
+        a: &InterLeafArgs<'_>,
+        mv: (i32, i32),
+        mv_rate: i32,
+    ) -> i64 {
+        use crate::tx_search::{BLK_H_B, BLK_W_B};
+        let (width, height) = (BLK_W_B[a.bsize], BLK_H_B[a.bsize]);
+        let mut pred = vec![0; width * height];
+        predict_inter_plane(
+            a.ref_frame,
+            0,
+            (a.mi_col as usize * 4, a.mi_row as usize * 4),
+            (width, height),
+            mv,
+            (0, 0),
+            0,
+            a.bd,
+            &mut pred,
+            width,
+        );
+        let (rate, dist, _) = self.estimate_luma_tx(a, &pred);
+        let rd = rdcost(a.rdmult, rate + mv_rate, dist);
+        if aom_dsp::trace_focus!(aom_dsp::trace::Focus::Part) == Some((a.mi_row, a.mi_col)) {
+            aom_dsp::trace_out!(
+                "[motion-tx-estimate] bs={} mv={mv:?} rate={rate} dist={dist} mv_rate={mv_rate} rd={rd}",
+                a.bsize
+            );
+        }
+        rd
+    }
+
+    /// Fixed DCT luma estimate shared by motion and compound-type search.
+    fn estimate_luma_tx(&self, a: &InterLeafArgs<'_>, pred: &[u16]) -> (i32, i64, bool) {
+        use crate::tx_search::{BLK_H_B, BLK_W_B, MAX_TXSIZE_RECT_LOOKUP, TXS_H, TXS_W};
+        use crate::{QuantKind, QuantParams, XformQuantScratch, xform_quant_into};
+        use aom_dsp::entropy::partition::txfm_partition_context;
+        use aom_dsp::txb::{TX_PAD_2D, cost_coeffs_txb_scratch, get_tx_type_cost, get_txb_ctx};
+
+        let (width, height) = (BLK_W_B[a.bsize], BLK_H_B[a.bsize]);
+        let (visible_width, visible_height) = self
+            .env
+            .pixels_to_frame_edge(a.mi_row, a.mi_col, false)
+            .map(|(w, h)| (w.min(width), h.min(height)))
+            .unwrap_or((width, height));
+        let tx_size = MAX_TXSIZE_RECT_LOOKUP[a.bsize];
+        let (tx_w, tx_h) = (TXS_W[tx_size], TXS_H[tx_size]);
+        let row = (a.mi_row & 31) as usize;
+        let col = a.mi_col as usize;
+        let mut above = [0i8; 32];
+        let mut left = [0i8; 32];
+        let available = (width / 4).min(self.above_ectx[0].len() - col);
+        above[..available].copy_from_slice(&self.above_ectx[0][col..col + available]);
+        left[..height / 4].copy_from_slice(&self.left_ectx[0][row..row + height / 4]);
+
+        let qp = QuantParams::from_plane_rows(self.env.rows_y, QuantKind::B, a.bd, false);
+        let coeff_costs = self.env.coeff_costs_y.tables(tx_size);
+        let mut residual = vec![0; tx_w * tx_h];
+        let mut scratch = XformQuantScratch::default();
+        scratch.levels.resize(TX_PAD_2D, 0);
+        scratch.cost_ctx.resize(32 * 32, 0);
+        let (mut rate, mut dist, mut sse) = (0, 0, 0);
+        let mut skippable = true;
+        for y in (0..visible_height).step_by(tx_h) {
+            for x in (0..visible_width).step_by(tx_w) {
+                residual.fill(0);
+                for r in 0..tx_h.min(visible_height - y) {
+                    let src = a.off_y + (y + r) * a.stride + x;
+                    let dst = (y + r) * width + x;
+                    for c in 0..tx_w.min(visible_width - x) {
+                        residual[r * tx_w + c] = a.src_y[src + c] as i16 - pred[dst + c] as i16;
+                    }
+                }
+                if let Some(edge) = self.env.frame_edge_for_block(a.bsize, a.mi_row, a.mi_col) {
+                    let (cols, rows) =
+                        edge.visible((0, 0), (width, height), (x / 4, y / 4), (tx_w, tx_h));
+                    crate::border_pad::fill_residue_outside_frame(
+                        &mut residual,
+                        tx_w,
+                        tx_w,
+                        tx_h,
+                        cols,
+                        rows,
+                        0,
+                    );
+                }
+                let tx = xform_quant_into(
+                    &residual,
+                    tx_size,
+                    0,
+                    QuantKind::B,
+                    &qp,
+                    false,
+                    &mut scratch,
+                );
+                let eob = tx.eob as usize;
+                let (skip, sign) =
+                    get_txb_ctx(a.bsize, tx_size, 0, &above[x / 4..], &left[y / 4..]);
+                rate += cost_coeffs_txb_scratch(
+                    &scratch.qcoeff,
+                    eob,
+                    tx_size,
+                    0,
+                    skip as usize,
+                    sign as usize,
+                    &coeff_costs,
+                    &mut scratch.levels,
+                    &mut scratch.cost_ctx,
+                );
+                if eob != 0 {
+                    rate += get_tx_type_cost(
+                        self.env.tx_type_costs,
+                        0,
+                        tx_size,
+                        0,
+                        true,
+                        a.reduced_tx_set_used,
+                        false,
+                        false,
+                        0,
+                        0,
+                    );
+                    skippable = false;
+                }
+                let (tx_dist, tx_sse) =
+                    crate::dist_block_tx_domain(&scratch.coeff, &scratch.dqcoeff, tx_size, a.bd);
+                dist += tx_dist;
+                sse += tx_sse;
+                let context = tx.txb_entropy_ctx as i8;
+                above[x / 4..(x + tx_w) / 4].fill(context);
+                left[y / 4..(y + tx_h) / 4].fill(context);
+            }
+        }
+
+        if !skippable {
+            let tx_rate = if self.cpu_used < 3 && a.bsize > 0 {
+                let ctx = txfm_partition_context(
+                    self.above_tctx[col],
+                    self.left_tctx[row],
+                    a.bsize,
+                    tx_size,
+                );
+                self.env.txfm_partition_costs[ctx][0]
+            } else {
+                0
+            };
+            let [no_skip, skip] = a.skip_costs[a.skip_ctx];
+            if rdcost(a.rdmult, skip, sse) <= rdcost(a.rdmult, rate + no_skip + tx_rate, dist) {
+                rate = 0;
+                dist = sse;
+                skippable = true;
+            } else {
+                rate += tx_rate;
+            }
+        }
+        (rate, dist, skippable)
+    }
+
+    /// GOOD's `skip_intra_modes_in_interframe` (rdopt.c).
+    pub(crate) fn skip_intra(
+        &self,
+        a: &InterLeafArgs<'_>,
+        best: Option<&InterBest>,
+        source_variance: u32,
+    ) -> bool {
+        if source_variance <= 1 {
+            return false;
+        }
+        let min_dim = self.env.frame_min_dim();
+        let skipped = best.is_some_and(|mode| mode.skip_txfm);
+        let skip_qindex = match self.cpu_used {
+            2 => 200,
+            3 if !self.boosted() && min_dim < 720 => 255,
+            3 if !self.boosted() => 200,
+            _ => -1,
+        };
+        if best.is_some_and(|mode| mode.skip_txfm && mode.mode != NEWMV) && a.qindex <= skip_qindex
+        {
+            return true;
+        }
+        let Some((inter_cost, intra_cost)) = self.tpl_intra_prune_costs else {
+            return false;
+        };
+        use crate::tx_search::{MI_SIZE_HIGH_B, MI_SIZE_WIDE_B};
+        use aom_dsp::quant::av1_ac_quant_qtx;
+        let ac_q = av1_ac_quant_qtx(a.qindex, 0, a.bd);
+        let ac_q_max = av1_ac_quant_qtx(255, 0, a.bd);
+        crate::inter_intra_prune::skip_intra(
+            min_dim > 480,
+            [
+                f32::from(u8::from(skipped)),
+                MI_SIZE_WIDE_B[a.bsize].ilog2() as f32,
+                MI_SIZE_HIGH_B[a.bsize].ilog2() as f32,
+                intra_cost as f32,
+                inter_cost as f32,
+                (ac_q_max / ac_q) as f32,
+            ],
+        )
     }
 }
 
@@ -222,6 +542,7 @@ pub struct InterBest {
     pub rdcost: i64,
     /// `best_inter_yrd`, used to bound intra luma candidates before chroma search.
     pub(crate) luma_rdcost: i64,
+    luma_skip_rd: i64,
     mode_rate: i32,
 }
 
@@ -624,9 +945,73 @@ struct MotionPrediction<'a> {
     warp: Option<&'a WarpedMotionParams>,
     obmc: Option<&'a ObmcPrediction>,
     skip_interp_filter: bool,
+    compound: Option<compound::Block>,
+    interp_ctx: Option<usize>,
+    // Compare a compound filter's luma estimate against both single modes
+    // at the same DRL index before evaluating transforms.
+    single_model_rd: Option<i64>,
+    model_only: bool,
 }
 
 impl MotionPrediction<'_> {
+    fn from_candidate<'a>(a: &'a InterLeafArgs<'_>, best: &'a InterBest) -> MotionPrediction<'a> {
+        MotionPrediction {
+            warp: best.motion_mode.warp.as_ref(),
+            obmc: a
+                .motion_mode
+                .as_ref()
+                .and_then(|m| m.obmc)
+                .filter(|_| best.motion_mode.obmc.is_some())
+                .map(ObmcSearch::prediction),
+            skip_interp_filter: best.motion_mode.skip_interp_filter,
+            compound: best.motion_mode.compound.map(|compound| compound::Block {
+                refs: [best.ref_frame0, compound.second_ref],
+                vectors: [(best.mv_row, best.mv_col), compound.second_mv],
+                filter: best.interp_filter,
+            }),
+            interp_ctx: None,
+            single_model_rd: None,
+            model_only: false,
+        }
+    }
+
+    fn predict_luma(
+        self,
+        a: &InterLeafArgs<'_>,
+        size: (usize, usize),
+        mv: (i32, i32),
+        filter: u8,
+        dst: &mut [u16],
+    ) {
+        if let Some(compound) = self.compound {
+            compound.with_filter(filter).predict(
+                a.transform_search
+                    .as_ref()
+                    .expect("compound transform search")
+                    .env,
+                (a.mi_row, a.mi_col),
+                a.bsize,
+                0,
+                dst,
+            );
+            return;
+        }
+        predict_inter_plane_with_warp(
+            a.ref_frame,
+            0,
+            (a.mi_col as usize * 4, a.mi_row as usize * 4),
+            size,
+            mv,
+            (0, 0),
+            filter,
+            a.bd,
+            self.warp,
+            dst,
+            size.0,
+        );
+        self.blend(0, dst, size.0);
+    }
+
     fn blend(self, plane: usize, dst: &mut [u16], stride: usize) {
         if let Some(obmc) = self.obmc {
             obmc.blend(plane, dst, stride);
@@ -676,6 +1061,19 @@ impl ChromaBlock {
         prediction: MotionPrediction<'_>,
     ) {
         pred.resize(self.width * self.height, 0);
+        if let Some(compound) = prediction.compound {
+            compound.with_filter(filter).predict(
+                a.transform_search
+                    .as_ref()
+                    .expect("compound transform search")
+                    .env,
+                (a.mi_row, a.mi_col),
+                a.bsize,
+                plane,
+                pred,
+            );
+            return;
+        }
         predict_inter_chroma(
             a.ref_frame,
             a.transform_search
@@ -702,6 +1100,8 @@ impl ChromaBlock {
 struct InterResidual {
     rate: i32,
     dist: i64,
+    sse: i64,
+    estimate: Option<InterModeEstimate>,
     luma_rate: i32,
     luma_dist: i64,
     skippable: bool,
@@ -728,6 +1128,21 @@ enum TransformRejection {
     OutsideBudget,
 }
 
+/// GOOD coefficient-optimization distortion threshold during mode evaluation.
+pub(crate) fn good_mode_coeff_threshold(cpu_used: i32, update: crate::rd::FrameUpdateType) -> u32 {
+    use crate::rd::FrameUpdateType::{Arf, Gf, IntnlArf};
+    let boosted = matches!(update, Gf | Arf);
+    let boosted_or_internal = boosted || update == IntnlArf;
+    match cpu_used {
+        1 if boosted => 1728,
+        1 => 864,
+        2 if boosted_or_internal => 864,
+        2 => 432,
+        _ if boosted_or_internal => 142,
+        _ => 86,
+    }
+}
+
 /// Choose luma transforms and compare coding the residual with skipping it.
 #[allow(clippy::too_many_arguments)]
 fn search_inter_transform(
@@ -744,11 +1159,12 @@ fn search_inter_transform(
     best_rd: i64,
     refine_winner: bool,
     mut luma_record: Option<&mut LumaRdRecord>,
+    tx_no_split_rd: &mut [[i64; 4]; 4],
 ) -> Result<InterResidual, TransformRejection> {
     use crate::tx_search::{BLK_W_B, MAX_TXSIZE_RECT_LOOKUP, MI_SIZE_HIGH_B, MI_SIZE_WIDE_B};
     use crate::var_tx::{
-        InterUvEnv, VarTxEnv, pick_recursive_tx_size_type_yrd, search_uniform_inter_tx,
-        txfm_uvrd_inter,
+        InterUvEnv, VarTxEnv, pick_recursive_tx_size_type_yrd_with_history,
+        search_uniform_inter_tx, txfm_uvrd_inter,
     };
 
     let env = ctx.env;
@@ -767,19 +1183,21 @@ fn search_inter_transform(
     } else {
         best_rd - rdcost(a.rdmult, mode_rate, 0)
     };
-    // Unboosted GOOD (speed_features.c). The winner pass uses pixel-domain
-    // distortion and removes the coefficient-opt threshold.
+    // GOOD mode thresholds for default, mode and winner evaluation.
+    let boosted = ctx.boosted();
     let coeff_opt_dist_threshold = if refine_winner {
         u32::MAX
     } else {
-        match ctx.cpu_used {
-            1 => 864,
-            2 => 432,
-            _ => 86,
-        }
+        good_mode_coeff_threshold(ctx.cpu_used, ctx.update_type)
     };
-    let adaptive_txb_search_level = if ctx.cpu_used == 3 { 3 } else { 2 };
-    let use_transform_domain_distortion = if refine_winner { 0 } else { 2 };
+    let adaptive_txb_search_level = if ctx.cpu_used == 3 && !boosted { 3 } else { 2 };
+    let use_transform_domain_distortion = if refine_winner {
+        0
+    } else if boosted && ctx.cpu_used < 3 {
+        1
+    } else {
+        2
+    };
     let tx_domain_dist_threshold = 22026;
     let prune_2d_txfm_mode = if refine_winner {
         0
@@ -792,7 +1210,8 @@ fn search_inter_transform(
     let search_tx_sizes = ctx.cpu_used <= 2 || refine_winner;
     let search = VarTxEnv {
         pixels_to_frame_edge: env.pixels_to_frame_edge(a.mi_row, a.mi_col, false),
-        is_lf_update: true,
+        update_type: ctx.update_type,
+        tx_type_probs: ctx.tx_type_probs,
         bsize: a.bsize,
         max_blocks_wide: mi_w.min((a.mi_cols - a.mi_col) as usize),
         max_blocks_high: mi_h.min((a.mi_rows - a.mi_row) as usize),
@@ -881,7 +1300,14 @@ fn search_inter_transform(
                 leaves: Vec::new(),
             }
         } else if search_tx_sizes {
-            pick_recursive_tx_size_type_yrd(&search, luma_budget)
+            // GOOD keeps up to four no-split costs per top-level transform
+            // at speed 1, then three at speeds 2 and 3.
+            let history = match ctx.cpu_used {
+                1 => Some((tx_no_split_rd, 4)),
+                2 | 3 => Some((tx_no_split_rd, 3)),
+                _ => None,
+            };
+            pick_recursive_tx_size_type_yrd_with_history(&search, luma_budget, history)
         } else {
             search_uniform_inter_tx(&search, tx_size, header_rd, luma_budget)
         };
@@ -1000,13 +1426,24 @@ fn search_inter_transform(
     let coeff_rate = y.rate.saturating_add(uv_rate).saturating_add(skip_cost[0]);
     let coeff_dist = y.dist + weight(uv_dist);
     let coeff_rd = rdcost(a.rdmult, coeff_rate, coeff_dist);
-    Ok(if y.skip_txfm && uv_skip || coeff_rd >= skip_rd {
+    let all_zero = y.skip_txfm && uv_skip;
+    let prefer_skip = if refine_winner {
+        coeff_rd > skip_rd
+    } else {
+        all_zero || coeff_rd >= skip_rd
+    };
+    Ok(if prefer_skip {
         InterResidual {
             rate: skip_cost[1],
             dist: skip_dist,
-            luma_rate: skip_cost[1],
+            sse: skip_dist,
+            estimate: None,
+            // av1_txfm_search clears the luma coefficient rate for a
+            // skip winner. The luma gate reads the merged transform
+            // stats' original skip flag when it prices the skip symbol.
+            luma_rate: skip_cost[usize::from(all_zero)],
             luma_dist: y.sse,
-            skippable: y.skip_txfm && uv_skip,
+            skippable: all_zero,
             tx_type_map: Vec::new(),
             inter_tx_size: [tx_size; 16],
         }
@@ -1014,10 +1451,14 @@ fn search_inter_transform(
         InterResidual {
             rate: coeff_rate,
             dist: coeff_dist,
+            sse: skip_dist,
+            estimate: None,
             luma_rate: y.rate + skip_cost[0],
             luma_dist: y.dist,
-            skippable: false,
-            tx_type_map,
+            skippable: all_zero,
+            // WINNER_MODE_EVAL can charge the cheaper coefficient syntax
+            // even when output will skip every transform because EOB is zero.
+            tx_type_map: if all_zero { Vec::new() } else { tx_type_map },
             inter_tx_size: y.inter_tx_size,
         }
     })
@@ -1039,6 +1480,10 @@ thread_local! {
             cpred: Vec::new(),
             residual: Vec::new(),
             luma_record: LumaRdRecord::new(),
+            tx_no_split_rd: [[i64::MAX; 4]; 4],
+            modelled_rd: i64::MAX,
+            luma_skip_rd: i64::MAX,
+            deferred: None,
         })
     };
 }
@@ -1048,19 +1493,35 @@ struct IrdScratch {
     cpred: Vec<u16>,
     residual: Vec<i16>,
     luma_record: LumaRdRecord,
+    tx_no_split_rd: [[i64; 4]; 4],
+    modelled_rd: i64,
+    luma_skip_rd: i64,
+    deferred: Option<DeferredInterSearch>,
+}
+
+impl IrdScratch {
+    fn remember_estimate(&mut self, candidate: &InterBest, estimate: Option<InterModeEstimate>) {
+        if let Some((search, estimate)) = self.deferred.as_mut().zip(estimate) {
+            search.candidates.push((candidate.clone(), estimate));
+        }
+    }
 }
 
 /// `av1_rd_pick_inter_mode_sb` for the single-reference low-delay P path.
 /// Returns the best candidate within the caller's RD budget.
 pub fn rd_pick_inter_mode_sb(a: &InterLeafArgs, best_rd_in: i64) -> Option<InterBest> {
-    rd_pick_inter_modes(std::slice::from_ref(a), best_rd_in)
+    rd_pick_inter_modes(std::slice::from_ref(a), best_rd_in).0
 }
 
 pub(crate) fn rd_pick_inter_modes(
     candidates: &[InterLeafArgs<'_>],
     best_rd_in: i64,
-) -> Option<InterBest> {
-    IRD_SCRATCH.with(|c| rd_pick_inter_mode_sb_inner(candidates, best_rd_in, &mut c.borrow_mut()))
+) -> (Option<InterBest>, i64) {
+    let mut luma_gate = i64::MAX;
+    let best = IRD_SCRATCH.with(|c| {
+        rd_pick_inter_mode_sb_inner(candidates, best_rd_in, &mut c.borrow_mut(), &mut luma_gate)
+    });
+    (best, luma_gate)
 }
 
 #[derive(Clone, Copy)]
@@ -1159,6 +1620,7 @@ fn evaluate_mode_trial(
         use_global_warp: global_warp.is_some(),
         skip_interp_filter: fixed_global_filter || warp.is_some(),
         obmc: obmc.map(|search| Arc::clone(&search.neighbors)),
+        compound: None,
     };
     let rate = ref_cost_single(
         a.costs,
@@ -1181,8 +1643,10 @@ fn evaluate_mode_trial(
             warp: warp.as_ref(),
             obmc: obmc.map(ObmcSearch::prediction),
             skip_interp_filter: motion_mode.skip_interp_filter,
+            model_only: trial.mode == NEWMV && trial.motion.is_some_and(|m| m.delta == (0, 0)),
+            ..Default::default()
         },
-        fixed_filter,
+        FilterTrial::Search(fixed_filter),
         tested_filter,
     )?;
     let mode_rate = rate + interp_rate;
@@ -1201,28 +1665,28 @@ fn evaluate_mode_trial(
             trial.mv_rate,
         );
     }
-    Some((
-        InterBest {
-            mode: trial.mode,
-            interp_filter,
-            motion_mode,
-            ref_frame0: a.ref_frame_id,
-            mv_row: trial.mv.0,
-            mv_col: trial.mv.1,
-            mode_context: a.mode_context,
-            motion: trial.motion,
-            skip_txfm: residual.tx_type_map.is_empty(),
-            skippable: residual.skippable,
-            tx_type_map: residual.tx_type_map,
-            inter_tx_size: residual.inter_tx_size,
-            rate,
-            dist,
-            rdcost: rdcost(a.rdmult, rate, dist),
-            mode_rate,
-            luma_rdcost,
-        },
-        skip_rd,
-    ))
+    let result = InterBest {
+        mode: trial.mode,
+        interp_filter,
+        motion_mode,
+        ref_frame0: a.ref_frame_id,
+        mv_row: trial.mv.0,
+        mv_col: trial.mv.1,
+        mode_context: a.mode_context,
+        motion: trial.motion,
+        skip_txfm: residual.estimate.is_none() && residual.tx_type_map.is_empty(),
+        skippable: residual.skippable,
+        tx_type_map: residual.tx_type_map,
+        inter_tx_size: residual.inter_tx_size,
+        rate,
+        dist,
+        rdcost: rdcost(a.rdmult, rate, dist),
+        mode_rate,
+        luma_rdcost,
+        luma_skip_rd: scratch.luma_skip_rd,
+    };
+    scratch.remember_estimate(&result, residual.estimate);
+    Some((result, skip_rd))
 }
 
 #[derive(Clone, Copy)]
@@ -1267,7 +1731,11 @@ fn evaluate_motion_modes(
     mut budget: i64,
     mut skip_rd: i64,
 ) -> Option<(InterBest, i64)> {
-    if trial.mode == GLOBALMV && a.global_warp.is_some() {
+    if trial.mode == GLOBALMV && a.global_warp.is_some()
+        || a.transform_search
+            .as_ref()
+            .is_some_and(|search| search.cached_compound_newmv(a.ref_frame_id))
+    {
         return None;
     }
     let choice = a.motion_mode.as_ref()?;
@@ -1335,41 +1803,124 @@ fn prune_zero_motion(a: &InterLeafArgs<'_>, pred: &mut Vec<u16>, newmv_sse: &[u3
     )
 }
 
+/// Luma-only curve fit used to screen DRL indices before transform search.
+fn simple_translation_rd(
+    a: &InterLeafArgs<'_>,
+    pred: &mut Vec<u16>,
+    mv: (i32, i32),
+    mode_rate: i32,
+    prediction: MotionPrediction<'_>,
+) -> i64 {
+    use crate::tx_search::{BLK_H_B, BLK_W_B};
+    let (bw, bh) = (BLK_W_B[a.bsize], BLK_H_B[a.bsize]);
+    let (width, height) = a
+        .transform_search
+        .as_ref()
+        .and_then(|ctx| ctx.env.pixels_to_frame_edge(a.mi_row, a.mi_col, false))
+        .unwrap_or((
+            (a.mi_cols - a.mi_col) as usize * 4,
+            (a.mi_rows - a.mi_row) as usize * 4,
+        ));
+    let (width, height) = (width.min(bw), height.min(bh));
+    pred.resize(bw * bh, 0);
+    prediction.predict_luma(a, (bw, bh), mv, 0, pred);
+    let sse = sse_visible(a.src_y, a.off_y, a.stride, pred, bw, width, height);
+    let (rate, dist) = crate::interp_rd::model_rd_with_curvfit(
+        a.bsize,
+        scale_dist(sse, a.bd) >> 4,
+        (width * height) as i32,
+        a.dequant_ac,
+        a.bd,
+        a.rdmult,
+    );
+    rdcost(a.rdmult, mode_rate.saturating_add(rate), dist)
+}
+
+fn translation_indices(
+    estimates: [Option<i64>; 3],
+    best_rd: i64,
+    threshold: f64,
+) -> crate::rdopt_mv::IdxMask {
+    let best = estimates.into_iter().flatten().min().unwrap_or(i64::MAX);
+    let mut mask = crate::rdopt_mv::IdxMask::EMPTY;
+    for (index, rd) in estimates.into_iter().enumerate() {
+        if rd.is_some_and(|rd| {
+            (rd as f64) / (best as f64) < threshold && (rd as f64) / (best_rd as f64) < 5.0
+        }) {
+            mask.set(index);
+        }
+    }
+    mask
+}
+
 fn rd_pick_inter_mode_sb_inner<'a>(
     candidates: &'a [InterLeafArgs<'_>],
     best_rd_in: i64,
     scratch: &mut IrdScratch,
+    luma_gate: &mut i64,
 ) -> Option<InterBest> {
+    use crate::rdopt_mv::{PredMode, REF_CAT_LEVEL};
+    use crate::rdopt_single_state::{SingleStates, inter_offset};
+
     scratch.luma_record.clear();
+    scratch.tx_no_split_rd.fill([i64::MAX; 4]);
+    scratch.deferred = candidates
+        .first()
+        .and_then(|a| {
+            let models = a.transform_search.as_ref()?.inter_rd_models?;
+            Some(
+                models
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)[a.bsize],
+            )
+        })
+        .filter(|model| model.ready)
+        .map(|model| DeferredInterSearch {
+            model,
+            best_estimate: i64::MAX,
+            candidates: Vec::new(),
+        });
     let mut best: Option<InterBest> = None;
     let mut best_skip_rd = i64::MAX;
     let mut motion_candidates = [None; 3];
     let mut newmv_sse = [crate::rdopt_sse::NO_SINGLE_SSE; 8];
+    let mut single_newmv = [[None; 8]; 3];
+    let mut single_rd = [i64::MAX; 8];
+    let mut single_modes = [None; 8];
+    let mut single_stats = [[None; 8]; 4];
+    let mut single_model_rd = [[[i64::MAX; 8]; 3]; 4];
     let mut try_mode = |a: &'a InterLeafArgs<'_>,
-                        mode,
-                        mv,
-                        mv_rate,
-                        motion: Option<InterMotionSyntax>,
-                        sse: Option<&[u32; 8]>| {
+                        trial: InterModeTrial,
+                        sse: Option<&[u32; 8]>,
+                        scratch: &mut IrdScratch,
+                        best: &mut Option<InterBest>| {
+        let InterModeTrial { mode, mv, .. } = trial;
         if a.motion_search.is_none() && mv != (0, 0) {
+            return;
+        }
+        let mode_kind = PredMode::from_i32(mode).expect("single inter mode");
+        let stats = (!a.compound_pairs.is_empty()).then(|| {
+            single_stats[inter_offset(mode_kind)][a.ref_frame_id as usize]
+                .get_or_insert((i64::MAX, i64::MAX))
+        });
+        let budget = best.as_ref().map_or(best_rd_in, |w| w.rdcost);
+        if budget != i64::MAX
+            && a.tpl_prune
+                .zip(a.transform_search.as_ref())
+                .is_some_and(|(prune, search)| prune.skip(mode_kind, search))
+        {
             return;
         }
         if sse.is_some_and(|sse| prune_zero_motion(a, &mut scratch.pred, sse)) {
             return;
         }
-        let trial = InterModeTrial {
-            mode,
-            mv,
-            mv_rate,
-            motion,
-        };
-        let budget = best.as_ref().map_or(best_rd_in, |w| w.rdcost);
         let winner_only = a
             .motion_mode
             .as_ref()
             .is_some_and(|choice| choice.winner_only);
         let mut interp_filter = None;
-        if let Some((result, skip_rd)) = evaluate_mode_trial(
+        scratch.modelled_rd = i64::MAX;
+        let translation = evaluate_mode_trial(
             a,
             scratch,
             trial,
@@ -1377,7 +1928,24 @@ fn rd_pick_inter_mode_sb_inner<'a>(
             best_skip_rd,
             MotionModeTrial::Translation,
             &mut interp_filter,
-        ) {
+        );
+        if let Some((simple, modelled)) = stats {
+            *simple = (*simple).min(translation.as_ref().map_or(i64::MAX, |(w, _)| w.rdcost));
+            *modelled = (*modelled).min(scratch.modelled_rd);
+            let index = trial.motion.map_or(0, |syntax| syntax.ref_idx as usize);
+            single_model_rd[inter_offset(mode_kind)][index][a.ref_frame_id as usize] =
+                scratch.modelled_rd;
+        }
+        if let Some((result, skip_rd)) = translation {
+            if !a.compound_pairs.is_empty() {
+                crate::rdopt_skip::update_best_single_mode(
+                    &mut single_rd,
+                    &mut single_modes,
+                    mode_kind,
+                    i32::from(a.ref_frame_id),
+                    result.rdcost,
+                );
+            }
             if winner_only {
                 keep_motion_candidate(
                     &mut motion_candidates,
@@ -1391,7 +1959,7 @@ fn rd_pick_inter_mode_sb_inner<'a>(
             }
             if result.rdcost < budget {
                 best_skip_rd = skip_rd;
-                best = Some(result);
+                *best = Some(result);
             }
         }
         if !winner_only && interp_filter.is_some() {
@@ -1400,15 +1968,36 @@ fn rd_pick_inter_mode_sb_inner<'a>(
                 evaluate_motion_modes(a, scratch, trial, interp_filter, budget, best_skip_rd)
             {
                 best_skip_rd = skip_rd;
-                best = Some(result);
+                *best = Some(result);
             }
         }
     };
 
     // av1_default_mode_order visits each mode across references before
     // advancing to the next mode. All candidates share the RD cutoff.
-    for a in candidates {
-        try_mode(a, NEARESTMV, a.nearest_mv, 0, None, None);
+    let single_candidates = |mode| {
+        candidates.iter().filter(move |a| {
+            a.search_single
+                && (mode == NEWMV || a.search_fixed_mv)
+                && a.transform_search
+                    .as_ref()
+                    .is_none_or(|search| search.allows_single_mode(mode, a.ref_frame_id))
+        })
+    };
+    let inherited = |mode, mv, motion| InterModeTrial {
+        mode,
+        mv,
+        mv_rate: 0,
+        motion,
+    };
+    for a in single_candidates(NEARESTMV) {
+        try_mode(
+            a,
+            inherited(NEARESTMV, a.nearest_mv, None),
+            None,
+            scratch,
+            &mut best,
+        );
     }
     let syntax =
         |a: &InterLeafArgs<'_>, ms: &InterMotionSearch<'_>, ref_idx, delta| InterMotionSyntax {
@@ -1418,51 +2007,167 @@ fn rd_pick_inter_mode_sb_inner<'a>(
             delta,
             precision: ms.precision,
         };
-    for a in candidates {
+    for a in single_candidates(NEWMV) {
         let Some(ms) = &a.motion_search else { continue };
         use crate::intrabc_search::{MV_SUBPEL_HIGH, MV_SUBPEL_NONE};
-        for ref_idx in 0..a.ref_mv_count.clamp(1, 3) {
+        let speed = a
+            .transform_search
+            .as_ref()
+            .map_or(0, |search| search.cpu_used);
+        let mut fullpel = [None; 3];
+        let mut refined = [None; 3];
+        let attempts =
+            crate::rdopt_mv::get_drl_refmv_count(PredMode::NewMv, a.ref_mv_count as usize);
+        // GOOD keeps low-weight DRL candidates for the closest reference in
+        // each direction and on boosted frames. LAST2/LAST3 keep only their
+        // strong candidates beyond index zero (ref_mv_idx_early_breakout).
+        let prune_weak = matches!(a.ref_frame_id, 2 | 3)
+            || !ms.nearest_reference
+                && a.transform_search
+                    .as_ref()
+                    .is_some_and(|search| !search.boosted());
+        for index in 0..attempts {
+            if index > 0 && prune_weak && ms.weight[index] < REF_CAT_LEVEL {
+                continue;
+            }
+            let ref_idx = index as i32;
             let ref_mv = if a.ref_mv_count == 0 {
                 a.global_mv
             } else {
-                ms.stack[ref_idx as usize]
+                ms.stack[index]
             };
-            let (mv, rate, sse) = ms.model.new_mv(
+            // handle_newmv limits the full-pel search at GOOD speeds 2 and 3
+            // when the closest earlier DRL reference has a valid search result.
+            let search_range = if speed >= 2 {
+                let distance =
+                    |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs().max((a.1 - b.1).abs());
+                ms.stack[..index]
+                    .iter()
+                    .enumerate()
+                    .map(|(prior, &base)| (prior, base, distance(base, ref_mv)))
+                    .min_by_key(|&(_, _, difference)| difference)
+                    .filter(|&(_, _, difference)| difference < (16 << 3))
+                    .and_then(|(prior, base, difference)| {
+                        single_newmv[prior][a.ref_frame_id as usize]
+                            .map(|mv| (difference + distance(mv, base) + 4) >> 3)
+                    })
+            } else {
+                None
+            };
+            let drl = syntax(a, ms, ref_idx, (0, 0)).drl_rate(NEWMV, a.costs);
+            let Some((mv, rate, sse)) = ms.model.new_mv(
                 a,
                 ref_mv,
+                search_range,
                 ms.costs,
                 ms.precision == MV_SUBPEL_HIGH,
                 ms.precision == MV_SUBPEL_NONE,
-            );
+                (speed >= 3 && attempts > 1).then_some(|mv, rate| {
+                    let full_rate = rate + drl;
+                    let duplicate = fullpel[..index]
+                        .iter()
+                        .flatten()
+                        .any(|&(earlier, rate)| earlier == mv && rate <= full_rate);
+                    fullpel[index] = Some((mv, full_rate));
+                    !duplicate
+                }),
+            ) else {
+                continue;
+            };
+            single_newmv[index][a.ref_frame_id as usize] = Some(mv);
+            if speed > 0 && ms.precision != MV_SUBPEL_NONE && attempts > 1 {
+                let full_rate = rate + drl;
+                let duplicate =
+                    refined[..index]
+                        .iter()
+                        .flatten()
+                        .any(|&(earlier, rate, skipped)| {
+                            earlier == mv && (skipped || rate <= full_rate)
+                        });
+                refined[index] = Some((mv, full_rate, duplicate));
+                if duplicate {
+                    continue;
+                }
+            }
             let best_sse = &mut newmv_sse[a.ref_frame_id as usize];
             *best_sse = (*best_sse).min(sse);
-            if mv != ref_mv {
-                try_mode(
-                    a,
-                    NEWMV,
+            try_mode(
+                a,
+                InterModeTrial {
+                    mode: NEWMV,
                     mv,
-                    rate,
-                    Some(syntax(a, ms, ref_idx, (mv.0 - ref_mv.0, mv.1 - ref_mv.1))),
-                    None,
-                );
-            }
+                    mv_rate: rate,
+                    motion: Some(syntax(a, ms, ref_idx, (mv.0 - ref_mv.0, mv.1 - ref_mv.1))),
+                },
+                None,
+                scratch,
+                &mut best,
+            );
         }
     }
-    for a in candidates {
+    for a in single_candidates(NEARMV) {
         let Some(ms) = &a.motion_search else {
             if a.ref_mv_count > 1 {
-                try_mode(a, NEARMV, a.near_mv, 0, None, None);
+                try_mode(
+                    a,
+                    inherited(NEARMV, a.near_mv, None),
+                    None,
+                    scratch,
+                    &mut best,
+                );
             }
             continue;
         };
-        for ref_idx in 0..(a.ref_mv_count - 1).clamp(1, 3) {
-            let mv = if a.ref_mv_count < 2 {
+        let near_mv = |ref_idx: i32| {
+            if a.ref_mv_count < 2 {
                 // `get_this_mv` uses the global vector when the NEAR offset
                 // lies outside the stack, even with GLOBALMV search disabled.
                 a.global_mv
             } else {
                 ms.stack[ref_idx as usize + 1]
-            };
+            }
+        };
+        let attempts =
+            crate::rdopt_mv::get_drl_refmv_count(PredMode::NearMv, a.ref_mv_count as usize);
+        let mut search_indices = crate::rdopt_mv::IdxMask((1 << attempts) - 1);
+        if attempts > 1
+            && crate::tx_search::BLK_W_B[a.bsize] * crate::tx_search::BLK_H_B[a.bsize] > 64
+        {
+            let budget = best.as_ref().map_or(best_rd_in, |w| w.rdcost);
+            let base_rate = ref_cost_single(
+                a.costs,
+                a.intra_inter_ctx,
+                &a.single_ref_ctx,
+                a.ref_frame_id,
+            ) + a.single_comp_mode_rate
+                + cost_mv_ref(a.costs, NEARMV, a.mode_context);
+            let estimates = std::array::from_fn(|index| {
+                if index >= attempts
+                    || (index > 0
+                        && matches!(a.ref_frame_id, 2 | 3)
+                        && ms.weight[index + 1] < REF_CAT_LEVEL)
+                {
+                    return None;
+                }
+                let ref_idx = index as i32;
+                let rate = base_rate + syntax(a, ms, ref_idx, (0, 0)).drl_rate(NEARMV, a.costs);
+                Some(if rdcost(a.rdmult, rate, 0) > budget {
+                    i64::MAX
+                } else {
+                    simple_translation_rd(
+                        a,
+                        &mut scratch.pred,
+                        near_mv(ref_idx),
+                        rate,
+                        MotionPrediction::default(),
+                    )
+                })
+            });
+            search_indices = translation_indices(estimates, budget, 1.001);
+        }
+        for index in (0..attempts).filter(|&index| search_indices.get(index)) {
+            let ref_idx = index as i32;
+            let mv = near_mv(ref_idx);
             if a.ref_mv_count == 0
                 && mv == a.nearest_mv
                 && cost_mv_ref(a.costs, NEARMV, a.mode_context)
@@ -1470,13 +2175,71 @@ fn rd_pick_inter_mode_sb_inner<'a>(
             {
                 continue;
             }
-            try_mode(a, NEARMV, mv, 0, Some(syntax(a, ms, ref_idx, (0, 0))), None);
+            try_mode(
+                a,
+                inherited(NEARMV, mv, Some(syntax(a, ms, ref_idx, (0, 0)))),
+                None,
+                scratch,
+                &mut best,
+            );
         }
     }
-    for a in candidates {
+    for a in single_candidates(GLOBALMV) {
         if a.enable_global_motion {
-            try_mode(a, GLOBALMV, a.global_mv, 0, None, Some(&newmv_sse));
+            try_mode(
+                a,
+                inherited(GLOBALMV, a.global_mv, None),
+                Some(&newmv_sse),
+                scratch,
+                &mut best,
+            );
         }
+    }
+
+    if let Some(a) = candidates.first().filter(|a| !a.compound_pairs.is_empty()) {
+        crate::rdopt_skip::find_top_ref(&mut single_rd);
+        let prune_level = a.transform_search.as_ref().map_or(0, |search| {
+            match (search.cpu_used, search.boosted()) {
+                (0, _) => 0,
+                (1, true) | (3, false) => 2,
+                (_, true) => 4,
+                _ => 1,
+            }
+        });
+        let states = (prune_level > 0).then(|| {
+            let mut states = SingleStates::init();
+            for (slot, mode) in [
+                PredMode::NearestMv,
+                PredMode::NearMv,
+                PredMode::GlobalMv,
+                PredMode::NewMv,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                for a in candidates {
+                    let reference = a.ref_frame_id;
+                    if let Some((simple, modelled)) = single_stats[slot][reference as usize] {
+                        states.collect_best(mode, i32::from(reference), simple, modelled);
+                    }
+                }
+            }
+            states.analyze(prune_level);
+            states
+        });
+        compound::search(
+            candidates,
+            a.compound_pairs,
+            &single_newmv,
+            &single_modes,
+            &single_rd,
+            &single_model_rd,
+            states.as_ref().map(|states| (states, prune_level)),
+            scratch,
+            &mut best,
+            &mut best_skip_rd,
+            best_rd_in,
+        );
     }
 
     for candidate in motion_candidates.into_iter().flatten() {
@@ -1494,6 +2257,10 @@ fn rd_pick_inter_mode_sb_inner<'a>(
         }
     }
 
+    if let Some(deferred) = scratch.deferred.take() {
+        return deferred.search_transforms(candidates, scratch, best_rd_in, luma_gate);
+    }
+    *luma_gate = best.as_ref().map_or(i64::MAX, |w| w.luma_rdcost);
     best
 }
 
@@ -1669,7 +2436,7 @@ fn motion_residual_cost(
                 crate::compound_type::TransformationType::Identity,
             ],
         };
-        let skip = a.skip_costs[a.skip_ctx][usize::from(residual.tx_type_map.is_empty())];
+        let skip = a.skip_costs[a.skip_ctx][usize::from(residual.skippable)];
         y.rate -= skip;
         increase_motion_mode_rdstats(&search.bias, &block, &mut total, Some(&mut y), None);
         y.rate += increase_motion_mode_rate(&search.bias, &block, skip);
@@ -1682,12 +2449,12 @@ fn motion_residual_cost(
 }
 
 /// Re-evaluate the selected inter mode under WINNER_MODE_EVAL after intra
-/// competition. A skipped block bypasses the speed-3 pass.
+/// competition. Unboosted blocks may bypass the speed-3 pass when skipped.
 pub(crate) fn refine_inter_winner(a: &InterLeafArgs<'_>, best: &mut InterBest) {
     let Some(ctx) = a.transform_search.as_ref() else {
         return;
     };
-    if ctx.cpu_used != 3 || best.skip_txfm {
+    if ctx.cpu_used != 3 || (best.skip_txfm && !ctx.boosted() && a.qindex > 70) {
         return;
     }
 
@@ -1698,34 +2465,17 @@ pub(crate) fn refine_inter_winner(a: &InterLeafArgs<'_>, best: &mut InterBest) {
     let vis_h = 4 * mi_h.min((a.mi_rows - a.mi_row) as usize);
     let mv = (best.mv_row, best.mv_col);
     let filter = best.interp_filter;
-    let prediction = MotionPrediction {
-        warp: best.motion_mode.warp.as_ref(),
-        obmc: a
-            .motion_mode
-            .as_ref()
-            .and_then(|m| m.obmc)
-            .filter(|_| best.motion_mode.obmc.is_some())
-            .map(ObmcSearch::prediction),
-        skip_interp_filter: best.motion_mode.skip_interp_filter,
-    };
+    let prediction = MotionPrediction::from_candidate(a, best);
     let estimate = IRD_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
-        let IrdScratch { pred, residual, .. } = &mut *scratch;
-        pred.resize(bw * bh, 0);
-        predict_inter_plane_with_warp(
-            a.ref_frame,
-            0,
-            (a.mi_col as usize * 4, a.mi_row as usize * 4),
-            (bw, bh),
-            mv,
-            (0, 0),
-            filter,
-            a.bd,
-            prediction.warp,
+        let IrdScratch {
             pred,
-            bw,
-        );
-        prediction.blend(0, pred, bw);
+            residual,
+            tx_no_split_rd,
+            ..
+        } = &mut *scratch;
+        pred.resize(bw * bh, 0);
+        prediction.predict_luma(a, (bw, bh), mv, filter, pred);
         residual_full(
             a.src_y, a.off_y, a.stride, pred, bw, bh, vis_w, vis_h, residual,
         );
@@ -1756,6 +2506,7 @@ pub(crate) fn refine_inter_winner(a: &InterLeafArgs<'_>, best: &mut InterBest) {
             i64::MAX,
             true,
             None,
+            tx_no_split_rd,
         )
     });
     if let Ok(residual) = estimate {
@@ -1766,7 +2517,9 @@ pub(crate) fn refine_inter_winner(a: &InterLeafArgs<'_>, best: &mut InterBest) {
             best.rate = rate;
             best.dist = dist;
             best.rdcost = rd;
-            best.skip_txfm = residual.tx_type_map.is_empty();
+            // The coding context combines the refined skip decision with
+            // the initial mode's all-zero transform flag (rdopt.c).
+            best.skip_txfm = best.skippable || residual.tx_type_map.is_empty();
             best.tx_type_map = residual.tx_type_map;
             best.inter_tx_size = residual.inter_tx_size;
         }
@@ -1779,6 +2532,23 @@ struct PredictionStats {
     chroma_sse: i64,
     chroma_rd_sse: i64,
     skip_gate_dist: i64,
+    luma_skip_dist: i64,
+}
+
+#[derive(Clone, Copy)]
+enum FilterTrial {
+    Search(Option<u8>),
+    Selected(u8),
+}
+
+fn transform_gate_level(search: Option<&InterTransformSearch<'_>>) -> i32 {
+    let Some(search) = search.filter(|search| !search.boosted()) else {
+        return 0;
+    };
+    if search.update_type == crate::rd::FrameUpdateType::IntnlArf {
+        return (search.cpu_used - 1).clamp(0, 1);
+    }
+    (search.cpu_used - 1).clamp(0, 2)
 }
 
 /// GOOD's full-plane `check_txfm_eval` at the leaf frame's speed.
@@ -1791,22 +2561,17 @@ fn inter_transform_gate(
     if level == 0 || best_skip_rd == i64::MAX {
         return true;
     }
-    let (bw, bh) = (
-        crate::tx_search::BLK_W_B[a.bsize],
-        crate::tx_search::BLK_H_B[a.bsize],
-    );
     let variance =
         crate::partition_pick::perpixel_variance_y(a.src_y, a.off_y, a.stride, a.bsize, a.bd);
-    let variance_dist = i64::from(variance) * (bw * bh * 16) as i64;
-    let base = 4 * ((2 * (255 - a.qindex) + 128) >> 8).max(1);
-    let factor = if best_skip_rd > variance_dist {
-        base * if level == 1 { 4 } else { 3 }
-    } else if level == 1 {
-        (base >> 2) * 6
-    } else {
-        base
-    };
-    skip_rd <= ((best_skip_rd * i64::from(factor)) >> 2)
+    crate::compound_type::check_txfm_eval(
+        variance,
+        a.qindex,
+        a.bsize,
+        best_skip_rd,
+        skip_rd,
+        level as usize,
+        false,
+    )
 }
 
 fn evaluate_inter_prediction(
@@ -1817,7 +2582,7 @@ fn evaluate_inter_prediction(
     best_rd: i64,
     best_skip_rd: i64,
     prediction: MotionPrediction<'_>,
-    fixed_filter: Option<u8>,
+    filter_trial: FilterTrial,
     tested_filter: &mut Option<u8>,
 ) -> Option<(u8, i32, InterResidual, i64)> {
     let bw = crate::tx_search::BLK_W_B[a.bsize];
@@ -1834,9 +2599,8 @@ fn evaluate_inter_prediction(
         return None;
     }
 
-    let px_x = a.mi_col as usize * 4;
-    let px_y = a.mi_row as usize * 4;
-
+    let deferred = scratch.deferred.as_mut();
+    let use_estimate = deferred.is_some();
     let pred_y = &mut scratch.pred;
     pred_y.resize(bw * bh, 0);
     let chroma = ChromaBlock::from_leaf(a, mi_w, mi_h);
@@ -1859,20 +2623,7 @@ fn evaluate_inter_prediction(
         )
     };
     let mut predict = |filter| {
-        predict_inter_plane_with_warp(
-            a.ref_frame,
-            0,
-            (px_x, px_y),
-            (bw, bh),
-            mv,
-            (0, 0),
-            filter,
-            a.bd,
-            prediction.warp,
-            pred_y,
-            bw,
-        );
-        prediction.blend(0, pred_y, bw);
+        prediction.predict_luma(a, (bw, bh), mv, filter, pred_y);
         let luma_sse = sse_visible(a.src_y, a.off_y, a.stride, pred_y, bw, vis_w, vis_h);
         let (model_w, model_h) = crop(false, vis_w, vis_h);
         let model_luma_sse = if (model_w, model_h) == (vis_w, vis_h) {
@@ -1902,7 +2653,7 @@ fn evaluate_inter_prediction(
                 };
                 chroma_sse += sse;
                 chroma_rd_sse += rd_sse;
-                if cpu_used >= 2 {
+                if cpu_used >= 2 || use_estimate {
                     let (w, h) = crop(true, c.vis_w, c.vis_h);
                     let visible_sse = if (w, h) == (c.vis_w, c.vis_h) {
                         sse
@@ -1923,6 +2674,7 @@ fn evaluate_inter_prediction(
             chroma_sse,
             chroma_rd_sse,
             skip_gate_dist,
+            luma_skip_dist: gate_luma_dist,
         }
     };
     let ss = if a.monochrome {
@@ -1930,22 +2682,29 @@ fn evaluate_inter_prediction(
     } else {
         (a.ss_x, a.ss_y)
     };
-    let integer_prediction = mv.0 % (8 << ss.1) == 0 && mv.1 % (8 << ss.0) == 0;
-    let (interp_filter, rs, stats) = if prediction.skip_interp_filter {
+    let integer = |mv: (i32, i32)| mv.0 % (8 << ss.1) == 0 && mv.1 % (8 << ss.0) == 0;
+    let integer_prediction = integer(mv)
+        && prediction
+            .compound
+            .is_none_or(|compound| integer(compound.vectors[1]));
+    let interp_ctx = prediction.interp_ctx.unwrap_or(a.interp_ctx);
+    let (interp_filter, rs, stats) = if let FilterTrial::Selected(filter) = filter_trial {
+        (usize::from(filter), 0, predict(filter))
+    } else if prediction.skip_interp_filter {
         (0, 0, predict(0))
-    } else if let Some(filter) = fixed_filter {
-        let rate = a.interp_costs.0[a.interp_ctx][filter as usize];
+    } else if let FilterTrial::Search(Some(filter)) = filter_trial {
+        let rate = a.interp_costs.0[interp_ctx][filter as usize];
         (usize::from(filter), rate, predict(filter))
     } else if cpu_used >= 2 {
         // GOOD enables adaptive search at speed 2. The one-pass encoder
         // leaves interp_filter_search_mask zero, so only regular is tried.
-        let rate = a.interp_costs.0[a.interp_ctx][crate::interp_rd::EIGHTTAP_REGULAR];
+        let rate = a.interp_costs.0[interp_ctx][crate::interp_rd::EIGHTTAP_REGULAR];
         (crate::interp_rd::EIGHTTAP_REGULAR, rate, predict(0))
     } else {
         let mut predicted = None;
         let (filter, rate) = crate::interp_rd::pick_interp_filter(
             a.interp_costs,
-            a.interp_ctx,
+            interp_ctx,
             a.use_more_sharp_interp,
             a.rdmult,
             |filter| {
@@ -1967,22 +2726,60 @@ fn evaluate_inter_prediction(
         chroma_rd_sse,
         model: (model_rate, model_dist),
         skip_gate_dist,
+        luma_skip_dist,
     } = stats;
-    if prediction.warp.is_none()
+    let modelled_rd = rdcost(a.rdmult, rs.saturating_add(model_rate), model_dist);
+    scratch.modelled_rd = modelled_rd;
+    if matches!(filter_trial, FilterTrial::Search(_))
+        && prediction.warp.is_none()
         && prediction.obmc.is_none()
         && cpu_used >= 1
         && best_rd != i64::MAX
+        && (modelled_rd >> 3) * 3 > best_rd
     {
-        let model_rd = rdcost(a.rdmult, rs.saturating_add(model_rate), model_dist);
-        if (model_rd >> 3) * 3 > best_rd {
-            return None;
-        }
+        return None;
+    }
+    if best_rd != i64::MAX
+        && prediction
+            .single_model_rd
+            .is_some_and(|single_rd| (modelled_rd >> 3) * 6 > single_rd)
+    {
+        return None;
     }
     // OBMC reuses the translational filter even if that prediction could not
     // beat the current transform budget.
     *tested_filter = Some(interp_filter as u8);
+    // libaom records the interpolation estimate before motion-mode search
+    // rejects a NEWMV with zero delta. Compound pruning still uses that cost.
+    if prediction.model_only {
+        return None;
+    }
+    scratch.luma_skip_rd = rdcost(a.rdmult, mode_rate + rs, luma_skip_dist);
+    if let Some(search) = deferred {
+        let (rate, dist) = search.model.est_rate_dist(skip_gate_dist)?;
+        let rd = rdcost(a.rdmult, mode_rate + rs + rate, dist);
+        if rd as f64 * 0.80 > search.best_estimate as f64 {
+            return None;
+        }
+        search.best_estimate = search.best_estimate.min(rd);
+        let stats = InterResidual {
+            rate,
+            dist,
+            sse: skip_gate_dist,
+            estimate: Some(InterModeEstimate {
+                sse: skip_gate_dist,
+                rd,
+            }),
+            luma_rate: 0,
+            luma_dist: scale_dist(luma_sse, a.bd),
+            skippable: false,
+            tx_type_map: Vec::new(),
+            inter_tx_size: [0; 16],
+        };
+        return Some((interp_filter as u8, rs, stats, i64::MAX));
+    }
     let skip_rd = rdcost(a.rdmult, mode_rate + rs, skip_gate_dist);
-    let gate_level = (cpu_used - 1).clamp(0, 2);
+    let gate_level = transform_gate_level(a.transform_search.as_ref());
     if !inter_transform_gate(a, gate_level, best_skip_rd, skip_rd) {
         return None;
     }
@@ -2026,6 +2823,7 @@ fn evaluate_inter_prediction(
             best_rd,
             false,
             Some(&mut scratch.luma_record),
+            &mut scratch.tx_no_split_rd,
         ) {
             Ok(residual) => residual,
             Err(TransformRejection::InvalidLuma) => {
@@ -2044,6 +2842,8 @@ fn evaluate_inter_prediction(
         InterResidual {
             rate: a.skip_costs[a.skip_ctx][1],
             dist,
+            sse: dist,
+            estimate: None,
             luma_rate: a.skip_costs[a.skip_ctx][1],
             luma_dist: scale_dist(luma_sse, a.bd),
             skippable: true,
@@ -2051,6 +2851,24 @@ fn evaluate_inter_prediction(
             inter_tx_size: [crate::tx_search::MAX_TXSIZE_RECT_LOOKUP[a.bsize]; 16],
         }
     };
+    // av1_txfm_search discards an all-zero transform result whose coded
+    // skip RD exceeds the budget before it can rank the single reference.
+    if residual.skippable
+        && rdcost(a.rdmult, mode_rate + rs + residual.rate, residual.dist) > best_rd
+    {
+        return None;
+    }
+    if residual.sse != residual.dist
+        && let Some(models) = a
+            .transform_search
+            .as_ref()
+            .and_then(|search| search.inter_rd_models)
+    {
+        models
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)[a.bsize]
+            .push(a.bsize, residual.sse, residual.dist, residual.rate);
+    }
     Some((interp_filter as u8, rs, residual, skip_rd))
 }
 
@@ -2103,6 +2921,10 @@ mod tests {
             ref_frame: &rf,
             ref_frame_id: LAST_FRAME as i8,
             motion_mode: None,
+            search_single: true,
+            search_fixed_mv: true,
+            tpl_prune: None,
+            compound_pairs: &[],
             mode_context: 0,
             nearest_mv: (0, 0),
             near_mv: (0, 0),
@@ -2169,6 +2991,10 @@ mod tests {
             ref_frame: &rf,
             ref_frame_id: LAST_FRAME as i8,
             motion_mode: None,
+            search_single: true,
+            search_fixed_mv: true,
+            tpl_prune: None,
+            compound_pairs: &[],
             weighted_chroma_distortion: true,
             ..a
         };
@@ -2214,6 +3040,10 @@ mod tests {
             ref_frame: &rf,
             ref_frame_id: LAST_FRAME as i8,
             motion_mode: None,
+            search_single: true,
+            search_fixed_mv: true,
+            tpl_prune: None,
+            compound_pairs: &[],
             mode_context: 0,
             nearest_mv: (0, 0),
             near_mv: (0, 0),
@@ -2280,6 +3110,10 @@ mod tests {
                 ref_frame: &rf,
                 ref_frame_id: LAST_FRAME as i8,
                 motion_mode: None,
+                search_single: true,
+                search_fixed_mv: true,
+                tpl_prune: None,
+                compound_pairs: &[],
                 mode_context: 0,
                 nearest_mv: (0, 0),
                 near_mv: (0, 0),

@@ -129,7 +129,7 @@ pub fn derive_real_costs(
              aom_dsp::entropy::partition::MAX_TX_CATS],
     )>,
 ) -> RealCosts {
-    derive_real_costs_for_tile(kf, enable_filter_intra, search_palette, None)
+    derive_real_costs_for_tile(kf, enable_filter_intra, search_palette, None, None)
 }
 
 pub(crate) fn derive_real_costs_for_tile(
@@ -143,6 +143,7 @@ pub(crate) fn derive_real_costs_for_tile(
              aom_dsp::entropy::partition::MAX_TX_CATS],
     )>,
     inter: Option<&crate::inter_costs::InterFrameCdfs>,
+    search_chroma_coeff: Option<&[u16]>,
 ) -> RealCosts {
     let mut mode_costs = IntraModeCosts::zeroed();
     let kf_y_cdf: Vec<u16> = kf.kf_y.iter().flatten().flatten().copied().collect();
@@ -250,8 +251,8 @@ pub(crate) fn derive_real_costs_for_tile(
     // type, sliced directly from the live coefficient-CDF arena (the SAME
     // bytes write_coeffs_txb/cost_coeffs_txb read/adapt).
     let coeff_costs_y = fill_coeff_cost_set_from_arena(&kf.coeff, 0);
-    let chroma_coeff = inter.and_then(|cdfs| cdfs.chroma_coeff.as_deref());
-    let coeff_costs_uv = fill_coeff_cost_set_from_arena(chroma_coeff.unwrap_or(&kf.coeff), 1);
+    let coeff_costs_uv =
+        fill_coeff_cost_set_from_arena(search_chroma_coeff.unwrap_or(&kf.coeff), 1);
 
     // The palette slices (rd.c:136-152), from the same live CDFs the palette
     // syntax writer adapts.

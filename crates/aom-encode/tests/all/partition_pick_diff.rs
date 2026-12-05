@@ -271,6 +271,8 @@ impl CPick<'_> {
         let above_y: Vec<i8> = self.o.above_e[0][a0..a0 + mi_w].to_vec();
         let left_y: Vec<i8> = self.o.left_e[0][l0..l0 + mi_h].to_vec();
         let mut y_env = TxfmYrdEnv {
+            frame_tx_type_probs: None,
+            frame_edge: None,
             sb_size: self.sb_size,
             bsize,
             mi_row,
@@ -389,6 +391,7 @@ impl CPick<'_> {
                 || (c_left && is_smooth_uv(uv_mode_at(base_row + ss_y as i32, base_col - 1))),
         );
         let mut uv_env = UvRdEnv {
+            frame_edge: None,
             sb_size: self.sb_size,
             bsize,
             mi_row,
@@ -491,6 +494,7 @@ impl CPick<'_> {
                     uv_edge_filter_type: chroma_edge_filter_type,
                     tx_type_map: best.tx_type_map,
                     skip_txfm: false,
+                    skip_mode_second_mv: None,
                     skippable: false,
                     use_intrabc: false,
                     inter_tx_size: [0; 16],

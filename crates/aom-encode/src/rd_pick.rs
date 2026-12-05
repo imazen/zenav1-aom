@@ -80,13 +80,17 @@ use crate::encode_intra::{
     EncodeIntraPlaneOutcome, EncodeIntraYEnv, TrellisOptType, encode_intra_block_plane_y,
     update_txk_array,
 };
-use crate::intra_rd::{Block4x4VarInfo, IntraSbyBest, IntraSbySearchCfg};
+use crate::intra_rd::{Block4x4VarInfo, IntraSbyBest, IntraSbySearchCfg, TXS_POOL_Y};
 use crate::intra_uv_rd::{
-    UvLoopPolicy, UvModeResult, UvModeVisit, UvRdEnv, av1_get_tx_size_uv, rd_pick_intra_sbuv_mode,
+    CflDcCache, CflPredict, PaletteUvPred, UV_CFL_PRED, UvLoopPolicy, UvModeResult, UvModeVisit,
+    UvRdEnv, av1_get_tx_size_uv, rd_pick_intra_sbuv_mode, txfm_rd_in_plane_uv_p,
 };
-use crate::mode_costs::IntraModeCosts;
+use crate::mode_costs::{IntraModeCosts, tx_size_cost};
 use crate::rd::rdcost;
-use crate::tx_search::{MI_SIZE_HIGH_B, MI_SIZE_WIDE_B, TxfmYrdEnv};
+use crate::tx_search::{
+    MI_SIZE_HIGH_B, MI_SIZE_WIDE_B, PaletteYrd, RdStats, TxfmYrdEnv, USE_FULL_RD, USE_LARGESTALL,
+    pick_uniform_tx_size_type_yrd_intra,
+};
 use aom_dsp::intra::cfl::CflCtx;
 use aom_dsp::txb::CoeffCostSet;
 
@@ -176,7 +180,7 @@ pub struct RdPickIntraBest {
     /// `xd->cfl.store_y` as computed by the sbuv preamble (whether the luma
     /// re-encode ran).
     pub store_y: bool,
-    /// The luma winner re-encode outputs (`Some` iff `store_y`): per-txb
+    /// The first-pass luma winner re-encode outputs (`Some` iff `store_y`): per-txb
     /// eob/qcoeff/dqcoeff/entropy-ctx — the state
     /// `p->qcoeff/dqcoeff/eobs/txb_entropy_ctx` hold afterwards.
     pub reencode: Option<EncodeIntraPlaneOutcome>,
@@ -329,6 +333,148 @@ pub fn winner_tx_type_map(
     map
 }
 
+/// Reprice the winning intra prediction at WINNER_MODE_EVAL (rdopt.c).
+#[allow(clippy::too_many_arguments)]
+fn refine_intra_winner(
+    env: &mut TxfmYrdEnv,
+    recon_y: &mut [u16],
+    cfg: &IntraSbySearchCfg,
+    inter: &crate::inter_rd::InterLeafArgs<'_>,
+    uv_args: Option<&mut RdPickUvArgs<'_, '_>>,
+    y: &mut IntraSbyBest,
+    uv_outcome: &mut RdPickUvOutcome,
+    initial_rd: i64,
+) -> Option<(i32, i64, i64)> {
+    let tx = inter.transform_search.as_ref()?;
+    if tx.cpu_used != 3 || env.lossless {
+        return None;
+    }
+
+    let pol = crate::tx_search::TxTypeSearchPolicy {
+        coeff_opt_dist_threshold: u32::MAX,
+        coeff_opt_satd_threshold: u32::MAX,
+        use_transform_domain_distortion: u8::from(cfg.pol.use_qm_dist_metric),
+        tx_domain_dist_threshold: if cfg.pol.use_qm_dist_metric { 0 } else { 22026 },
+        adaptive_txb_search_level: if tx.boosted() { 2 } else { 3 },
+        skip_tx_search: true,
+        use_chroma_trellis_rd_mult: false,
+        intra_tx_size_init_depth_rect: 1,
+        use_default_intra_tx_type: false,
+        use_rd_based_breakout_for_intra_tx_search: false,
+        prune_2d_txfm_mode: 0,
+        ..*cfg.pol
+    };
+    env.mode = y.mode;
+    env.angle_delta = y.angle_delta;
+    env.use_filter_intra = y.use_filter_intra;
+    env.filter_intra_mode = y.filter_intra_mode;
+    let palette_y = y.palette_y.as_ref().map(|palette| PaletteYrd {
+        colors: &palette.colors,
+        size: palette.size,
+        map: &palette.color_map,
+        map_stride: MI_SIZE_WIDE_B[env.bsize] * 4,
+    });
+
+    TXS_POOL_Y.with(|pool| {
+        let mut txs = pool.borrow_mut();
+        let method = if pol.enable_tx_size_search {
+            USE_FULL_RD
+        } else {
+            USE_LARGESTALL
+        };
+        let previous_tx_mode = env.tx_mode_is_select;
+        env.tx_mode_is_select = pol.enable_tx_size_search;
+        let choice = pick_uniform_tx_size_type_yrd_intra(
+            env,
+            recon_y,
+            i64::MAX,
+            &pol,
+            cfg.source_variance,
+            cfg.enable_tx64,
+            cfg.enable_rect_tx,
+            method,
+            palette_y.as_ref(),
+            &mut txs,
+        );
+        env.tx_mode_is_select = previous_tx_mode;
+        let choice = choice?;
+
+        let mut uv_stats = RdStats::zero();
+        if let (Some(args), RdPickUvOutcome::Searched(uv, _)) = (uv_args, &*uv_outcome) {
+            let tx_size = av1_get_tx_size_uv(env.bsize, env.lossless, args.env.ss_x, args.env.ss_y);
+            let palette_uv = uv.palette_uv.as_ref().map(|palette| PaletteUvPred {
+                colors_u: &palette.colors_u,
+                colors_v: &palette.colors_v,
+                size: palette.size,
+                map: &palette.color_map,
+                map_stride: ((MI_SIZE_WIDE_B[env.bsize] * 4) >> args.env.ss_x).max(4),
+            });
+            let mut cache = CflDcCache::cleared();
+            let mut cfl = (uv.uv_mode == UV_CFL_PRED).then_some(CflPredict {
+                ctx: args.cfl,
+                cache: &mut cache,
+                alpha_idx: i32::from(uv.cfl_alpha_idx),
+                joint_sign: i32::from(uv.cfl_alpha_signs),
+            });
+            for (plane, recon) in [(1, &mut *args.recon_u), (2, &mut *args.recon_v)] {
+                let (stats, _) = txfm_rd_in_plane_uv_p(
+                    args.env,
+                    recon,
+                    plane,
+                    uv.uv_mode,
+                    uv.angle_delta_uv,
+                    cfl.as_mut(),
+                    tx_size,
+                    i64::MAX,
+                    0,
+                    &pol,
+                    palette_uv.as_ref(),
+                    &mut txs,
+                )?;
+                uv_stats.merge(&stats);
+            }
+        }
+        let y_rate = y.rate - y.rate_tokenonly + choice.stats.rate;
+        let uv_rate = match &*uv_outcome {
+            RdPickUvOutcome::Searched(uv, _) => uv.rate - uv.rate_tokenonly + uv_stats.rate,
+            _ => 0,
+        };
+        let rate = y_rate + uv_rate + env.skip_costs[env.skip_ctx][0];
+        let dist = choice.stats.dist
+            + if inter.weighted_chroma_distortion {
+                uv_stats.dist * 15 / 16
+            } else {
+                uv_stats.dist
+            };
+        let rd = rdcost(env.rdmult, rate, dist);
+        if rd >= initial_rd {
+            return None;
+        }
+
+        y.tx_size = choice.best_tx_size;
+        y.winners = choice.winners;
+        y.rate = y_rate;
+        y.rate_tokenonly = choice.stats.rate
+            - tx_size_cost(
+                env.tx_size_costs,
+                pol.enable_tx_size_search,
+                env.bsize,
+                y.tx_size,
+                env.tx_size_ctx,
+            );
+        y.dist = choice.stats.dist;
+        y.best_rd = rdcost(env.rdmult, y.rate, y.dist);
+        if let RdPickUvOutcome::Searched(uv, _) = uv_outcome {
+            uv.rate = uv_rate;
+            uv.rate_tokenonly = uv_stats.rate;
+            uv.dist = uv_stats.dist;
+            uv.best_rd = rdcost(env.rdmult, uv.rate, uv.dist);
+        }
+        // Libaom keeps the skippable flag from the initial mode search.
+        Some((rate, dist, rd))
+    })
+}
+
 /// `av1_rd_pick_intra_mode_sb` (rdopt.c:3636) — see the module docs for the
 /// exact composition and the envelope-excluded pieces. `recon_y` and the
 /// chroma recons are mutated exactly as the C leaves them (search state for
@@ -354,8 +500,9 @@ pub fn rd_pick_intra_mode_sb(
         intrabc.is_none() || inter.is_none(),
         "intrabc and inter arms are mutually exclusive by frame type"
     );
-    let inter_best =
-        inter.and_then(|candidates| crate::inter_rd::rd_pick_inter_modes(candidates, best_rd));
+    let (inter_best, inter_luma_gate) = inter.map_or((None, i64::MAX), |candidates| {
+        crate::inter_rd::rd_pick_inter_modes(candidates, best_rd)
+    });
     let inter_best_args = inter
         .zip(inter_best.as_ref())
         .and_then(|(candidates, winner)| {
@@ -368,11 +515,7 @@ pub fn rd_pick_intra_mode_sb(
     // of the winning inter mode before spending any work on chroma.
     let inter_intra = inter.map(|a| {
         let ref_cost = crate::inter_costs::ref_cost_intra_in_inter(a.costs, a.intra_inter_ctx);
-        let full_tx_search = a
-            .transform_search
-            .as_ref()
-            .is_some_and(|tx| tx.cpu_used <= 2);
-        (ref_cost, full_tx_search)
+        (ref_cost, a.transform_search.as_ref().map(|tx| tx.cpu_used))
     });
     let full_inter_rd = inter.is_some_and(|a| a.transform_search.is_some());
     let intra_budget = if full_inter_rd {
@@ -380,21 +523,31 @@ pub fn rd_pick_intra_mode_sb(
     } else {
         best_rd
     };
-    let outcome = crate::intra_rd::rd_pick_intra_sby_mode_y_with_ref_cost(
-        y_env,
-        recon_y,
-        sby_cfg,
-        var_cache,
-        intra_budget,
-        inter_intra,
-    );
+    let skip_intra = inter.is_some_and(|a| {
+        a.transform_search
+            .as_ref()
+            .is_some_and(|tx| tx.skip_intra(a, inter_best.as_ref(), sby_cfg.source_variance))
+    });
+    let outcome = if skip_intra {
+        crate::intra_rd::IntraSbyOutcome {
+            best: None,
+            intra_modes_rd_cost: [[i64::MAX; 9]; 13],
+        }
+    } else {
+        crate::intra_rd::rd_pick_intra_sby_mode_y_with_ref_cost(
+            y_env,
+            recon_y,
+            sby_cfg,
+            var_cache,
+            intra_budget,
+            inter_intra,
+        )
+    };
     let rd_table = outcome.intra_modes_rd_cost;
-    let Some(y) = outcome.best.filter(|y| {
-        !full_inter_rd
-            || inter_best
-                .as_ref()
-                .is_none_or(|w| y.best_rd < w.luma_rdcost)
-    }) else {
+    let Some(mut y) = outcome
+        .best
+        .filter(|y| !full_inter_rd || y.best_rd < inter_luma_gate)
+    else {
         // `intra_yrd >= best_rd` (rdopt.c:3661): C sets `rd_cost->rate =
         // INT_MAX` and skips the uv search + the assembly — but it does NOT
         // return. `rd_pick_intrabc_mode_sb` STILL runs (:3688), with `best_rd`
@@ -541,7 +694,7 @@ pub fn rd_pick_intra_mode_sb(
     // (4) the uv side.
     let mut store_y = false;
     let mut reencode = None;
-    let uv_outcome = match uv.as_mut() {
+    let mut uv_outcome = match uv.as_mut() {
         None => RdPickUvOutcome::Monochrome,
         Some(args) => {
             if !args.is_chroma_ref {
@@ -558,6 +711,7 @@ pub fn rd_pick_intra_mode_sb(
                     // single fixed size — the search already picked it).
                     let coeff_tables_y = coeff_costs_y.tables(y.tx_size);
                     let enc_env = EncodeIntraYEnv {
+                        frame_edge: y_env.frame_edge,
                         sb_size: y_env.sb_size,
                         bsize: y_env.bsize,
                         mi_row: y_env.mi_row,
@@ -598,7 +752,7 @@ pub fn rd_pick_intra_mode_sb(
                         above_ctx: y_env.above_ctx,
                         left_ctx: y_env.left_ctx,
                         qm_level: y_env.qm_levels.map(|l| l[0]),
-                        palette: y.palette_y.as_ref().map(|p| crate::tx_search::PaletteYrd {
+                        palette: y.palette_y.as_ref().map(|p| PaletteYrd {
                             colors: &p.colors,
                             size: p.size,
                             map: &p.color_map,
@@ -650,9 +804,33 @@ pub fn rd_pick_intra_mode_sb(
     };
 
     // In a P frame the luma mode cost already includes `is_inter=0`.
-    let rate = y.rate + uv_outcome.rate() + y_env.skip_costs[y_env.skip_ctx][0];
-    let dist = y.dist + uv_outcome.dist();
-    let rd = rdcost(y_env.rdmult, rate, dist);
+    let no_skip = y_env.skip_costs[y_env.skip_ctx][0];
+    let mut rate = y.rate + uv_outcome.rate() + no_skip;
+    let mut dist = y.dist + uv_outcome.dist();
+    let mut rd = rdcost(y_env.rdmult, rate, dist);
+    if let Some(inter) = inter
+        && rd < intra_budget
+        && let Some(refined) = refine_intra_winner(
+            y_env,
+            recon_y,
+            sby_cfg,
+            inter,
+            uv.as_mut(),
+            &mut y,
+            &mut uv_outcome,
+            rd,
+        )
+    {
+        (rate, dist, rd) = refined;
+        tx_type_map = winner_tx_type_map(
+            y_env.bsize,
+            y_env.mi_row,
+            y_env.mi_col,
+            y_env.mi_cols,
+            y_env.mi_rows,
+            &y,
+        );
+    }
 
     // (6) rd_pick_intrabc_mode_sb (rdopt.c:3688): when the frame allows intrabc
     // (screen content), run the DV search and, if it beats the assembled intra

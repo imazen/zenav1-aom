@@ -151,19 +151,29 @@ impl SingleStates {
         simple_rd: &[i64],
         modelled_rd: &[i64],
     ) {
+        let ref_set = get_drl_refmv_count(this_mode, row.count);
+        let best = |v: &[i64]| v[..ref_set].iter().copied().min().unwrap_or(i64::MAX);
+        self.collect_best(this_mode, ref_frame, best(simple_rd), best(modelled_rd));
+    }
+
+    pub(crate) fn collect_best(
+        &mut self,
+        this_mode: PredMode,
+        ref_frame: i32,
+        simple_rd: i64,
+        modelled_rd: i64,
+    ) {
         // GOLDEN_FRAME and below are the forward references.
         let dir = usize::from(ref_frame > crate::rdopt_mv::GOLDEN_FRAME);
         let mode_offset = inter_offset(this_mode);
-        let ref_set = get_drl_refmv_count(this_mode, row.count);
 
-        let best = |v: &[i64]| v[..ref_set].iter().copied().min().unwrap_or(i64::MAX);
         self.simple[dir][mode_offset].insert(SingleState {
-            rd: best(simple_rd),
+            rd: simple_rd,
             ref_frame: Some(ref_frame),
             valid: true,
         });
         self.modelled[dir][mode_offset].insert(SingleState {
-            rd: best(modelled_rd),
+            rd: modelled_rd,
             ref_frame: Some(ref_frame),
             valid: true,
         });

@@ -75,11 +75,12 @@ impl SwitchableInterpCosts {
     }
 }
 
-/// Direction-0 context for the current single-reference, non-dual predictor.
-pub(crate) fn single_ref_interp_ctx(
+/// Direction-0 context for the current non-dual predictor.
+pub(crate) fn interp_context(
     above: Option<&crate::intrabc_search::DvCell>,
     left: Option<&crate::intrabc_search::DvCell>,
     reference: i32,
+    compound: bool,
 ) -> usize {
     let neighbor = |d: Option<&crate::intrabc_search::DvCell>| {
         d.filter(|d| d.use_intrabc || d.ref_frame0 > 0).map(|d| {
@@ -95,7 +96,7 @@ pub(crate) fn single_ref_interp_ctx(
     aom_dsp::entropy::partition::get_pred_context_switchable_interp(
         0,
         reference,
-        false,
+        compound,
         neighbor(above),
         neighbor(left),
     ) as usize

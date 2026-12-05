@@ -151,6 +151,8 @@ fn uniform_txfm_yrd_intra_matches_c_walk() {
 
             // ---- Rust side ----
             let env = TxfmYrdEnv {
+                frame_tx_type_probs: None,
+                frame_edge: None,
                 sb_size: 12,
                 bsize,
                 mi_row,
@@ -537,6 +539,8 @@ fn pick_uniform_tx_size_type_yrd_matches_c_depth_loop() {
             pol.use_intra_dct_only = use_intra_dct_only;
 
             let env = TxfmYrdEnv {
+                frame_tx_type_probs: None,
+                frame_edge: None,
                 sb_size: 12,
                 bsize,
                 mi_row,

@@ -86,9 +86,7 @@ use aom_encode::obu_assemble::{
 };
 use aom_encode::pack::{LrPackParams, pack_tile, pack_tile_lr};
 use aom_encode::partition_pick::{IntrabcFrameCfg, PickFrameCfg};
-use aom_encode::rd::{
-    EncMode, FrameUpdateType, TuneMetric, av1_compute_rd_mult_based_on_qindex, av1_set_sad_per_bit,
-};
+use aom_encode::rd::{EncMode, FrameUpdateType, TuneMetric, av1_compute_rd_mult_based_on_qindex};
 use aom_encode::real_costs::derive_real_costs;
 use aom_encode::speed_features::SpeedFeatures;
 #[cfg(feature = "c-oracle")]
@@ -1778,7 +1776,7 @@ impl EncodeCell {
             // this harness.
             sf.apply_allintra_qindex_dependent(w, h, qindex, speed);
         } else {
-            sf.apply_good_key_frame_overrides(speed, w.min(h));
+            sf.apply_good_key_frame_overrides(speed, w.min(h), qindex);
         }
         // Framesize-dependent tx-type stats prune (set_allintra_speed_feature_
         // framesize_dependent, speed_features.c:261/299): ALLINTRA sets
@@ -2034,7 +2032,6 @@ impl EncodeCell {
                 dv_costs,
                 txfm_partition_costs: ibc_txfm_costs,
                 error_per_bit: (rdmult >> 6).max(1),
-                sad_per_bit: av1_set_sad_per_bit(qindex, bd),
                 mv_step_param: init_search_range(w.max(h) as i32),
                 mv_sf: sf.mv_sf,
             }),

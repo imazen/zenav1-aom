@@ -141,8 +141,21 @@ before the first frame.
 quantizers and prune temporal motion vectors in two-frame groups at GOOD
 speeds 1–3. Call `finish` to emit the last queued frame. The lookahead oracle
 covers nine-frame streams with fast-decode enabled and disabled. Use
-`set_keyframe_temporal_filter` to include the queued frame in key-frame
+`set_keyframe_temporal_filter` to include queued future frames in key-frame
 filtering.
+
+Use `set_alt_ref_gop` to configure a fixed interval with hidden alternate
+references. The encoder buffers a complete group. Call `finish` until it
+returns `None` to drain the remaining temporal units. The libaom oracle
+covers byte-exact packets for one- and two-layer groups on a 13-frame static
+clip at GOOD speeds 1–3 with fast-decode on and off. A 13-frame 10-bit moving
+clip matches at speeds 1–3 with fast-decode, temporal filtering and regular
+compound prediction. All 13 temporal units match with CDEF and restoration
+enabled at those same speeds. At speed 3, each filter also matches separately,
+and both filters enabled match with a two-layer group or 12-bit input.
+The filter-enabled 8-bit portrait fixture matches at speeds 1–3. The oracle
+also covers five-frame 10-bit clips at 1280×1080 and 1080×1280 across all three
+speeds, with CDEF and restoration enabled.
 
 | Feature | Encode | Decode |
 |---|:---:|:---:|
@@ -154,9 +167,10 @@ filtering.
 | Local warped motion | Switchable syntax and affine prediction | partial |
 | OBMC | Switchable syntax and overlap prediction | partial |
 | Global motion | Model selection and single-reference prediction | partial |
-| Compound prediction | ❌ | partial |
+| Compound prediction | Compound skip | partial |
 | Two-frame GOP and TPL | Shown frames, GOOD speeds 1–3 | n/a |
-| Key-frame temporal filtering | One future frame | n/a |
+| Alternate-reference GOP | Fixed interval, unfiltered alternate references | partial |
+| Key-frame temporal filtering | Queued future frames | n/a |
 | Rate control beyond fixed-Q | ❌ | n/a |
 
 ## Status: early development

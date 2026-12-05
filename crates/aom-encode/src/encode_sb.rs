@@ -124,6 +124,12 @@ pub fn store_cfl_required(monochrome: bool, is_chroma_ref: bool, uv_mode: usize)
 /// `mi_row & MAX_MIB_MASK` (`>> ss_y` for chroma entropy).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TileCtxState {
+    /// The motion cost scale left by the last mode search. Partition context
+    /// restoration leaves this macroblock field intact.
+    pub(crate) motion_error_per_bit: std::cell::Cell<Option<i32>>,
+    /// Search chroma coefficient CDFs after plane-major tokenization
+    /// diverges from the writer's transform-unit order.
+    pub(crate) search_chroma_coeff: Option<Vec<u16>>,
     /// KB-41 root #9 — the SEARCH-side copies of `palette_y_mode_cdf` /
     /// `palette_y_size_cdf`. C's search costs are refilled per SB from
     /// `xd->tile_ctx`, which the ENCODE pass adapts through `update_stats`;
@@ -226,6 +232,8 @@ impl TileCtxState {
     pub fn zeroed(mi_cols: usize) -> Self {
         let aligned = aligned_mi_cols(mi_cols);
         TileCtxState {
+            motion_error_per_bit: std::cell::Cell::new(None),
+            search_chroma_coeff: None,
             search_palette_y_mode: [[[0; 3]; PALETTE_Y_MODE_CONTEXTS]; PALATTE_BSIZE_CTXS],
             search_palette_y_size: [[0; 8]; PALATTE_BSIZE_CTXS],
             search_tx_size: [[[0; 4]; aom_dsp::entropy::partition::TX_SIZE_CONTEXTS];
@@ -304,6 +312,8 @@ pub struct LeafWinner {
     /// `mbmi->skip_txfm` (0 throughout the KEY intra path; may be 1 on an
     /// intrabc leaf whose RD picked the skip arm).
     pub skip_txfm: bool,
+    /// Second motion vector of a compound skip block, in 1/8-pel units.
+    pub skip_mode_second_mv: Option<(i32, i32)>,
     /// `ctx->skippable` from the prediction-mode search, used by partition pruning.
     pub skippable: bool,
     /// `mbmi->use_intrabc` — the leaf is an intra-block-copy block (screen
@@ -333,7 +343,7 @@ pub struct LeafWinner {
     /// `mbmi->ref_frame[0]` — `LAST_FRAME` (1) throughout the §3 single-
     /// reference envelope; `INTRA_FRAME` (0) on a non-inter leaf.
     pub ref_frame0: i8,
-    /// `mbmi->ref_frame[1]` — `NONE_FRAME` (-1); compound is out of scope.
+    /// `mbmi->ref_frame[1]`, or `NONE_FRAME` (-1) for a single reference.
     pub ref_frame1: i8,
     /// `mbmi->mode` for an inter leaf (`NEARESTMV`/`NEARMV`/`GLOBALMV`/`NEWMV`,
     /// enums.h:337-349). Read only when `is_inter`; the intra `mode` field is
@@ -420,6 +430,7 @@ impl LeafWinner {
             palette_y: None,
             palette_uv: None,
             skip_txfm: false,
+            skip_mode_second_mv: None,
             skippable: false,
             use_intrabc: false,
             inter_tx_size: [0; 16],
@@ -461,6 +472,8 @@ impl LeafWinner {
             },
             use_intrabc: self.use_intrabc,
             skip_txfm: self.skip_txfm,
+            skip_mode: self.skip_mode_second_mv.is_some(),
+            second_mv: self.second_mv().map(|(r, c)| (r as i16, c as i16)),
             // The 1/8-pel motion vector for an inter leaf, the DV for intrabc.
             dv_row: if self.is_inter {
                 self.mv_row as i16
@@ -473,9 +486,14 @@ impl LeafWinner {
                 self.dv_col as i16
             },
             ref_frame0: if self.is_inter { self.ref_frame0 } else { 0 },
-            ref_frame1: -1,
+            ref_frame1: self.ref_frame1,
             interp_filter: if self.is_inter { self.interp_filter } else { 0 },
         }
+    }
+
+    pub(crate) fn second_mv(&self) -> Option<(i32, i32)> {
+        self.skip_mode_second_mv
+            .or(self.motion_mode.compound.map(|motion| motion.second_mv))
     }
 }
 
@@ -640,6 +658,18 @@ impl SbEncodeEnv<'_> {
             let y = (mi_row as usize >> sy) * 4;
             (w.saturating_sub(x), h.saturating_sub(y))
         })
+    }
+
+    pub(crate) fn frame_edge_for_block(
+        &self,
+        bsize: usize,
+        mi_row: i32,
+        mi_col: i32,
+    ) -> Option<crate::border_pad::FrameEdge> {
+        let bottom = self.frame_height - (mi_row * 4 + crate::tx_search::BLK_H_B[bsize] as i32);
+        let right = self.frame_width - (mi_col * 4 + crate::tx_search::BLK_W_B[bsize] as i32);
+        (self.do_border_pad && (bottom < 0 || right < 0))
+            .then_some(crate::border_pad::FrameEdge { bottom, right })
     }
 
     /// `AOMMIN(cm->width, cm->height)`, based on the true frame crop.
@@ -1216,18 +1246,19 @@ impl SbTree {
     /// root #7: C flips the frame's `allow_intrabc` header bit to 0 after the
     /// search when this is false frame-wide, encodeframe.c:2442.)
     pub fn any_intrabc(&self) -> bool {
+        self.any_leaf(|winner| winner.use_intrabc)
+    }
+
+    pub(crate) fn any_leaf(&self, pred: fn(&LeafWinner) -> bool) -> bool {
         match self {
             SbTree::Absent => false,
-            SbTree::Leaf(w) => w.use_intrabc,
-            SbTree::Split(k) => k.iter().any(SbTree::any_intrabc),
-            SbTree::Horz(ws) => ws.iter().any(|w| w.use_intrabc),
-            SbTree::Vert(ws) => ws.iter().any(|w| w.use_intrabc),
-            SbTree::Horz4(ws) => ws.iter().flatten().any(|w| w.use_intrabc),
-            SbTree::Vert4(ws) => ws.iter().flatten().any(|w| w.use_intrabc),
-            SbTree::HorzA(ws) => ws.iter().any(|w| w.use_intrabc),
-            SbTree::HorzB(ws) => ws.iter().any(|w| w.use_intrabc),
-            SbTree::VertA(ws) => ws.iter().any(|w| w.use_intrabc),
-            SbTree::VertB(ws) => ws.iter().any(|w| w.use_intrabc),
+            SbTree::Leaf(w) => pred(w),
+            SbTree::Split(k) => k.iter().any(|child| child.any_leaf(pred)),
+            SbTree::Horz(ws) | SbTree::Vert(ws) => ws.iter().any(pred),
+            SbTree::Horz4(ws) | SbTree::Vert4(ws) => ws.iter().flatten().any(pred),
+            SbTree::HorzA(ws) | SbTree::HorzB(ws) | SbTree::VertA(ws) | SbTree::VertB(ws) => {
+                ws.iter().any(pred)
+            }
         }
     }
 }
@@ -1383,6 +1414,7 @@ pub fn encode_b_intra_dry(
     // Rebuild the inter predictor from the stored reference before coding the
     // residual and stamping the entropy contexts.
     if winner.is_inter {
+        let compound = crate::inter_rd::compound::Block::from_winner(winner);
         let obmc = winner
             .motion_mode
             .obmc
@@ -1413,19 +1445,23 @@ pub fn encode_b_intra_dry(
         };
         {
             let mut pred = vec![0u16; bw * bh];
-            crate::inter_rd::predict_inter_plane_with_warp(
-                rf,
-                0,
-                (px_x, px_y),
-                (bw, bh),
-                mv,
-                (0, 0),
-                winner.interp_filter,
-                env.bd,
-                winner.motion_mode.warp.as_ref(),
-                &mut pred,
-                bw,
-            );
+            if let Some(compound) = compound {
+                compound.predict(env, (mi_row, mi_col), bsize, 0, &mut pred);
+            } else {
+                crate::inter_rd::predict_inter_plane_with_warp(
+                    rf,
+                    0,
+                    (px_x, px_y),
+                    (bw, bh),
+                    mv,
+                    (0, 0),
+                    winner.interp_filter,
+                    env.bd,
+                    winner.motion_mode.warp.as_ref(),
+                    &mut pred,
+                    bw,
+                );
+            }
             if let Some(obmc) = &obmc {
                 obmc.blend(0, &mut pred, bw);
             }
@@ -1476,20 +1512,24 @@ pub fn encode_b_intra_dry(
             let lu = ((mi_row & 31) >> env.ss_y) as usize;
             for (plane, recon) in [(1usize, &mut *recon_u), (2usize, &mut *recon_v)] {
                 let mut cpred = vec![0u16; cw * ch];
-                crate::inter_rd::predict_inter_chroma(
-                    rf,
-                    env.ref_frame,
-                    plane,
-                    (cpx_x, cpx_y),
-                    (cw, ch),
-                    mv,
-                    (env.ss_x, env.ss_y),
-                    winner.interp_filter,
-                    env.bd,
-                    winner.sub8x8_chroma_motion,
-                    winner.motion_mode.warp.as_ref(),
-                    &mut cpred,
-                );
+                if let Some(compound) = compound {
+                    compound.predict(env, (mi_row, mi_col), bsize, plane, &mut cpred);
+                } else {
+                    crate::inter_rd::predict_inter_chroma(
+                        rf,
+                        env.ref_frame,
+                        plane,
+                        (cpx_x, cpx_y),
+                        (cw, ch),
+                        mv,
+                        (env.ss_x, env.ss_y),
+                        winner.interp_filter,
+                        env.bd,
+                        winner.sub8x8_chroma_motion,
+                        winner.motion_mode.warp.as_ref(),
+                        &mut cpred,
+                    );
+                }
                 if let Some(obmc) = &obmc {
                     obmc.blend(plane, &mut cpred, cw);
                 }
@@ -1685,6 +1725,7 @@ pub fn encode_b_intra_dry(
     // only, so one lookup covers the whole leaf's luma plane).
     let y_tables = env.coeff_costs_y.tables(winner.tx_size);
     let y_env = EncodeIntraYEnv {
+        frame_edge: env.frame_edge_for_block(bsize, mi_row, mi_col),
         sb_size: env.sb_size,
         bsize,
         mi_row,
@@ -1826,6 +1867,7 @@ pub fn encode_b_intra_dry(
         // The real per-txs_ctx table for THIS leaf's uniform UV tx_size.
         let uv_tables = env.coeff_costs_uv.tables(uv_tx);
         let uv_env = UvRdEnv {
+            frame_edge: y_env.frame_edge,
             sb_size: env.sb_size,
             bsize,
             mi_row,
@@ -3150,6 +3192,7 @@ fn encode_b_inter_coeff(
     // KB-4 tx_type_map semantics: OUTPUT_ENABLED copies (the eob-0 -> DCT_DCT
     // resets land in a transient frame map, the winner keeps the search state);
     // DRY aliases (resets persist).
+    let compound = crate::inter_rd::compound::Block::from_winner(winner);
     let mut frame_map;
     let map: &mut Vec<u8> = if output_enabled {
         frame_map = winner.tx_type_map.clone();
@@ -3232,7 +3275,9 @@ fn encode_b_inter_coeff(
             .enumerate()
         {
             let mut cpred = vec![0u16; cw * ch];
-            if winner.is_inter {
+            if let Some(compound) = compound {
+                compound.predict(env, (mi_row, mi_col), bsize, plane, &mut cpred);
+            } else if winner.is_inter {
                 let rf = env
                     .ref_frame
                     .and_then(|refs| refs[(winner.ref_frame0 - 1) as usize])
@@ -3300,7 +3345,7 @@ fn encode_b_inter_coeff(
                 rdmult: env.rdmult,
                 sharpness: env.sharpness,
                 iq_tuning: env.tune.iq_tuning,
-                use_chroma_trellis_rd_mult: !winner.is_inter || env.use_chroma_trellis_rd_mult,
+                use_chroma_trellis_rd_mult: env.use_chroma_trellis_rd_mult,
                 qm_level: env.qm_levels.map(|l| l[plane]),
                 use_trellis,
                 max_blocks_wide: cvis_w,

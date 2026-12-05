@@ -101,6 +101,8 @@ fn intra_model_rd_matches_c_chain() {
             }
 
             let env = TxfmYrdEnv {
+                frame_tx_type_probs: None,
+                frame_edge: None,
                 sb_size: 12,
                 bsize,
                 mi_row,

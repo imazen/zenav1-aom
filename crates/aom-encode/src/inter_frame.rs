@@ -361,6 +361,7 @@ pub fn derive_lowdelay_p_frame_header(
     out.quant.v_ac_delta_q = 0;
     out.quant.using_qmatrix = false;
     out.delta_q.base_qindex = p.base_qindex;
+    out.delta_q.allow_intrabc = false;
     out.delta_q.delta_q_present = false;
     out.delta_q.delta_q_res = 1;
     out.delta_q.delta_lf_present = false;
@@ -374,9 +375,12 @@ pub fn derive_lowdelay_p_frame_header(
     out.coded_lossless = false;
     out.all_lossless = false;
     out.loopfilter = p.loopfilter;
+    out.loopfilter.allow_intrabc = false;
     out.cdef = p.cdef;
+    out.cdef.allow_intrabc = false;
     // Restoration enable and geometry come from seq_cfg. The tile search
     // fills in the frame types and unit sizes if restoration is enabled.
+    out.restoration.allow_intrabc = false;
 
     // --- mode / tx tail ---
     out.tx_mode_select = false; // TX_MODE_LARGEST
@@ -530,6 +534,7 @@ pub fn pack_lowdelay_p(
         false,
         true,
         None,
+        None,
     )
     .map(|result| (result.tile, result.reference))
 }
@@ -540,10 +545,19 @@ pub(crate) struct PFrameContext {
 }
 
 impl PFrameContext {
+    pub(crate) fn motion_cdfs(&self) -> crate::inter_costs::MotionVectorCdfs {
+        crate::inter_costs::MotionVectorCdfs {
+            joints: self.inter.nmv_joints,
+            components: self.inter.nmv_components,
+        }
+    }
+
     pub(crate) fn saved(mut kf: KfFrameContext, mut inter: InterFrameCdfs) -> Self {
         kf.reset_cdf_counters();
+        // The tile writer restarts from the initial frame context and does
+        // not emit the implied compound index. Its RD-only updates end here.
+        inter.compound.average = aom_dsp::entropy::default_cdfs::DEFAULT_COMPOUND_IDX;
         inter.reset_cdf_counters();
-        inter.chroma_coeff = None;
         Self { kf, inter }
     }
 }
@@ -554,12 +568,34 @@ pub(crate) struct PackedLowDelayP {
     pub(crate) context: Option<PFrameContext>,
     pub(crate) loopfilter_seed: LoopfilterHeader,
     pub(crate) stored_motion: Vec<MvRefCell>,
+    pub(crate) tx_type_counts: Option<Box<crate::tx_type_probs::TxTypeTable>>,
+    pub(crate) motion_stats: Option<crate::mv_precision::MotionStats>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ReferencePruning {
+    pub(crate) single: u8,
+    pub(crate) compound: u8,
+    pub(crate) nearest: u8,
+}
+
+impl Default for ReferencePruning {
+    fn default() -> Self {
+        Self {
+            single: u8::MAX,
+            compound: u8::MAX,
+            nearest: 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct FrameMotionInput<'a> {
     pub(crate) side: [i8; 8],
+    pub(crate) order_offsets: [i32; 8],
+    pub(crate) reference_pruning: ReferencePruning,
     pub(crate) temporal: Option<TplField<'a>>,
+    pub(crate) skip_mode_refs: Option<[i8; 2]>,
 }
 
 pub(crate) fn pack_lowdelay_p_with_context(
@@ -585,7 +621,12 @@ pub(crate) fn pack_lowdelay_p_with_context(
     frame_motion: Option<FrameMotionInput<'_>>,
     enable_obmc: bool,
     enable_palette: bool,
-    lookahead: Option<(&crate::tpl_model::TplParams, i32, u8)>,
+    lookahead: Option<(
+        &crate::tpl_model::TplParams,
+        i32,
+        crate::rd::LookaheadInterRdmult,
+    )>,
+    tx_type_probs: Option<&crate::tx_type_probs::TxTypeTable>,
 ) -> Result<PackedLowDelayP, enough::StopReason> {
     use crate::encode_intra::TrellisOptType;
     use crate::encode_sb::{DeltaQFrameCtx, SbEncodeEnv};
@@ -595,10 +636,7 @@ pub(crate) fn pack_lowdelay_p_with_context(
     };
     use crate::pack::{LrPackParams, pack_tile_from_trees_lr, pack_tile_lr_stop};
     use crate::partition_pick::PickFrameCfg;
-    use crate::rd::{
-        EncMode, FrameUpdateType, LookaheadInterRdmult, TuneMetric,
-        av1_compute_rd_mult_based_on_qindex,
-    };
+    use crate::rd::{EncMode, FrameUpdateType, TuneMetric, av1_compute_rd_mult_based_on_qindex};
     use crate::real_costs::derive_real_costs;
     use crate::speed_features::SpeedFeatures;
     use aom_dsp::entropy::enc::OdEcEnc;
@@ -677,15 +715,15 @@ pub(crate) fn pack_lowdelay_p_with_context(
             |ctx| ctx.kf.clone(),
         )
     };
-    let inter_init = || primary.map_or_else(InterFrameCdfs::defaults, |ctx| ctx.inter.clone());
+    let inter_init = || {
+        let mut cdfs = primary.map_or_else(InterFrameCdfs::defaults, |ctx| ctx.inter.clone());
+        cdfs.reference_order_offsets = frame_motion.map_or([0; 8], |motion| motion.order_offsets);
+        cdfs
+    };
     let mut kf_write = kf_init();
     let frame_real = derive_real_costs(&kf_write, enable_filter_intra, None);
-    let boosted = update_type == FrameUpdateType::Gf;
-    let lookahead_rd = lookahead.map(|(tpl, _, layer_depth)| LookaheadInterRdmult {
-        update_type,
-        layer_depth,
-        boost_index: tpl.low_delay_boost_index(),
-    });
+    let boosted = matches!(update_type, FrameUpdateType::Gf | FrameUpdateType::Arf);
+    let lookahead_rd = lookahead.map(|(_, _, rdmult)| rdmult);
     let rdmult = lookahead_rd.map_or_else(
         || {
             av1_compute_rd_mult_based_on_qindex(
@@ -698,11 +736,15 @@ pub(crate) fn pack_lowdelay_p_with_context(
         },
         |rd| rd.at_qindex(qindex, bd),
     );
-    let objective_deltaq = lookahead.filter(|_| boosted).and_then(|(tpl, index, _)| {
-        let mut model = tpl.objective_delta_q(index, bd, qindex, sb_mi)?;
-        model.inter_rdmult = lookahead_rd;
-        Some(model)
-    });
+    // One-pass GOOD enables objective delta-q on non-leaf frames with TPL
+    // statistics, including the internal alternate references.
+    let objective_deltaq = lookahead
+        .filter(|_| update_type != FrameUpdateType::Lf)
+        .and_then(|(tpl, index, _)| {
+            let mut model = tpl.objective_delta_q(index, bd, qindex, sb_mi)?;
+            model.inter_rdmult = lookahead_rd;
+            Some(model)
+        });
     let delta_q_present = objective_deltaq.as_ref().is_some_and(|model| {
         (0..n_sb_y)
             .any(|r| (0..n_sb_x).any(|c| model.sb_qindex(r * sb_mi, c * sb_mi, qindex) != qindex))
@@ -716,7 +758,11 @@ pub(crate) fn pack_lowdelay_p_with_context(
     // (pack_tile refreshes both per SB, INTERNAL_COST_UPD_SB).
     let search_interp_symbols = cpu_used > 0;
     let mut inter_cdfs = inter_init().with_interp_symbols(search_interp_symbols);
+    inter_cdfs.tx_type_counts = tx_type_probs.map(|_| Box::new([[0; 16]; 19]));
     inter_cdfs.switchable_motion_mode = header.switchable_motion_mode;
+    let skip_mode_refs = frame_motion.and_then(|motion| motion.skip_mode_refs);
+    inter_cdfs.signal_skip_mode = skip_mode_refs.is_some();
+    inter_cdfs.signal_reference_mode = skip_mode_refs.is_some();
     if cpu_used > 0 {
         inter_cdfs = inter_cdfs.search_reference_modes();
     }
@@ -726,18 +772,18 @@ pub(crate) fn pack_lowdelay_p_with_context(
 
     let sf = SpeedFeatures::set_allintra(0, false, bd > 8);
     let mut pol = sf.tx_type_search_policy(false, 0);
-    if (1..=2).contains(&cpu_used) {
-        // GOOD leaf-frame transform settings also apply when intra wins
-        // inside an inter frame (speed_features.c).
-        pol.coeff_opt_dist_threshold = if cpu_used == 1 { 864 } else { 432 };
-        pol.use_transform_domain_distortion = 2;
+    if (1..=3).contains(&cpu_used) {
+        // MODE_EVAL parameters for intra prediction inside an inter frame.
+        pol.coeff_opt_dist_threshold =
+            crate::inter_rd::good_mode_coeff_threshold(cpu_used, update_type);
+        pol.use_transform_domain_distortion = if boosted && cpu_used < 3 { 1 } else { 2 };
         pol.tx_domain_dist_threshold = 22026;
-        pol.adaptive_txb_search_level = 2;
+        pol.adaptive_txb_search_level = if cpu_used == 3 && !boosted { 3 } else { 2 };
         pol.skip_tx_search = true;
         pol.use_chroma_trellis_rd_mult = false;
         pol.intra_tx_size_init_depth_rect = 1;
-        pol.prune_2d_txfm_mode = 2;
-        pol.prune_tx_type_using_stats = u8::from(cpu_used == 2 && w.min(h) >= 480);
+        pol.prune_2d_txfm_mode = if cpu_used == 3 { 3 } else { 2 };
+        pol.prune_tx_type_using_stats = u8::from(cpu_used >= 2 && w.min(h) >= 480);
     }
     let uv_lp = UvLoopPolicy::speed0_allintra();
     let global_motion = header.global_motion.map(|model| {
@@ -827,6 +873,7 @@ pub(crate) fn pack_lowdelay_p_with_context(
                 )
             })
     });
+    let inter_rd_models = (cpu_used > 0 && sharpness == 0).then(std::sync::Mutex::default);
     let pick_cfg = PickFrameCfg {
         fixed_partition_size: None,
         fs_sf: Default::default(),
@@ -839,8 +886,24 @@ pub(crate) fn pack_lowdelay_p_with_context(
             use_more_sharp_interp: !boosted,
             low_complexity_decode,
             cpu_used,
+            update_type,
+            tx_type_probs,
+            inter_rd_models: inter_rd_models.as_ref(),
+            tpl: lookahead
+                .filter(|_| {
+                    !matches!(
+                        update_type,
+                        FrameUpdateType::Overlay | FrameUpdateType::IntnlOverlay
+                    )
+                })
+                .map(|(tpl, index, _)| (tpl, index)),
             partition_breakout,
-            max_partition_model: motion_models[0].as_ref(),
+            max_partition_model: motion_models[if update_type == FrameUpdateType::Overlay {
+                6
+            } else {
+                0
+            }]
+            .as_ref(),
             motion_models: &motion_models,
             mv_costs: None,
             // dequant_QTX[1] — identical across planes (zero delta-q).
@@ -848,8 +911,13 @@ pub(crate) fn pack_lowdelay_p_with_context(
             allow_high_precision_mv: header.allow_high_precision_mv,
             is_integer_mv: header.cur_frame_force_integer_mv,
             sign_bias: frame_motion.map_or([0; 8], |m| m.side.map(|side| i8::from(side > 0))),
+            order_offsets: frame_motion.map_or([0; 8], |m| m.order_offsets),
+            reference_pruning: frame_motion
+                .map_or_else(ReferencePruning::default, |m| m.reference_pruning),
+            show_frame: header.prefix.show_frame,
             allow_ref_frame_mvs: header.allow_ref_frame_mvs,
             temporal_mvs: frame_motion.and_then(|m| m.temporal),
+            skip_mode_refs,
             switchable_motion_mode: header.switchable_motion_mode,
             allow_warped_motion: header.allow_warped_motion,
             search_warped_motion: header.allow_warped_motion && sharpness != 3,
@@ -931,13 +999,34 @@ pub(crate) fn pack_lowdelay_p_with_context(
         stop,
         frame_motion.map(|m| (m.side, &mut stored_motion)),
     )?;
+    let tx_type_counts = inter_cdfs.tx_type_counts.take();
     assert_eq!(
         trees.len(),
         (n_sb_x * n_sb_y) as usize,
         "P pack_tile must walk every SB"
     );
+    let motion_stats = (keep_reference
+        && crate::mv_precision::uses_previous_motion(cpu_used, update_type))
+    .then(|| {
+        let cdfs = primary.map_or_else(Default::default, PFrameContext::motion_cdfs);
+        crate::mv_precision::MotionStats::collect(
+            &env,
+            &trees,
+            cdfs,
+            (header.prefix.order_hint, qindex),
+            header.allow_high_precision_mv,
+        )
+    });
     header.tx_mode_select = pack_cfg.search_tx_mode_is_select
         && crate::key_frame::txb_split_count(&trees, mi_rows, mi_cols, n_sb_x, sb_mi, sb_block) > 0;
+    header.skip_mode_flag = trees
+        .iter()
+        .any(|tree| tree.any_leaf(|winner| winner.skip_mode_second_mv.is_some()));
+    header.reference_mode_select = header.skip_mode_flag
+        || trees
+            .iter()
+            .any(|tree| tree.any_leaf(|winner| winner.motion_mode.compound.is_some()));
+    header.skip_mode_allowed &= header.reference_mode_select;
     // fix_interp_filter: the non-dual search picks one filter per block.
     // A fixed frame filter is signaled if every inter winner used the same
     // filter, including the blocks with no per-block interpolation symbol.
@@ -1012,6 +1101,7 @@ pub(crate) fn pack_lowdelay_p_with_context(
                 [&mut recon_y, &mut recon_u, &mut recon_v],
                 cpu_used,
                 low_complexity_decode.and_then(|mode| mode.hd),
+                lf_context.map_or(1, |context| context.pyramid_level),
                 (n_sb_x, n_sb_y),
                 keep_reference,
                 &kf_init(),
@@ -1040,8 +1130,13 @@ pub(crate) fn pack_lowdelay_p_with_context(
     if cdef.is_none()
         && lr.is_none()
         && search_interp_symbols == write_interp_symbols
+        && inter_cdfs.signal_skip_mode == header.skip_mode_flag
+        && inter_cdfs.signal_reference_mode == header.reference_mode_select
         && pack_cfg.tx_mode_is_select == header.tx_mode_select
     {
+        if !header.reference_mode_select {
+            inter_cdfs.comp_inter = inter_init().comp_inter;
+        }
         let context = keep_reference.then(|| {
             if header.refresh_frame_context_disabled {
                 PFrameContext::saved(kf_init(), inter_init())
@@ -1055,6 +1150,8 @@ pub(crate) fn pack_lowdelay_p_with_context(
             context,
             loopfilter_seed,
             stored_motion,
+            tx_type_counts,
+            motion_stats,
         });
     }
     let lr_pack = lr.as_ref().map(|lr| LrPackParams {
@@ -1080,8 +1177,13 @@ pub(crate) fn pack_lowdelay_p_with_context(
     let mut kf_final = kf_init();
     let mut inter_final = inter_init().with_interp_symbols(write_interp_symbols);
     inter_final.switchable_motion_mode = header.switchable_motion_mode;
-    // The compound selection CDF is only priced during search.
-    inter_final.comp_inter = None;
+    inter_final.signal_reference_mode = header.reference_mode_select;
+    inter_final.signal_skip_mode = header.skip_mode_flag;
+    if header.reference_mode_select {
+        inter_final = inter_final.search_reference_modes();
+    } else {
+        inter_final.comp_inter = None;
+    }
     pack_tile_from_trees_lr(
         &mut enc,
         &env,
@@ -1107,7 +1209,12 @@ pub(crate) fn pack_lowdelay_p_with_context(
         if header.refresh_frame_context_disabled {
             PFrameContext::saved(kf_init(), inter_init())
         } else {
-            inter_final.comp_inter = inter_cdfs.comp_inter;
+            // The search may update compound-reference costs while the
+            // emitted frame uses single-reference syntax. Save the decoder's
+            // unchanged compound CDF for frames that use this context.
+            if !header.reference_mode_select {
+                inter_final.comp_inter = inter_init().comp_inter;
+            }
             PFrameContext::saved(kf_final, inter_final)
         }
     });
@@ -1117,6 +1224,8 @@ pub(crate) fn pack_lowdelay_p_with_context(
         context,
         loopfilter_seed,
         stored_motion,
+        tx_type_counts,
+        motion_stats,
     })
 }
 
@@ -1154,6 +1263,7 @@ fn pick_lowdelay_p_postfilters(
     [y, u, v]: [&mut [u16]; 3],
     speed: i32,
     decode: Option<crate::low_complexity_decode::HdOverrides>,
+    pyramid_level: u8,
     (n_sb_x, n_sb_y): (i32, i32),
     keep_reference: bool,
     fc: &KfFrameContext,
@@ -1243,7 +1353,9 @@ fn pick_lowdelay_p_postfilters(
             },
             method,
             None,
-            decode.filter(|sf| sf.adaptive_cdef_mode > 0).map(|_| 1),
+            decode
+                .filter(|sf| sf.adaptive_cdef_mode > 0)
+                .map(|_| pyramid_level),
         );
         header.cdef.cdef_bits = cdef.cdef_bits;
         header.cdef.cdef_damping = cdef.cdef_damping;

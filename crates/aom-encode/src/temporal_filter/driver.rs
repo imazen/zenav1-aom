@@ -37,6 +37,10 @@ const SHARP_12: [[i16; 12]; 16] = [
     [0, 1, -1, 2, -4, 8, 127, -7, 3, -2, 1, 0],
 ];
 
+// Default arnr-maxframes is seven, including the center frame. The key-frame
+// filter can add six neighbors above the low-quantizer cutoff.
+pub(crate) const MAX_KEYFRAME_FUTURE: usize = 12;
+
 fn frame_planes(frame: &RefFrame) -> [TfPlane<'_, u16>; 3] {
     std::array::from_fn(|p| {
         let (data, stride, crop_width, crop_height) = match p {
@@ -122,8 +126,9 @@ fn predict_sharp_12(
 fn block_motion(
     search: impl Fn((usize, usize), usize, (i32, i32)) -> SubpelResult,
     (row, col): (usize, usize),
+    start: (i32, i32),
 ) -> (SubpelResult, [(i16, i16); NUM_16X16], [i32; NUM_16X16]) {
-    let whole = search((row, col), TF_BLOCK_DIM, (0, 0));
+    let whole = search((row, col), TF_BLOCK_DIM, start);
     let mse = |error: u32, size: usize| {
         ((error + (size * size / 2) as u32) / (size * size) as u32) as i32
     };
@@ -155,18 +160,60 @@ fn block_motion(
     (whole, subblocks, sub_mse)
 }
 
-/// Filter a shown key frame using the following queued source. TPL uses the
+/// Filter a shown key frame using the following queued sources. TPL uses the
 /// result before the coding pass checks whether the input has luma noise.
-pub(crate) fn filter_with_next_frame(
+pub(crate) fn filter_keyframe(
     source: &RefFrame,
-    next: &RefFrame,
+    future: &[&RefFrame],
     cfg: &KeyFrameConfig,
     base_qindex: i32,
     stop: Option<&dyn enough::Stop>,
 ) -> Result<(RefFrame, bool), enough::StopReason> {
+    let q_factor = av1_convert_qindex_to_q(base_qindex, cfg.bit_depth) as i32;
+    let neighbors = future.len().min(if q_factor <= 10 {
+        6
+    } else {
+        MAX_KEYFRAME_FUTURE
+    });
+    filter_frame(source, &[], &future[..neighbors], cfg, q_factor, true, stop)
+        .map(|(frame, noisy, _)| (frame, noisy))
+}
+
+pub(crate) fn filter_alt_ref(
+    source: &RefFrame,
+    before: &[&RefFrame],
+    after: &[&RefFrame],
+    cfg: &KeyFrameConfig,
+    base_qindex: i32,
+    stop: Option<&dyn enough::Stop>,
+) -> Result<(RefFrame, [i64; 2]), enough::StopReason> {
+    let q_factor = av1_convert_qindex_to_q(base_qindex, cfg.bit_depth) as i32;
+    filter_frame(source, before, after, cfg, q_factor, false, stop)
+        .map(|(frame, _, diff)| (frame, diff))
+}
+
+pub(crate) fn luma_noise(source: &RefFrame, bit_depth: u8) -> f64 {
+    estimate_noise_level(
+        &frame_planes(source)[..1],
+        u32::from(bit_depth),
+        NOISE_ESTIMATION_EDGE_THRESHOLD,
+    )[0]
+    .unwrap_or(-1.0)
+}
+
+/// Filter in display order. The input frame separates earlier and later
+/// references, and reverses the motion search seed when the direction changes.
+fn filter_frame(
+    source: &RefFrame,
+    before: &[&RefFrame],
+    after: &[&RefFrame],
+    cfg: &KeyFrameConfig,
+    q_factor: i32,
+    keyframe: bool,
+    stop: Option<&dyn enough::Stop>,
+) -> Result<(RefFrame, bool, [i64; 2]), enough::StopReason> {
     const BLOCK: usize = TF_BLOCK_DIM;
     let src = frame_planes(source);
-    let references = frame_planes(next);
     let num_planes = if cfg.monochrome { 1 } else { 3 };
     let (sx, sy) = (
         [0, cfg.ss_x as u32, cfg.ss_x as u32],
@@ -201,11 +248,24 @@ pub(crate) fn filter_with_next_frame(
     .collect();
     let motion_cfg = FilterMotionConfig {
         bit_depth: cfg.bit_depth,
-        q_factor: av1_convert_qindex_to_q(base_qindex, cfg.bit_depth) as i32,
+        q_factor,
         border: if cfg.sb_size_128 { 160 } else { 96 },
         sharpness: cfg.quality.sharpness,
     };
-    let model = InterPartitionModel::new(next, cfg.cpu_used, true);
+    let refs: Vec<_> = before
+        .iter()
+        .map(Some)
+        .chain(std::iter::once(None))
+        .chain(after.iter().map(Some))
+        .map(|frame| {
+            frame.map(|frame| {
+                (
+                    frame_planes(frame),
+                    InterPartitionModel::new(frame, cfg.cpu_used, true),
+                )
+            })
+        })
+        .collect();
     let n = (0..num_planes)
         .map(|p| (BLOCK >> sx[p]) * (BLOCK >> sy[p]))
         .sum::<usize>();
@@ -225,9 +285,12 @@ pub(crate) fn filter_with_next_frame(
             stride: strides[2],
         },
     ];
-    let search = |pos, size, start| {
-        model.temporal_filter_mv(planes[0].data, w, pos, size, start, motion_cfg)
-    };
+    let max_motion_mse = if source.width.min(source.height) >= 720 {
+        12
+    } else {
+        3
+    } << (cfg.bit_depth - 8);
+    let mut diff = [0; 2];
     for row in 0..h / BLOCK {
         let mut filter_strength = 5;
         for col in 0..w / BLOCK {
@@ -235,66 +298,86 @@ pub(crate) fn filter_with_next_frame(
                 stop.check()?;
             }
             let origin = (row * BLOCK, col * BLOCK);
-            let (whole, subblocks, sub_mse) = block_motion(search, origin);
-            if u64::from(whole.besterr) * 50 < u64::from(whole.sse) {
-                filter_strength = filter_strength.min(1);
-            }
-            if cfg.quality.sharpness == 3 {
-                const ZERO: [u16; BLOCK * BLOCK] = [0; BLOCK * BLOCK];
-                let (variance, _) = aom_dsp::dist::highbd_variance(
-                    &planes[0].data[origin.0 * w + origin.1..],
-                    w,
-                    &ZERO,
-                    BLOCK,
-                    BLOCK,
-                    BLOCK,
-                    cfg.bit_depth,
-                );
-                if i64::from(variance) <= 2 * i64::from(whole.distortion) {
-                    filter_strength = filter_strength.min(3);
-                }
-            }
-            let mut offset = 0;
-            for p in 0..num_planes {
-                let (bw, bh) = (16 >> sx[p], 16 >> sy[p]);
-                let stride = BLOCK >> sx[p];
-                let (row0, col0) = (origin.0 >> sy[p], origin.1 >> sx[p]);
-                for (idx, &mv) in subblocks.iter().enumerate() {
-                    let r = (idx / 8 * 2 + idx / 2 % 2) * bh;
-                    let c = (idx / 4 % 2 * 2 + idx % 2) * bw;
-                    predict_sharp_12(
-                        &references[p],
-                        (row0 + r, col0 + c),
-                        (bh, bw),
-                        (sy[p], sx[p]),
-                        mv,
-                        cfg.bit_depth,
-                        &mut pred[offset + r * stride + c..],
-                        stride,
-                    );
-                }
-                offset += stride * (BLOCK >> sy[p]);
-            }
             accum.fill(0);
             count.fill(0);
-            tf_apply_temporal_filter_self(
-                planes, BLOCK, BLOCK, row, col, &sx, &sy, &mut accum, &mut count,
-            );
-            let params = TfFilterParams {
-                block_width: BLOCK,
-                block_height: BLOCK,
-                mb_row: row,
-                mb_col: col,
-                subsampling_x: sx,
-                subsampling_y: sy,
-                bd: u32::from(cfg.bit_depth),
-                q_factor: motion_cfg.q_factor,
-                filter_strength,
-                wgt_calc_lvl: i32::from(cfg.cpu_used >= 3),
-            };
-            apply_temporal_filter(
-                planes, &params, &noise, &subblocks, &sub_mse, &pred, &mut accum, &mut count,
-            );
+            let mut motion_seed = (0i32, 0i32);
+            for candidate in &refs {
+                let Some((reference, model)) = candidate else {
+                    motion_seed = (-motion_seed.0, -motion_seed.1);
+                    tf_apply_temporal_filter_self(
+                        planes, BLOCK, BLOCK, row, col, &sx, &sy, &mut accum, &mut count,
+                    );
+                    continue;
+                };
+                if let Some(stop) = stop {
+                    stop.check()?;
+                }
+                let search = |pos, size, start| {
+                    model.temporal_filter_mv(planes[0].data, w, pos, size, start, motion_cfg)
+                };
+                let (whole, subblocks, sub_mse) = block_motion(search, origin, motion_seed);
+                let area = (BLOCK * BLOCK) as u32;
+                let whole_mse = (whole.besterr + area / 2) / area;
+                motion_seed = if whole_mse > max_motion_mse {
+                    (0, 0)
+                } else {
+                    whole.best_mv
+                };
+                if keyframe && u64::from(whole.besterr) * 50 < u64::from(whole.sse) {
+                    filter_strength = filter_strength.min(1);
+                }
+                if cfg.quality.sharpness == 3 {
+                    const ZERO: [u16; BLOCK * BLOCK] = [0; BLOCK * BLOCK];
+                    let (variance, _) = aom_dsp::dist::highbd_variance(
+                        &planes[0].data[origin.0 * w + origin.1..],
+                        w,
+                        &ZERO,
+                        BLOCK,
+                        BLOCK,
+                        BLOCK,
+                        cfg.bit_depth,
+                    );
+                    if i64::from(variance) <= 2 * i64::from(whole.distortion) {
+                        filter_strength = filter_strength.min(3);
+                    }
+                }
+                let mut offset = 0;
+                for p in 0..num_planes {
+                    let (bw, bh) = (16 >> sx[p], 16 >> sy[p]);
+                    let stride = BLOCK >> sx[p];
+                    let (row0, col0) = (origin.0 >> sy[p], origin.1 >> sx[p]);
+                    for (idx, &mv) in subblocks.iter().enumerate() {
+                        let r = (idx / 8 * 2 + idx / 2 % 2) * bh;
+                        let c = (idx / 4 % 2 * 2 + idx % 2) * bw;
+                        predict_sharp_12(
+                            &reference[p],
+                            (row0 + r, col0 + c),
+                            (bh, bw),
+                            (sy[p], sx[p]),
+                            mv,
+                            cfg.bit_depth,
+                            &mut pred[offset + r * stride + c..],
+                            stride,
+                        );
+                    }
+                    offset += stride * (BLOCK >> sy[p]);
+                }
+                let params = TfFilterParams {
+                    block_width: BLOCK,
+                    block_height: BLOCK,
+                    mb_row: row,
+                    mb_col: col,
+                    subsampling_x: sx,
+                    subsampling_y: sy,
+                    bd: u32::from(cfg.bit_depth),
+                    q_factor: motion_cfg.q_factor,
+                    filter_strength,
+                    wgt_calc_lvl: i32::from(cfg.cpu_used >= 3),
+                };
+                apply_temporal_filter(
+                    planes, &params, &noise, &subblocks, &sub_mse, &pred, &mut accum, &mut count,
+                );
+            }
             tf_normalize_filtered_frame(
                 &mut output[..num_planes],
                 BLOCK,
@@ -306,6 +389,20 @@ pub(crate) fn filter_with_next_frame(
                 &accum,
                 &count,
             );
+            if !keyframe {
+                let start = origin.0 * w + origin.1;
+                let (_, sse) = aom_dsp::dist::highbd_variance(
+                    &planes[0].data[start..],
+                    w,
+                    &output[0].data[start..],
+                    w,
+                    BLOCK,
+                    BLOCK,
+                    cfg.bit_depth,
+                );
+                diff[0] += i64::from(sse);
+                diff[1] += i64::from(sse) * i64::from(sse);
+            }
         }
     }
     for (p, plane) in [&mut luma, &mut u, &mut v]
@@ -333,73 +430,87 @@ pub(crate) fn filter_with_next_frame(
         source.height_uv,
         source.order_hint,
     );
-    Ok((filtered, noise[0] > 0.0))
+    Ok((filtered, noise[0] > 0.0, diff))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    #[test]
-    fn two_frame_key_temporal_filter_matches_libaom_planes() {
-        const SIZE: usize = 720;
-        fn frame(order: i32, fractional: bool) -> RefFrame {
-            let [y, u, v] = std::array::from_fn(|plane| {
-                let size = if plane == 0 { SIZE } else { SIZE / 2 };
-                let shift = if plane == 0 { 8 } else { 4 } * order as usize;
-                (0..size)
-                    .flat_map(|r| {
-                        (0..size).map(move |c| {
-                            if fractional {
-                                let sample = |r: usize, c: usize| {
-                                    let base = if plane == 0 {
-                                        76 + (r / 15 + c / 18) % 90
-                                    } else {
-                                        110 + (r * 2 + c) % 40 + 3 * (plane - 1)
-                                    };
-                                    let seed = (c as u32 * 81817 + r as u32 * 35269)
-                                        .wrapping_mul(0x9e37_79b9);
-                                    ((base << 2) + ((seed ^ (seed >> 11)) % 4) as usize) as u16
-                                };
-                                let a = sample(r, c);
-                                if order == 0 {
-                                    return a;
-                                }
-                                let b = sample(r, c.saturating_sub(1));
-                                let c0 = sample(r.saturating_sub(1), c);
-                                let d = sample(r.saturating_sub(1), c.saturating_sub(1));
-                                return (a + b + c0 + d + 2) >> 2;
-                            }
-                            let c = c.saturating_sub(shift);
-                            let value = if plane == 0 {
-                                40 + (r * 3 + c * 5) % 160
-                            } else {
-                                110 + (r * 2 + c) % 40 + 3 * (plane - 1)
-                            };
-                            (value << 2) as u16
-                        })
-                    })
-                    .collect::<Vec<_>>()
-            });
-            RefFrame::new(
-                y,
-                u,
-                v,
-                SIZE,
-                SIZE / 2,
-                SIZE,
-                SIZE,
-                SIZE / 2,
-                SIZE / 2,
-                order,
-            )
-        }
+    const SIZE: usize = 720;
 
-        // Full visible planes from libaom 3.15.3's temporal filter, lag 2.
+    pub(crate) fn frame(order: i32, fractional: bool) -> RefFrame {
+        let [y, u, v] = std::array::from_fn(|plane| {
+            let size = if plane == 0 { SIZE } else { SIZE / 2 };
+            let shift = if plane == 0 { 8 } else { 4 } * order as usize;
+            (0..size)
+                .flat_map(|r| {
+                    (0..size).map(move |c| {
+                        if fractional {
+                            let sample = |r: usize, c: usize| {
+                                let base = if plane == 0 {
+                                    76 + (r / 15 + c / 18) % 90
+                                } else {
+                                    110 + (r * 2 + c) % 40 + 3 * (plane - 1)
+                                };
+                                let seed =
+                                    (c as u32 * 81817 + r as u32 * 35269).wrapping_mul(0x9e37_79b9);
+                                ((base << 2) + ((seed ^ (seed >> 11)) % 4) as usize) as u16
+                            };
+                            let r = r.saturating_sub(order as usize / 2);
+                            let c = c.saturating_sub(order as usize / 2);
+                            let a = sample(r, c);
+                            if order % 2 == 0 {
+                                return a;
+                            }
+                            let b = sample(r, c.saturating_sub(1));
+                            let c0 = sample(r.saturating_sub(1), c);
+                            let d = sample(r.saturating_sub(1), c.saturating_sub(1));
+                            return (a + b + c0 + d + 2) >> 2;
+                        }
+                        let c = c.saturating_sub(shift);
+                        let value = if plane == 0 {
+                            40 + (r * 3 + c * 5) % 160
+                        } else {
+                            110 + (r * 2 + c) % 40 + 3 * (plane - 1)
+                        };
+                        (value << 2) as u16
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
+        RefFrame::new(
+            y,
+            u,
+            v,
+            SIZE,
+            SIZE / 2,
+            SIZE,
+            SIZE,
+            SIZE / 2,
+            SIZE / 2,
+            order,
+        )
+    }
+
+    fn visible_hashes(frame: &RefFrame) -> [u64; 3] {
+        [&frame.y, &frame.u, &frame.v].map(|plane| {
+            plane
+                .iter()
+                .fold(14_695_981_039_346_656_037u64, |hash, &v| {
+                    (hash ^ u64::from(v)).wrapping_mul(1_099_511_628_211)
+                })
+        })
+    }
+
+    #[test]
+    fn keyframe_temporal_filter_matches_libaom_planes() {
+        // Full visible planes from libaom 3.15.3's temporal filter, at lag 2 and 5.
         let cases = [
             (
                 3,
                 false,
+                2,
                 [
                     0x4a73_a5dd_da85_cf34,
                     0x5e88_5d04_5e36_3601,
@@ -409,38 +520,77 @@ mod tests {
             (
                 2,
                 true,
+                2,
                 [
                     0xf814_9c80_9865_8e15,
                     0x62da_c4ff_39ff_d350,
                     0x0ee8_e49b_f86f_3540,
                 ],
             ),
+            (
+                3,
+                true,
+                5,
+                [
+                    0xce11_8be0_1c0a_6f76,
+                    0x59de_fbde_78af_e1ed,
+                    0x4880_07e8_9bf2_0e15,
+                ],
+            ),
+            (
+                2,
+                true,
+                5,
+                [
+                    0x74d8_3da7_5e90_2b23,
+                    0x1991_2132_da9f_650e,
+                    0x7755_467a_2c2f_f93e,
+                ],
+            ),
         ];
-        for (speed, fractional, expected) in cases {
+        for (speed, fractional, count, expected) in cases {
             let mut cfg = KeyFrameConfig::allintra_speed0(SIZE, SIZE, 10, false, 1, 1, 42);
             cfg.cpu_used = speed;
             cfg.sb_size_128 = true;
-            let (filtered, use_for_keyframe) = filter_with_next_frame(
-                &frame(0, fractional),
-                &frame(1, fractional),
-                &cfg,
-                168,
-                None,
-            )
-            .unwrap();
+            let future: Vec<_> = (1..count).map(|order| frame(order, fractional)).collect();
+            let future: Vec<_> = future.iter().collect();
+            let (filtered, use_for_keyframe) =
+                filter_keyframe(&frame(0, fractional), &future, &cfg, 168, None).unwrap();
             assert_eq!(use_for_keyframe, fractional);
-            for (plane, (pixels, expected)) in [&filtered.y, &filtered.u, &filtered.v]
-                .into_iter()
-                .zip(expected)
-                .enumerate()
-            {
-                let hash = pixels
-                    .iter()
-                    .fold(14_695_981_039_346_656_037u64, |hash, &v| {
-                        (hash ^ u64::from(v)).wrapping_mul(1_099_511_628_211)
-                    });
-                assert_eq!(hash, expected, "speed {speed}, plane {plane}");
-            }
+            assert_eq!(
+                visible_hashes(&filtered),
+                expected,
+                "speed {speed}, {count} frames"
+            );
         }
+    }
+
+    #[test]
+    fn alternate_reference_temporal_filter_matches_libaom_planes_and_difference() {
+        let mut cfg = KeyFrameConfig::allintra_speed0(SIZE, SIZE, 10, false, 1, 1, 42);
+        cfg.cpu_used = 3;
+        cfg.sb_size_128 = true;
+        let frames: Vec<_> = (2..=6).map(|order| frame(order, true)).collect();
+        // Libaom selected display order 4 with two neighbors on each side,
+        // using --lag-in-frames=8, --arnr-maxframes=7 and a 4-frame GOP.
+        let (reference, _, diff) = filter_frame(
+            &frames[2],
+            &[&frames[0], &frames[1]],
+            &[&frames[3], &frames[4]],
+            &cfg,
+            88,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            visible_hashes(&reference),
+            [
+                0x8125_8987_c6bd_3aea,
+                0x7d6c_9cbc_344f_c9e5,
+                0x866c_f25a_b444_577d
+            ],
+        );
+        assert_eq!(diff, [4428, 327972]);
     }
 }

@@ -435,6 +435,65 @@ pub struct TplParams {
 }
 
 impl TplParams {
+    /// The additional full-pixel start from get_mv_candidate_from_tpl.
+    pub(crate) fn motion_search_start(
+        &self,
+        frame_index: i32,
+        (mi_row, mi_col): (i32, i32),
+        bsize: usize,
+        reference: usize,
+        initial: (i32, i32),
+    ) -> Option<(i32, i32)> {
+        use crate::intrabc_search::get_fullmv_from_mv;
+        use crate::tx_search::{MI_SIZE_HIGH_B, MI_SIZE_WIDE_B};
+
+        if !self.tpl_stats_ready(frame_index) {
+            return None;
+        }
+        let frame = &self.frames[frame_index as usize];
+        let tpl_mi = i32::from(self.tpl_bsize_1d) / 4;
+        let width = MI_SIZE_WIDE_B[bsize] as i32 / tpl_mi;
+        let height = MI_SIZE_HIGH_B[bsize] as i32 / tpl_mi;
+        let area = width * height;
+        if area == 0 {
+            return None;
+        }
+        let group = |(row, col)| (get_fullmv_from_mv(row), get_fullmv_from_mv(col));
+        // Give the reference-stack candidate enough weight to remain first.
+        let mut candidates: smallvec::SmallVec<[((i32, i32), i32); 8]> =
+            smallvec::smallvec![(initial, area)];
+        for y in 0..height {
+            for x in 0..width {
+                let (row, col) = (mi_row + y * tpl_mi, mi_col + x * tpl_mi);
+                if row >= frame.mi_rows || col >= frame.mi_cols {
+                    return None;
+                }
+                let offset = tpl_ptr_pos(row, col, frame.stride, self.tpl_stats_block_mis_log2);
+                let mv = frame.stats[offset as usize].mv[reference];
+                if mv == Mv::INVALID {
+                    return None;
+                }
+                let fullpel = group((i32::from(mv.row), i32::from(mv.col)));
+                if let Some((_, weight)) = candidates
+                    .iter_mut()
+                    .find(|(mv, _)| group(*mv) == group(fullpel))
+                {
+                    *weight += 1;
+                } else {
+                    candidates.push((fullpel, 1));
+                }
+            }
+        }
+        if candidates[0].1 * 4 > area * 6 {
+            return None;
+        }
+        candidates[1..]
+            .iter()
+            .rev()
+            .max_by_key(|(_, weight)| *weight)
+            .map(|(mv, _)| *mv)
+    }
+
     /// `set_tpl_stats_block_size` (tpl_model.c:142, static) — pins the TPL
     /// grid to 16x16.
     ///
@@ -468,6 +527,122 @@ impl TplParams {
         self.frames
             .get(usize::try_from(gf_frame_index).expect("gf_frame_index must be non-negative"))
             .is_some_and(|f| f.is_valid)
+    }
+
+    /// Protect references that reduce the prediction error of LAST over the
+    /// current superblock, as in `init_ref_frame_space`.
+    pub(crate) fn keep_golden_references(
+        &self,
+        frame_index: i32,
+        (mi_row, mi_col): (i32, i32),
+        sb_mi: i32,
+    ) -> [bool; 8] {
+        let mut keep = [false; 8];
+        if !self.tpl_stats_ready(frame_index) {
+            return keep;
+        }
+        let frame = &self.frames[frame_index as usize];
+        let start_row = mi_row - mi_row % sb_mi;
+        let start_col = mi_col - mi_col % sb_mi;
+        let step = 1 << self.tpl_stats_block_mis_log2;
+        let mut gains = [0i64; INTER_REFS_PER_FRAME];
+        for row in (start_row..(start_row + sb_mi).min(frame.mi_rows)).step_by(step) {
+            for col in (start_col..(start_col + sb_mi).min(frame.mi_cols)).step_by(step) {
+                let index = tpl_ptr_pos(row, col, frame.stride, self.tpl_stats_block_mis_log2);
+                let costs = &frame.stats[index as usize].pred_error;
+                let best = (1..INTER_REFS_PER_FRAME)
+                    .filter(|&ref_index| costs[ref_index] != 0)
+                    .fold(0, |best, next| {
+                        if costs[next] < costs[best] {
+                            next
+                        } else {
+                            best
+                        }
+                    });
+                gains[best] += costs[best] - costs[0];
+            }
+        }
+        let mut order = [1, 2, 3, 4, 5, 6];
+        order.sort_by_key(|&reference| (gains[reference], reference));
+        keep[0] = true;
+        keep[1] = true;
+        for (rank, reference) in order.into_iter().enumerate() {
+            if rank > 2
+                && (gains[reference] == 0
+                    || gains[reference].abs() < gains[order[rank - 1]].abs() / 8)
+            {
+                break;
+            }
+            keep[reference + 1] = true;
+        }
+        keep
+    }
+
+    /// Sum the prediction errors by reference over the current block.
+    pub(crate) fn inter_mode_costs(
+        &self,
+        frame_index: i32,
+        (mi_row, mi_col): (i32, i32),
+        (mi_height, mi_width): (i32, i32),
+    ) -> Option<[i64; INTER_REFS_PER_FRAME]> {
+        if !self.tpl_stats_ready(frame_index) {
+            return None;
+        }
+        let frame = &self.frames[frame_index as usize];
+        let step = 1 << self.tpl_stats_block_mis_log2;
+        let mut costs = [0; INTER_REFS_PER_FRAME];
+        for row in (mi_row..(mi_row + mi_height).min(frame.mi_rows)).step_by(step) {
+            for col in (mi_col..(mi_col + mi_width).min(frame.mi_cols)).step_by(step) {
+                let index = tpl_ptr_pos(row, col, frame.stride, self.tpl_stats_block_mis_log2);
+                for (cost, error) in costs.iter_mut().zip(frame.stats[index as usize].pred_error) {
+                    *cost += error;
+                }
+            }
+        }
+        Some(costs)
+    }
+
+    /// Average the inter and intra TPL costs over the block, as in
+    /// `calculate_cost_from_tpl_data`. The classifier requires a full SB.
+    pub(crate) fn intra_pruning_costs(
+        &self,
+        frame_index: i32,
+        (mi_row, mi_col): (i32, i32),
+        bsize: usize,
+        sb_size: usize,
+    ) -> Option<(i64, i64)> {
+        use crate::tx_search::{MI_SIZE_HIGH_B, MI_SIZE_WIDE_B};
+
+        if !self.tpl_stats_ready(frame_index) {
+            return None;
+        }
+        let frame = &self.frames[frame_index as usize];
+        let sb_mi = MI_SIZE_WIDE_B[sb_size] as i32;
+        let sb_row = mi_row - mi_row % sb_mi;
+        let sb_col = mi_col - mi_col % sb_mi;
+        if sb_row + sb_mi > frame.mi_rows || sb_col + sb_mi > frame.mi_cols {
+            return None;
+        }
+        let tpl_mi = i32::from(self.tpl_bsize_1d) / 4;
+        let width = MI_SIZE_WIDE_B[bsize] as i32 / tpl_mi;
+        let height = MI_SIZE_HIGH_B[bsize] as i32 / tpl_mi;
+        if width == 0 || height == 0 {
+            return None;
+        }
+
+        let start =
+            tpl_ptr_pos(mi_row, mi_col, frame.stride, self.tpl_stats_block_mis_log2) as usize;
+        let mut inter = -1;
+        let mut intra = -1;
+        for y in 0..height as usize {
+            let offset = start + y * frame.stride as usize;
+            for stats in &frame.stats[offset..offset + width as usize] {
+                inter += i64::from(stats.inter_cost) << TPL_DEP_COST_SCALE_LOG2;
+                intra += i64::from(stats.intra_cost) << TPL_DEP_COST_SCALE_LOG2;
+            }
+        }
+        let count = i64::from(width * height);
+        Some((inter / count, intra / count))
     }
 
     /// Whether GOOD fast-decode level 1 can bypass reference-frame MVs.
@@ -599,6 +774,14 @@ impl TplParams {
     ///   not the grid's own `width`/`height`.
     #[must_use]
     fn get_frame_importance(&self, gf_frame_index: i32) -> f64 {
+        self.log_frame_importance(gf_frame_index).exp()
+    }
+
+    pub(crate) fn frame_r0(&self, gf_frame_index: i32) -> f64 {
+        (-self.log_frame_importance(gf_frame_index)).exp()
+    }
+
+    fn log_frame_importance(&self, gf_frame_index: i32) -> f64 {
         let tpl_frame = &self.frames[gf_frame_index as usize];
         let tpl_stride = tpl_frame.stride;
         let shift = self.tpl_stats_block_mis_log2;
@@ -630,7 +813,7 @@ impl TplParams {
             }
             row += step;
         }
-        ((mc_dep_cost_base - intra_cost_base) / cbcmp_base).exp()
+        (mc_dep_cost_base - intra_cost_base) / cbcmp_base
     }
 
     /// LAP projects the first frame's TPL ratio across this short shown GOP.

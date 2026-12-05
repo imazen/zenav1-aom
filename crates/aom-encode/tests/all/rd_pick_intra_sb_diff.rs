@@ -371,6 +371,8 @@ fn rd_pick_intra_mode_sb_matches_c_composition() {
 
             // ---- Rust side ----
             let mut y_env = TxfmYrdEnv {
+                frame_tx_type_probs: None,
+                frame_edge: None,
                 sb_size: 12,
                 bsize,
                 mi_row,
@@ -435,6 +437,7 @@ fn rd_pick_intra_mode_sb_matches_c_composition() {
                 palette: None,
             };
             let mut uv_env = UvRdEnv {
+                frame_edge: None,
                 sb_size: 12,
                 bsize,
                 mi_row,

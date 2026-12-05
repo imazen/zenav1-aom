@@ -60,6 +60,8 @@
 //! statics are **tier 1c** through `shim/fp_shim.c`, which compiles
 //! firstpass.c verbatim.
 
+pub(crate) mod lookahead;
+
 /// `FIRST_PASS_Q` (firstpass.c:51) — the fixed Q the first pass analyses at.
 pub const FIRST_PASS_Q: f64 = 10.0;
 

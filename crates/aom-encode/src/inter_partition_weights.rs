@@ -2207,6 +2207,12 @@ pub(crate) const SMS_SPLIT_MODEL_1_LOGITS_BIAS_8: [f32; 1] = [
 ];
 
 #[rustfmt::skip]
+pub(crate) const SMS_SPLIT_THRESH_SCREEN_CONTENT: [[f32; 5]; 2] = [
+    [1.40402595879, 4.72845183649, 1.86517797783, 1.58715223005, 7.22695596987],
+    [5.839480, 1.877167, 3.073499, 1.405601, 2.555636],
+];
+
+#[rustfmt::skip]
 pub(crate) const SMS_SPLIT_THRESH_LOWER_SPEED: [[f32; 15]; 2] = [
     [
         1.587045, 1.982054, 2.150334, 2.093809, 2.428837, 2.044592, 1.961544,

@@ -691,6 +691,38 @@ pub struct PickFrameCfg<'a> {
     pub fixed_partition_size: Option<usize>,
 }
 
+/// Prediction reused from a previous partition probe during extended search.
+#[derive(Clone, Copy)]
+#[non_exhaustive]
+pub enum PartitionModeCache {
+    /// Intra mode, filter-intra flag and filter-intra mode.
+    Intra((usize, bool, usize)),
+    /// Inter mode and its one or two named references.
+    Inter {
+        /// Prediction mode as stored in the mode grid.
+        mode: i32,
+        /// The second reference is -1 for single prediction.
+        refs: [i8; 2],
+    },
+}
+
+impl PartitionModeCache {
+    fn from_winner(winner: &LeafWinner) -> Self {
+        if winner.is_inter {
+            Self::Inter {
+                mode: winner.inter_mode,
+                refs: [winner.ref_frame0, winner.ref_frame1],
+            }
+        } else {
+            Self::Intra((
+                winner.mode,
+                winner.use_filter_intra,
+                winner.filter_intra_mode,
+            ))
+        }
+    }
+}
+
 /// Frame-constant inputs for the INTER leaf search (the parts of
 /// [`crate::inter_rd::InterLeafArgs`] that don't vary per leaf), reduced to
 /// the INTER-ENCODE-ROADMAP §3 single-reference envelope. Built once per
@@ -714,6 +746,10 @@ pub struct InterSearchCfg<'a> {
     pub low_complexity_decode: Option<&'a crate::low_complexity_decode::FrameOverrides>,
     /// GOOD-mode speed for the inter transform search.
     pub cpu_used: i32,
+    pub(crate) update_type: crate::rd::FrameUpdateType,
+    pub(crate) tx_type_probs: Option<&'a crate::tx_type_probs::TxTypeTable>,
+    pub(crate) inter_rd_models: Option<&'a crate::inter_rd::InterRdModels>,
+    pub(crate) tpl: Option<(&'a crate::tpl_model::TplParams, i32)>,
     /// Full-superblock distortion threshold and per-log2-pixel rate threshold
     /// for ending partition search after a skippable NONE.
     pub partition_breakout: (i64, i32),
@@ -732,10 +768,15 @@ pub struct InterSearchCfg<'a> {
     pub is_integer_mv: bool,
     /// `cm->ref_frame_sign_bias` — all 0 in the forward-only low-delay clip.
     pub sign_bias: [i8; 8],
+    pub(crate) order_offsets: [i32; 8],
+    pub(crate) reference_pruning: crate::inter_frame::ReferencePruning,
+    pub(crate) show_frame: bool,
     /// `allow_ref_frame_mvs` — false in the §3 envelope (temporal MV off).
     pub allow_ref_frame_mvs: bool,
     /// Temporal motion field projected from the current reference slots.
     pub temporal_mvs: Option<aom_dsp::entropy::dv_ref::TplField<'a>>,
+    /// Named past and future references for the frame's compound skip mode.
+    pub skip_mode_refs: Option<[i8; 2]>,
     /// Whether the frame carries a motion-mode symbol for eligible blocks.
     pub switchable_motion_mode: bool,
     /// Whether the warped form is eligible for motion-mode search.
@@ -772,17 +813,44 @@ pub(crate) fn single_mv_refs(
     partition: usize,
     reference: i32,
 ) -> aom_dsp::entropy::dv_ref::InterMvRefs {
-    use aom_dsp::entropy::dv_ref::{DvTileBounds, NONE_FRAME, find_inter_mv_refs};
-    let model = &ic.global_motion[(reference - 1) as usize];
-    let global_mv = crate::global_motion::block_motion_vector(
-        model,
+    use aom_dsp::entropy::dv_ref::NONE_FRAME;
+    inter_mv_refs(
+        env,
+        ic,
+        grid,
         (mi_row, mi_col),
         bsize,
-        ic.allow_high_precision_mv,
-        ic.is_integer_mv,
-    );
-    find_inter_mv_refs(
+        partition,
         [reference, NONE_FRAME],
+    )
+}
+
+pub(crate) fn inter_mv_refs(
+    env: &SbEncodeEnv<'_>,
+    ic: &InterSearchCfg<'_>,
+    grid: &ModeGrid,
+    (mi_row, mi_col): (i32, i32),
+    bsize: usize,
+    partition: usize,
+    refs: [i32; 2],
+) -> aom_dsp::entropy::dv_ref::InterMvRefs {
+    use aom_dsp::entropy::dv_ref::{DvTileBounds, find_inter_mv_refs};
+    let global = refs.map(|reference| {
+        if reference <= 0 {
+            return ((0, 0), 0);
+        }
+        let model = &ic.global_motion[(reference - 1) as usize];
+        let mv = crate::global_motion::block_motion_vector(
+            model,
+            (mi_row, mi_col),
+            bsize,
+            ic.allow_high_precision_mv,
+            ic.is_integer_mv,
+        );
+        (mv, i32::from(model.wmtype))
+    });
+    find_inter_mv_refs(
+        refs,
         mi_row,
         mi_col,
         bsize,
@@ -800,8 +868,8 @@ pub(crate) fn single_mv_refs(
         MI_SIZE_WIDE_B[env.sb_size] as i32,
         ic.allow_ref_frame_mvs,
         ic.temporal_mvs.as_ref(),
-        [global_mv, (0, 0)],
-        [i32::from(model.wmtype), 0],
+        global.map(|(mv, _)| mv),
+        global.map(|(_, ty)| ty),
         ic.sign_bias,
         ic.allow_high_precision_mv,
         ic.is_integer_mv,
@@ -823,8 +891,6 @@ pub struct IntrabcFrameCfg<'a> {
     pub txfm_partition_costs: [[i32; 2]; 21],
     /// `x->errorperbit = AOMMAX(rdmult >> 6, 1)` (av1_set_error_per_bit).
     pub error_per_bit: i32,
-    /// `x->sadperbit` (`av1_set_sad_per_bit`).
-    pub sad_per_bit: i32,
     /// `cpi->mv_search_params.mv_step_param` (`av1_init_search_range(max(w,h))`).
     pub mv_step_param: usize,
     /// The frame's intrabc-facing `MV_SPEED_FEATURES` (speed + size + qindex
@@ -912,7 +978,7 @@ fn leaf_pick_sb_modes(
     partition: usize,
     // `x->mb_mode_cache` (rd_test_partition3, partition_search.c:3196-3200):
     // the AB-stage forced-mode constraint; `None` on every non-AB path.
-    ab_mode_cache: Option<(usize, bool, usize)>,
+    ab_mode_cache: Option<PartitionModeCache>,
     best_remain: &PartRdStats,
     // `x->color_palette_thresh` (encodeframe.c:1297 resets it to 64 once per
     // superblock; nonrd_pickmode.c:1713 lowers it to 32 per leaf and never
@@ -927,6 +993,12 @@ fn leaf_pick_sb_modes(
     // (bsize, mi_row, mi_col) (partition_search.c:628-631); the shadowed
     // env is byte-inert when no tune is installed (KB-59).
     let env = &env.node_env(bsize, mi_row, mi_col);
+    if cfg.inter.is_some() && best_remain.rdcost >= 0 {
+        // pick_sb_modes updates errorperbit with the leaf's RD multiplier.
+        // Subsequent partition probes read it until the next mode search.
+        tile.motion_error_per_bit
+            .set(Some(crate::rd::av1_set_error_per_bit(env.rdmult)));
+    }
     // av1_rd_cost_update(x->rdmult, &best_rd) on entry (pick_sb_modes:927).
     let mut best_rd = *best_remain;
     rd_cost_update(env.rdmult, &mut best_rd);
@@ -978,17 +1050,21 @@ fn leaf_pick_sb_modes(
         // speed_features.c:360/430/455/531). The C threshold table
         // `{-1.2,-1.2,-0.6,0.4}` (intra_mode_search.c:1505, indexed by
         // `level-1`) maps levels 1,2 -> -1.2, level 3 -> -0.6, level 4 -> 0.4.
-        // GOOD also uses levels 2 and 3 at speeds 2 and 3, respectively.
-        let luma_hog_level = if cfg.allintra && cfg.speed >= 6 {
-            4
-        } else if cfg.speed >= 3 {
-            3
-        } else if cfg.speed >= 2 {
-            2
+        let th = if let Some(inter) = &cfg.inter {
+            // `av1_handle_intra_y_mode` uses the interframe threshold table.
+            if inter.cpu_used >= 2 { 0.0 } else { -1.2 }
         } else {
-            1
+            let level = if cfg.allintra && cfg.speed >= 6 {
+                4
+            } else if cfg.speed >= 3 {
+                3
+            } else if cfg.speed >= 2 {
+                2
+            } else {
+                1
+            };
+            [-1.2f32, -1.2, -0.6, 0.4][level - 1]
         };
-        let th = [-1.2f32, -1.2, -0.6, 0.4][luma_hog_level - 1];
         prune_intra_mode_with_hog_y(
             env.src_y,
             env.base_y,
@@ -1005,7 +1081,11 @@ fn leaf_pick_sb_modes(
         );
     }
     let mut gates = IntraSbyGates::speed0(skip_mask);
-    gates.mb_mode_cache = ab_mode_cache;
+    if cfg.allintra
+        && let Some(PartitionModeCache::Intra(mode)) = ab_mode_cache
+    {
+        gates.mb_mode_cache = Some(mode);
+    }
     // CLI intra-tool toggles (oxcf.intra_mode_cfg → the candidate-loop
     // enable_* gates; av1_cx_iface.c defaults all ON). Independent of the
     // sf-driven fields set below — C keeps both and the visit chain reads
@@ -1115,6 +1195,7 @@ fn leaf_pick_sb_modes(
     crate::tx_search::copy_ctx(&mut above_y, &tile.above_ectx[0][a0..], mi_w);
     crate::tx_search::copy_ctx(&mut left_y, &tile.left_ectx[0][l0..], mi_h);
     let mut y_env = TxfmYrdEnv {
+        frame_edge: env.frame_edge_for_block(bsize, mi_row, mi_col),
         sb_size: env.sb_size,
         bsize,
         mi_row,
@@ -1145,6 +1226,9 @@ fn leaf_pick_sb_modes(
         rdmult: env.rdmult,
         coeff_costs: env.coeff_costs_y,
         tx_type_costs: cfg.tx_type_costs_y,
+        frame_tx_type_probs: cfg
+            .inter
+            .and_then(|inter| inter.tx_type_probs.map(|probs| (inter.update_type, probs))),
         skip_costs: cfg.skip_costs,
         skip_ctx,
         tx_size_costs: cfg.tx_size_costs,
@@ -1182,7 +1266,7 @@ fn leaf_pick_sb_modes(
         let mut sf =
             SpeedFeatures::set_allintra(cfg.speed, cfg.allow_screen_content_tools, env.bd > 8);
         if good_single_winner {
-            sf.apply_good_key_frame_overrides(cfg.speed, env.frame_min_dim() as usize);
+            sf.apply_good_key_frame_overrides(cfg.speed, env.frame_min_dim() as usize, cfg.qindex);
         }
         // `--enable-tx-size-search=0`: winner_mode_sf.tx_size_search_level = 3
         // AFTER the speed derivation (speed_features.c:2726) → every stage
@@ -1275,6 +1359,7 @@ fn leaf_pick_sb_modes(
             color_palette_thresh,
         }
     });
+    let good_speed = cfg.inter.map_or(cfg.speed, |inter| inter.cpu_used);
     let sby_cfg = IntraSbySearchCfg {
         gates: &gates,
         // `intra_sf.top_intra_model_count_allowed` (speed_features.c:2443 default
@@ -1288,7 +1373,7 @@ fn leaf_pick_sb_modes(
         // the mode set enough that the 4-vs-3 slot difference tips the winner,
         // so this must be the correct 3 at speed>=1 to byte-match.
         top_intra_model_count_allowed: if (cfg.allintra && cfg.speed >= 6)
-            || (!cfg.allintra && cfg.speed >= 3)
+            || (!cfg.allintra && good_speed >= 3)
         {
             2
         } else if cfg.allintra && cfg.speed >= 1 {
@@ -1328,6 +1413,8 @@ fn leaf_pick_sb_modes(
                 .as_ref()
                 .map_or(0, |p| i32::from(p.size[0] > 0)),
         ) as usize,
+        // GOOD's separate intra loop still searches filter-intra when
+        // AB partition mode reuse restricts the inter candidates.
         enable_filter_intra: cfg.enable_filter_intra,
         // `intra_mode_info_cost_y`'s tail (intra_mode_search_utils.h:563-564):
         // `if (av1_allow_intrabc(cm)) total_rate += intrabc_cost[use_intrabc];`
@@ -1448,6 +1535,7 @@ fn leaf_pick_sb_modes(
     );
 
     let mut uv_env = UvRdEnv {
+        frame_edge: y_env.frame_edge,
         sb_size: env.sb_size,
         bsize,
         mi_row,
@@ -1499,26 +1587,12 @@ fn leaf_pick_sb_modes(
     // (intra_uv_rd.rs:1497); this turns it on. Only the LUMA winner mode is read,
     // so it is fully determined by the (already-decided) luma search.
     let prune_chroma_luma_winner = cfg.allintra && cfg.speed >= 4;
-    // Per-block CHROMA directional-mode HOG prune (`intra_sf.chroma_intra_pruning
-    // _with_hog`, speed_features.c:454). Off (level 0) at speed 0/1/2; allintra
-    // speed>=3 -> level 2 (SpeedFeatures::set_allintra) — but the UNCONDITIONAL
-    // TAIL of set_allintra_speed_features_framesize_independent (:608-616)
-    // force-disables it whenever `prune_chroma_modes_using_luma_winner` is on
-    // (allintra speed>=4), so it is live at exactly speed 3 in the modeled
-    // range (KB-7 second root: keeping it on at speed 4 HOG-pruned a
-    // directional uv mode C evaluates and picks). C computes the skip mask
-    // lazily on the first directional uv candidate (intra_mode_search.c:959-972)
-    // with the intra-frame threshold `thresh[1][level-1]` (= -1.2 at level 2);
-    // precomputing it here is byte-equivalent (the mask is deterministic and is
-    // only ever read in that same `is_directional && use_angle_delta` branch,
-    // intra_uv_rd.rs:1457-1464). Only computed on chroma-ref blocks of a
-    // non-monochrome frame — where the uv mode search actually evaluates modes.
-    // (Level derived inline from cfg.speed, mirroring the luma HOG level above;
-    // kept in lockstep with SpeedFeatures::set_allintra's tail.)
-    let chroma_hog_level = if cfg.speed >= 3 && !prune_chroma_luma_winner {
-        2
-    } else {
-        0
+    // The level-2 chroma HOG threshold differs between inter and intra frames
+    // (intra_mode_search.c). In ALLINTRA the luma-winner prune disables HOG
+    // at speed 4 and higher.
+    let chroma_hog_threshold = match &cfg.inter {
+        Some(inter) => (inter.cpu_used >= 3).then_some(0.0),
+        None => (cfg.speed >= 3 && !prune_chroma_luma_winner).then_some(-1.2),
     };
     // `should_prune_chroma_smooth_pred_based_on_source_variance`
     // (intra_mode_search.c:850-862, gated by the speed>=6 sf
@@ -1540,24 +1614,20 @@ fn leaf_pick_sb_modes(
     // invalid/overhead early-outs (`cfl_rd_pick_alpha`, intra_uv_rd.rs).
     let cfl_search_range = if cfg.allintra && cfg.speed >= 6 { 1 } else { 3 };
     let chroma_hog_lp;
-    let uv_lp: &UvLoopPolicy = if (chroma_hog_level > 0
+    let uv_lp: &UvLoopPolicy = if (chroma_hog_threshold.is_some()
         || prune_chroma_luma_winner
         || prune_smooth_for_chroma
         || cfl_search_range != 3)
         && !env.monochrome
         && is_chroma_ref
     {
-        // The HOG mask only when the chroma HOG level is live (speed 3 —
-        // the speed>=4 tail zeroes it, see chroma_hog_level above); the
-        // luma-winner prune flag independently (speed>=4). Both feed the
-        // same UvLoopPolicy the uv loop consumes.
-        let mask = (chroma_hog_level > 0).then(|| {
+        // The UV search uses the HOG mask for directional angle candidates.
+        let mask = chroma_hog_threshold.map(|threshold| {
             let mut mask = [false; 13];
             // C's collect_hog_data uses the LUMA `mb_to_*_edge` (1/8 luma-pel), then
             // `>> ss` inside prune_intra_mode_with_hog_uv.
             let mb_right = (env.mi_cols - mi_w as i32 - mi_col) * 4 * 8;
             let mb_bottom = (env.mi_rows - mi_h as i32 - mi_row) * 4 * 8;
-            let th = [-1.2f32, -1.2, -0.6, 0.4][chroma_hog_level - 1];
             prune_intra_mode_with_hog_uv(
                 env.src_u,
                 env.base_uv,
@@ -1570,7 +1640,7 @@ fn leaf_pick_sb_modes(
                 MI_SIZE_WIDE_B[env.sb_size] as i32,
                 mb_right,
                 mb_bottom,
-                th,
+                threshold,
                 &mut mask,
                 &mut tile.hog_grad.borrow_mut(),
             );
@@ -1625,6 +1695,8 @@ fn leaf_pick_sb_modes(
             mi_col,
             mi_rows: env.mi_rows,
             mi_cols: env.mi_cols,
+            luma_pixels_to_frame_edge: env.pixels_to_frame_edge(mi_row, mi_col, false),
+            chroma_pixels_to_frame_edge: env.pixels_to_frame_edge(mi_row, mi_col, true),
             // `av1_tile_set_row` / `av1_tile_set_col` (tile_common.c) CLAMP the
             // tile end to the frame: `mi_row_end = AOMMIN(row_start_sb[row+1]
             // << mib_size_log2, mi_rows)`. `env.tile_{row,col}_end` are
@@ -1674,7 +1746,8 @@ fn leaf_pick_sb_modes(
             // (non-screen frames construct no `IntrabcLeafArgs`), so the
             // envelope is structurally untouched.
             error_per_bit: crate::rd::av1_set_error_per_bit(env.rdmult),
-            sad_per_bit: ibc.sad_per_bit,
+            // av1_init_plane_quantizers refreshes this after delta-q.
+            sad_per_bit: crate::rd::av1_set_sad_per_bit(cfg.qindex, env.bd),
             mv_step_param: ibc.mv_step_param,
             mv_sf: ibc.mv_sf,
             intrabc_cost: &cfg.mode_costs.intrabc_cost,
@@ -1689,6 +1762,7 @@ fn leaf_pick_sb_modes(
             tx_type_costs: env.tx_type_costs,
             sharpness: env.sharpness,
             enable_optimize_b: env.enable_optimize_b,
+            use_chroma_trellis_rd_mult: env.use_chroma_trellis_rd_mult,
             qm_levels: env.qm_levels,
             above_ctx: [
                 &tile.above_ectx[0][..],
@@ -1792,8 +1866,15 @@ fn leaf_pick_sb_modes(
             grid.dv_at(row, col)
         })
     });
+    let mut compound_pairs = smallvec::SmallVec::<[crate::inter_rd::CompoundPair; 4]>::new();
     let inter_args: Option<smallvec::SmallVec<[crate::inter_rd::InterLeafArgs<'_>; 1]>> =
         cfg.inter.as_ref().map(|ic| {
+            let tpl_costs = ic
+                .tpl
+                .filter(|_| ic.cpu_used > 1 || env.frame_min_dim() <= 480)
+                .and_then(|(tpl, index)| {
+                    tpl.intra_pruning_costs(index, (mi_row, mi_col), bsize, env.sb_size)
+                });
             let references = env
                 .ref_frame
                 .expect("PickFrameCfg::inter requires SbEncodeEnv::ref_frame");
@@ -1824,37 +1905,235 @@ fn leaf_pick_sb_modes(
                 left_dv.as_ref().map_or(-1, |d| i32::from(d.ref_frame1)),
             );
             let single_ref_ctx = crate::inter_costs::SingleRefCtx::from_neighbor_ref_counts(&rc);
+            let comp_ctx =
+                crate::inter_costs::comp_mode_context(bsize, above_dv.as_ref(), left_dv.as_ref());
             let single_comp_mode_rate = ic
                 .costs
                 .single_comp_mode_cost
-                .and_then(|costs| {
-                    let ctx = crate::inter_costs::comp_mode_context(
-                        bsize,
-                        above_dv.as_ref(),
-                        left_dv.as_ref(),
-                    )?;
-                    Some(costs[ctx])
-                })
+                .zip(comp_ctx)
+                .map(|(costs, ctx)| costs[ctx])
                 .unwrap_or(0);
-            // Named reference order in av1_default_mode_order (rdopt.c).
-            [0, 1, 2, 4, 5, 6, 3]
-                .into_iter()
-                .filter_map(|index| {
-                    let rf = references[index]?;
-                    let reference = (index + 1) as i32;
-                    let refs = single_mv_refs(
+            let single_stacks: [_; 7] = std::array::from_fn(|index| {
+                references[index].map(|_| {
+                    single_mv_refs(
                         env,
                         ic,
                         grid,
                         (mi_row, mi_col),
                         bsize,
                         partition,
-                        reference,
-                    );
-                    let interp_ctx = crate::interp_rd::single_ref_interp_ctx(
+                        (index + 1) as i32,
+                    )
+                })
+            });
+            // Selective reference search can retain an older buffer when
+            // its predicted luma matches as well as the best past reference.
+            let older: [bool; 8] = std::array::from_fn(|reference| match reference {
+                2 | 3 => ic.order_offsets[reference] > ic.order_offsets[4],
+                5 | 6 => ic.cpu_used >= 2 && ic.order_offsets[reference] > ic.order_offsets[1],
+                _ => false,
+            });
+            let mut pruned = [false; 8];
+            let sads = if single_stacks.iter().flatten().count() > 1 {
+                std::array::from_fn::<_, 7, _>(|index| {
+                    single_stacks[index]
+                        .as_ref()
+                        .zip(ic.motion_models[index].as_ref())
+                        .map_or(u32::MAX, |(stack, model)| {
+                            model.reference_sad(env, (mi_row, mi_col), bsize, stack)
+                        })
+                })
+            } else {
+                [u32::MAX; 7]
+            };
+            let best_sad = [true, false].map(|past| {
+                (1..8)
+                    .filter(|&r| (ic.order_offsets[r] > 0) == past)
+                    .map(|r| sads[r - 1])
+                    .min()
+                    .unwrap_or(u32::MAX)
+            });
+            if ic.cpu_used > 0 && (1..8).any(|r| older[r] && single_stacks[r - 1].is_some()) {
+                let keep = match ic.update_type {
+                    crate::rd::FrameUpdateType::Gf | crate::rd::FrameUpdateType::Arf => {
+                        ic.tpl.map_or([false; 8], |(tpl, frame)| {
+                            tpl.keep_golden_references(
+                                frame,
+                                (mi_row, mi_col),
+                                MI_SIZE_WIDE_B[env.sb_size] as i32,
+                            )
+                        })
+                    }
+                    crate::rd::FrameUpdateType::Overlay => [true; 8],
+                    _ => [false; 8],
+                };
+                for r in 1..8 {
+                    // Speed 1 leaves the direction SAD minima unset.
+                    pruned[r] =
+                        older[r] && !keep[r] && (ic.cpu_used == 1 || sads[r - 1] != best_sad[0]);
+                }
+            }
+            let tpl_mode_costs =
+                ic.tpl
+                    .filter(|_| up_available && left_available)
+                    .and_then(|(tpl, index)| {
+                        let costs = tpl.inter_mode_costs(
+                            index,
+                            (mi_row, mi_col),
+                            (mi_h as i32, mi_w as i32),
+                        )?;
+                        let best = (1..8)
+                            .filter(|&r| !pruned[r] && costs[r - 1] != 0)
+                            .map(|r| costs[r - 1])
+                            .min()?;
+                        let nearby = (mi_col..(mi_col + mi_w as i32).min(env.mi_cols))
+                            .map(|col| grid.dv_at(mi_row - 1, col))
+                            .chain(
+                                (mi_row..(mi_row + mi_h as i32).min(env.mi_rows))
+                                    .map(|row| grid.dv_at(row, mi_col - 1)),
+                            )
+                            .filter(|d| !d.use_intrabc)
+                            .flat_map(|d| [d.ref_frame0, d.ref_frame1])
+                            .filter(|&r| r > 0)
+                            .fold(0u8, |mask, r| mask | (1 << r));
+                        Some((costs, best, nearby))
+                    });
+            let tpl_prune = |refs: [i8; 2]| {
+                let (costs, best_cost, nearby) = tpl_mode_costs?;
+                let mut ref_cost = 0;
+                for r in refs.into_iter().filter(|&r| r > 0) {
+                    if nearby & (1 << r) != 0 {
+                        return None;
+                    }
+                    ref_cost = ref_cost.max(costs[(r - 1) as usize]);
+                }
+                Some(crate::inter_rd::TplModePrune {
+                    best_cost,
+                    ref_cost,
+                    includes_last2: refs.contains(&2),
+                })
+            };
+            let has_future = ic.sign_bias.contains(&1);
+            if let Some((flag_cost, ctx)) = ic.costs.compound_flag_cost.zip(comp_ctx)
+                && ic.update_type != crate::rd::FrameUpdateType::Arf
+                && (ic.cpu_used < 3 || has_future)
+            {
+                let neighbor = |d: crate::intrabc_search::DvCell| crate::rdopt_skip::NbMi {
+                    ref_frame: [i32::from(d.ref_frame0), i32::from(d.ref_frame1)],
+                    bsize: usize::from(d.bsize),
+                    use_intrabc: d.use_intrabc,
+                };
+                let ref_ctx = crate::inter_costs::compound::CompoundRefContexts::new(
+                    &rc,
+                    above_dv.as_ref(),
+                    left_dv.as_ref(),
+                );
+                for refs in crate::inter_rd::compound::REFERENCE_PAIRS {
+                    if refs
+                        .iter()
+                        .any(|&r| references[(r - 1) as usize].is_none() || pruned[r as usize])
+                    {
+                        continue;
+                    }
+                    let [side0, side1] = refs.map(|r| ic.sign_bias[r as usize]);
+                    // setup_prune_ref_frame_mask permits one-sided pairs only
+                    // when the frame has no future reference.
+                    if has_future && side0 == side1 {
+                        continue;
+                    }
+                    let bwd = ic.order_offsets[5];
+                    let alt2 = ic.order_offsets[6];
+                    if ic.cpu_used >= 3
+                        && refs.contains(&6)
+                        && references[4].is_some()
+                        && bwd < 0
+                        && alt2 <= bwd
+                    {
+                        continue;
+                    }
+                    let prune = ic.reference_pruning;
+                    let pair_mask = (1 << refs[0]) | (1 << refs[1]);
+                    if pair_mask & prune.compound != pair_mask && pair_mask != prune.nearest {
+                        // A pair outside the protected ranks must match the
+                        // minimum predicted SAD in both directions.
+                        let pair_sads = refs.map(|r| sads[(r - 1) as usize]);
+                        if !best_sad
+                            .iter()
+                            .all(|&best| best != u32::MAX && pair_sads.contains(&best))
+                        {
+                            continue;
+                        }
+                    }
+                    compound_pairs.push(crate::inter_rd::CompoundPair {
+                        refs,
+                        stack: inter_mv_refs(
+                            env,
+                            ic,
+                            grid,
+                            (mi_row, mi_col),
+                            bsize,
+                            partition,
+                            refs.map(i32::from),
+                        ),
+                        reference_rate: flag_cost[ctx]
+                            + ic.costs.compound.reference_rate(ref_ctx, refs),
+                        // The index is priced during RD even when the
+                        // sequence implies the compound average.
+                        average_rate: ic.costs.compound.average
+                            [crate::inter_costs::compound::average_context(
+                                refs.map(|r| ic.order_offsets[r as usize]),
+                                above_dv.as_ref(),
+                                left_dv.as_ref(),
+                            )],
+                        interp_ctx: crate::interp_rd::interp_context(
+                            above_dv.as_ref(),
+                            left_dv.as_ref(),
+                            i32::from(refs[0]),
+                            true,
+                        ),
+                        tpl_prune: tpl_prune(refs),
+                        // All mixed modes share the same neighbor reference gate.
+                        allow_extended_modes: ic.cpu_used < 2
+                            || !crate::rdopt_skip::compound_skip_using_neighbor_refs(
+                                crate::rdopt_mv::PredMode::NewNearestMv,
+                                refs.map(i32::from),
+                                1,
+                                left_dv.map(neighbor),
+                                above_dv.map(neighbor),
+                            ),
+                    });
+                }
+            }
+            let compound_pairs = compound_pairs.as_slice();
+            let min_sad = best_sad[0].min(best_sad[1]);
+            // Named reference order in av1_default_mode_order (rdopt.c).
+            [0, 1, 2, 4, 5, 6, 3]
+                .into_iter()
+                .filter_map(|index| {
+                    let rf = references[index]?;
+                    let r = index + 1;
+                    let reference = r as i32;
+                    let past = ic.order_offsets[r] > 0;
+                    let direction_sad = best_sad[usize::from(!past)];
+                    let low_rank = ic.reference_pruning.single & (1 << r) == 0
+                        && direction_sad != u32::MAX
+                        && f64::from(sads[index]) > 1.20 * f64::from(direction_sad);
+                    let weak_hidden_reference = ic.cpu_used >= 2
+                        && !ic.show_frame
+                        && r >= 6
+                        && past
+                        && ic.order_offsets[r].abs_diff(ic.order_offsets[1]) <= 4
+                        && direction_sad != u32::MAX
+                        && sads[index] > direction_sad + (direction_sad >> 3);
+                    if pruned[r] {
+                        return None;
+                    }
+                    let refs = single_stacks[index]?;
+                    let interp_ctx = crate::interp_rd::interp_context(
                         above_dv.as_ref(),
                         left_dv.as_ref(),
                         reference,
+                        false,
                     );
                     let global_model = ic.global_motion[index];
                     let global_warp = (!ic.is_integer_mv
@@ -1934,6 +2213,12 @@ fn leaf_pick_sb_modes(
                         global_wmtype: global_model.wmtype,
                         enable_global_motion: ic.enable_global_motion,
                         motion_mode,
+                        search_single: !low_rank && !weak_hidden_reference,
+                        // init_mode_skip_mask keeps NEWMV available when the
+                        // reference stack predicts the luma block poorly.
+                        search_fixed_mv: (sads[index] >> 2) <= min_sad,
+                        tpl_prune: tpl_prune([reference as i8, -1]),
+                        compound_pairs,
                         ref_mv_count: i32::from(refs.ref_mv_count),
                         motion_search: ic.motion_models[index].as_ref().zip(ic.mv_costs).map(
                             |(model, costs)| crate::inter_rd::InterMotionSearch {
@@ -1942,6 +2227,7 @@ fn leaf_pick_sb_modes(
                                 precision: ic.mv_precision(),
                                 stack: std::array::from_fn(|i| refs.stack[i]),
                                 weight: std::array::from_fn(|i| refs.weight[i] as u16),
+                                nearest_reference: ic.reference_pruning.nearest & (1 << r) != 0,
                             },
                         ),
                         rdmult: env.rdmult,
@@ -1970,7 +2256,13 @@ fn leaf_pick_sb_modes(
                                 env,
                                 tile,
                                 ic.cpu_used,
+                                ic.update_type,
                                 sub8x8_chroma_motion,
+                                tpl_costs,
+                                ic.tpl,
+                                ic.tx_type_probs,
+                                ic.inter_rd_models,
+                                ab_mode_cache,
                             )
                         }),
                     })
@@ -2099,9 +2391,37 @@ fn leaf_pick_sb_modes(
     // Inter mode search rejects the final winner if it cannot improve on
     // the incoming RD bound. A rejected rectangle must also provide an
     // invalid cost to the model that decides which AB partitions to try.
-    let best = outcome
-        .best
-        .filter(|best| cfg.inter.is_none() || best.rdcost < best_rd.rdcost);
+    let mut best = outcome.best;
+    if let Some(inter) = cfg.inter
+        && let Some(refs) = inter.skip_mode_refs
+        && crate::inter_rd::skip_mode::is_signaled_at_size(bsize)
+    {
+        let skip_context = usize::from(up_available && grid.dv_at(mi_row - 1, mi_col).skip_mode)
+            + usize::from(left_available && grid.dv_at(mi_row, mi_col - 1).skip_mode);
+        let [ordinary_rate, skip_rate] = inter.costs.skip_mode_cost[skip_context];
+        if let Some(winner) = &mut best {
+            winner.rate += ordinary_rate;
+            winner.rdcost = crate::rd::rdcost(env.rdmult, winner.rate, winner.dist);
+        }
+        let bound = best
+            .as_ref()
+            .map_or(best_rd.rdcost, |winner| winner.rdcost.min(best_rd.rdcost));
+        if let Some(winner) = crate::inter_rd::skip_mode::pick(
+            env,
+            &inter,
+            grid,
+            (mi_row, mi_col),
+            bsize,
+            partition,
+            refs,
+            skip_rate,
+            bound,
+        ) && winner.raw_rdstats.rdcost < best_rd.rdcost
+        {
+            return (winner.raw_rdstats, Some(winner), source_variance);
+        }
+    }
+    let best = best.filter(|best| cfg.inter.is_none() || best.rdcost < best_rd.rdcost);
     match best {
         None => {
             // rd_cost->rate == INT_MAX -> rdcost = INT64_MAX
@@ -2193,6 +2513,7 @@ fn leaf_pick_sb_modes(
                 },
                 palette_uv: if non_intra { None } else { palette_uv },
                 skip_txfm: non_intra && best.skip_txfm,
+                skip_mode_second_mv: None,
                 skippable: best.skippable,
                 use_intrabc: best.use_intrabc,
                 inter_tx_size: best.inter_tx_size,
@@ -2202,7 +2523,10 @@ fn leaf_pick_sb_modes(
                 dv_ref_col: best.dv_ref_col,
                 is_inter: best.is_inter,
                 ref_frame0: best.ref_frame0,
-                ref_frame1: -1,
+                ref_frame1: best
+                    .motion_mode
+                    .compound
+                    .map_or(-1, |motion| motion.second_ref),
                 inter_mode: best.inter_mode,
                 mv_row: best.mv_row,
                 mv_col: best.mv_col,
@@ -2365,7 +2689,7 @@ fn rd_pick_rect_partition(
     mi_col: i32,
     subsize: usize,
     partition_type: usize,
-    ab_mode_cache: Option<(usize, bool, usize)>,
+    ab_mode_cache: Option<PartitionModeCache>,
     best_rdc: &PartRdStats,
     sum_rdc: &mut PartRdStats,
     visits: &mut Vec<LeafVisit>,
@@ -2446,7 +2770,7 @@ fn rd_try_subblock(
     mi_col: i32,
     subsize: usize,
     partition_type: usize,
-    ab_mode_cache: Option<(usize, bool, usize)>,
+    ab_mode_cache: Option<PartitionModeCache>,
     reuse: Option<&LeafWinner>,
     best_rdc: &PartRdStats,
     sum_rdc: &mut PartRdStats,
@@ -2930,7 +3254,7 @@ fn rd_pick_ab_part(
     // `mode_cache` (ab_partitions_search -> rd_test_partition3): per-sub-block
     // forced-mode entries; all-None when reuse_best_prediction_for_part_ab is
     // off (speed 0).
-    mode_cache: [Option<(usize, bool, usize)>; 3],
+    mode_cache: [Option<PartitionModeCache>; 3],
 ) -> (PartRdStats, Option<Box<[LeafWinner; 3]>>) {
     let hbs = (MI_SIZE_WIDE_B[bsize] / 2) as i32;
     let bsize2 = split_subsize(bsize);
@@ -3267,11 +3591,11 @@ pub fn rd_pick_partition_real(
     // that resets `quad_tree_idx` (they are the same two lines of C,
     // partition_search.c:3339-3343). See KB-PERF-1.
     part_info: &mut crate::cnn_partition::decision::PartitionSearchInfo,
-    // OUT: the NONE-arm winner's `(mode, use_filter_intra, filter_intra_mode)`
+    // OUT: the NONE-arm winner's prediction
     // — C's `pc_tree->split[i]->none->mic` the parent's AB mode cache reads
     // (set_mode_cache_for_partition_ab). `None` when the NONE arm never
     // produced a valid winner.
-    none_mode_out_for_cache: &mut Option<(usize, bool, usize)>,
+    none_mode_out_for_cache: &mut Option<PartitionModeCache>,
     mut none_rd_out: Option<&mut i64>,
     // `rect_part_win_info` (av1_rd_pick_partition's 13th param): the OUT flags
     // this block's rect stage clears when HORZ/VERT loses (:3634-3636). C
@@ -3367,13 +3691,12 @@ pub fn rd_pick_partition_real(
     } else {
         None
     };
-    if let Some(speed) = square_only_speed {
-        let sq_only_thresh =
-            use_square_partition_only_threshold_allintra(speed, env.frame_width, env.frame_height);
-        if bsize > sq_only_thresh {
-            partition_rect_allowed[0] &= !has_rows;
-            partition_rect_allowed[1] &= !has_cols;
-        }
+    let square_only_threshold = square_only_speed.map(|speed| {
+        use_square_partition_only_threshold_allintra(speed, env.frame_width, env.frame_height)
+    });
+    if square_only_threshold.is_some_and(|threshold| bsize > threshold) {
+        partition_rect_allowed[0] &= !has_rows;
+        partition_rect_allowed[1] &= !has_cols;
     }
     // prune_rect_part (:3385) / terminate_partition_search (:3380): no live
     // writer in the speed 0..=5 KEY envelope (module docs); at allintra
@@ -3520,17 +3843,28 @@ pub fn rd_pick_partition_real(
         }
     }
 
-    let sms_frame = cfg.inter.and_then(|ic| {
-        let (model, mv_costs) = ic.max_partition_model.zip(ic.mv_costs)?;
-        Some(crate::inter_partition::SimpleMotionFrame {
-            model,
-            env,
-            mv_costs,
-            qindex: cfg.qindex,
-            allow_hp: ic.allow_high_precision_mv,
-            force_integer_mv: ic.is_integer_mv,
+    let sms_frame = |tile: &TileCtxState| {
+        cfg.inter.and_then(|ic| {
+            let (model, mv_costs) = ic.max_partition_model.zip(ic.mv_costs)?;
+            Some(crate::inter_partition::SimpleMotionFrame {
+                model,
+                env,
+                mv_costs,
+                error_per_bit: tile
+                    .motion_error_per_bit
+                    .get()
+                    .unwrap_or_else(|| crate::rd::av1_set_error_per_bit(env.rdmult)),
+                qindex: cfg.qindex,
+                allow_hp: ic.allow_high_precision_mv,
+                force_integer_mv: ic.is_integer_mv,
+                screen_content_tools: cfg.allow_screen_content_tools,
+                boosted: matches!(
+                    ic.update_type,
+                    crate::rd::FrameUpdateType::Gf | crate::rd::FrameUpdateType::Arf
+                ),
+            })
         })
-    });
+    };
     let sms_neighbors = || {
         [
             (mi_row > env.tile_row_start).then(|| grid.bsize_at(mi_row - 1, mi_col)),
@@ -3541,7 +3875,7 @@ pub fn rd_pick_partition_real(
         && do_square_split
         && mi_row + MI_SIZE_HIGH_B[bsize] as i32 <= env.mi_rows
         && mi_col + MI_SIZE_WIDE_B[bsize] as i32 <= env.mi_cols
-        && let (Some(sms), Some(frame)) = (&mut part_info.simple_motion, &sms_frame)
+        && let (Some(sms), Some(frame)) = (&mut part_info.simple_motion, &sms_frame(tile))
     {
         let decision = sms.split_pruning(frame, (mi_row, mi_col, bsize), sms_neighbors());
         if decision.square_split_only {
@@ -3557,7 +3891,7 @@ pub fn rd_pick_partition_real(
         && (do_square_split || partition_none_allowed)
         && do_rectangular_split
         && partition_rect_allowed.into_iter().any(|allowed| allowed)
-        && let (Some(sms), Some(frame)) = (&mut part_info.simple_motion, &sms_frame)
+        && let (Some(sms), Some(frame)) = (&mut part_info.simple_motion, &sms_frame(tile))
     {
         prune_rect_part = sms.prune_rectangles(frame, (mi_row, mi_col, bsize), sms_neighbors());
     }
@@ -3725,12 +4059,12 @@ pub fn rd_pick_partition_real(
         // `pc_tree->none` mode capture for the AB-stage mode cache
         // (copy_partition_mode_from_pc_tree gates on rate < INT_MAX, i.e. a
         // valid NONE winner; partition_search.c:3711-3717).
-        *none_mode_out_for_cache = winner
-            .as_ref()
-            .map(|w| (w.mode, w.use_filter_intra, w.filter_intra_mode));
+        *none_mode_out_for_cache = winner.as_ref().map(PartitionModeCache::from_winner);
         if let Some(w) = &winner {
             none_skippable = w.skippable;
-            none_is_inter_without_newmv = w.is_inter && w.inter_mode != crate::inter_costs::NEWMV;
+            none_is_inter_without_newmv = w.is_inter
+                && crate::rdopt_mv::PredMode::from_i32(w.inter_mode)
+                    .is_some_and(|mode| !mode.have_newmv());
         }
         visits.push(LeafVisit {
             mi_row,
@@ -3764,15 +4098,26 @@ pub fn rd_pick_partition_real(
                 best_rdc = this_rdc;
                 found = true;
                 pc_tree_partitioning = 0; // PARTITION_NONE
-                // prune_partitions_after_none checks the transform search's
-                // all-zero result before comparing distortion and rate.
+                // Both GOOD breakout checks require an all-zero NONE winner.
                 if winner.skippable
                     && !env.lossless
                     && cfg.inter.is_some_and(|inter| {
                         let (dist, rate) = inter.partition_breakout;
                         let log2_pixels = NUM_PELS_LOG2[bsize];
-                        this_rdc.dist < dist >> (14 - log2_pixels)
-                            && this_rdc.rate < rate * log2_pixels as i32
+                        let threshold_breakout = this_rdc.dist < dist >> (14 - log2_pixels)
+                            && this_rdc.rate < rate * log2_pixels as i32;
+                        threshold_breakout
+                            || ((do_square_split || do_rectangular_split)
+                                && square_only_threshold
+                                    .is_some_and(|threshold| bsize <= threshold)
+                                && crate::partition_breakout::predict(
+                                    env,
+                                    inter.cpu_used,
+                                    bsize,
+                                    this_rdc.rate,
+                                    this_rdc.dist,
+                                    source_variance,
+                                ))
                     })
                 {
                     do_square_split = false;
@@ -3782,7 +4127,14 @@ pub fn rd_pick_partition_real(
                     && has_rows
                     && has_cols
                     && (do_square_split || do_rectangular_split)
-                    && let (Some(sms), Some(frame)) = (&mut part_info.simple_motion, &sms_frame)
+                    && cfg.inter.is_some_and(|inter| {
+                        !matches!(
+                            inter.update_type,
+                            crate::rd::FrameUpdateType::Arf | crate::rd::FrameUpdateType::IntnlArf
+                        )
+                    })
+                    && let (Some(sms), Some(frame)) =
+                        (&mut part_info.simple_motion, &sms_frame(tile))
                 {
                     terminate_partition_search = sms.terminate_none(
                         frame,
@@ -3850,7 +4202,7 @@ pub fn rd_pick_partition_real(
     // partition_search.c:3729-3759). Unlike the REUSE capture above, the cache
     // is NOT gated on the child's final partitioning or uv_mode — only on the
     // NONE arm having produced a valid winner (rate < INT_MAX).
-    let mut split_none_cache: [Option<(usize, bool, usize)>; 4] = [None; 4];
+    let mut split_none_cache: [Option<PartitionModeCache>; 4] = [None; 4];
     // `split_part_rect_win[4]` (encodeframe_utils.h:181, init TRUE at :3358-59):
     // per-split-child HORZ/VERT win flags, cleared by the child's own rect
     // stage on a loss. Consumed by `prune_4_partition_using_split_info`
@@ -3928,6 +4280,14 @@ pub fn rd_pick_partition_real(
             sum_rdc.rate += child_rdc.rate;
             sum_rdc.dist += child_rdc.dist;
             rd_cost_update(env.rdmult, &mut sum_rdc);
+            pd!(
+                "SPLIT child={} rd={} rate={} dist={} sum={}",
+                idx,
+                child_rdc.rdcost,
+                child_rdc.rate,
+                child_rdc.dist,
+                sum_rdc.rdcost,
+            );
             // Set split ctx as ready for use (:4598-4608).
             //
             // C: `bsize <= BLOCK_8X8 || pc_tree->split[idx]->partitioning ==
@@ -4061,7 +4421,7 @@ pub fn rd_pick_partition_real(
     let early_term_after_none_split = if cfg.allintra {
         SpeedFeatures::early_term_after_none_split_allintra(cfg.speed)
     } else {
-        cfg.inter.is_some_and(|ic| ic.cpu_used == 3) && env.frame_min_dim() >= 480
+        cfg.inter.map_or(cfg.speed, |ic| ic.cpu_used) == 3 && env.frame_min_dim() >= 480
     };
     if early_term_after_none_split
         && part_none_rd == i64::MAX
@@ -4075,8 +4435,11 @@ pub fn rd_pick_partition_real(
     // :3520; wired :5875) ----
     // skip_non_sq_part_based_on_none is 2 on GOOD speed-3 HD leaf frames,
     // and 1 at smaller resolutions where only extended partitions are pruned.
-    let prune_ext_part_none_skippable =
-        bsize >= 6 && none_skippable && cfg.inter.is_some_and(|ic| ic.cpu_used == 3);
+    let prune_ext_part_none_skippable = bsize >= 6
+        && none_skippable
+        && cfg
+            .inter
+            .is_some_and(|ic| ic.cpu_used == 3 && ic.update_type == crate::rd::FrameUpdateType::Lf);
     if prune_ext_part_none_skippable
         && env.frame_min_dim() >= 720
         && cfg.qindex <= 200
@@ -4088,7 +4451,7 @@ pub fn rd_pick_partition_real(
         && !terminate_partition_search
         && do_rectangular_split
         && partition_rect_allowed.into_iter().any(|allowed| allowed)
-        && let (Some(sms), Some(frame)) = (&mut part_info.simple_motion, &sms_frame)
+        && let (Some(sms), Some(frame)) = (&mut part_info.simple_motion, &sms_frame(tile))
     {
         terminate_partition_search = sms.terminate_after_split(
             frame,
@@ -4097,6 +4460,21 @@ pub fn rd_pick_partition_real(
             [part_none_rd, part_split_rd],
             split_rd,
             split_min_dims,
+        );
+    }
+    // GOOD speed 3 uses directional pruning after SPLIT, including when
+    // only a frame-edge rectangle remains eligible.
+    if cfg.inter.is_some_and(|inter| inter.cpu_used == 3)
+        && !terminate_partition_search
+        && partition_rect_allowed.into_iter().any(|allowed| allowed)
+        && prune_rect_part == [false; 2]
+    {
+        prune_rect_part = crate::rect_partition_prune::predict(
+            env,
+            (mi_row, mi_col, bsize),
+            best_rdc.rdcost,
+            none_rd,
+            split_rd,
         );
     }
     let mut rect_part_rd = [[0i64; 2]; 2]; // :3368 — an AB-stage input.
@@ -4111,7 +4489,7 @@ pub fn rd_pick_partition_real(
     // The rect sub-block winner modes (`pc_tree->horizontal[0/1]` /
     // `vertical[0/1]` ->mic) for the AB-stage mode cache — gated only on a
     // valid winner (rate < INT_MAX), NOT on the reuse-readiness conditions.
-    let mut rect_mode_for_cache: [[Option<(usize, bool, usize)>; 2]; 2] = [[None; 2]; 2];
+    let mut rect_mode_for_cache: [[Option<PartitionModeCache>; 2]; 2] = [[None; 2]; 2];
     for i in 0..2usize {
         // is_rect_part_allowed (:3506) with av1_active_h/v_edge at the
         // one-pass shape (encodeframe_utils.c:787/817): active iff the
@@ -4166,9 +4544,7 @@ pub fn rd_pick_partition_real(
         );
         *last_source_variance = sv0;
         rect_part_rd[i][0] = rd0;
-        rect_mode_for_cache[i][0] = w0
-            .as_ref()
-            .map(|w| (w.mode, w.use_filter_intra, w.filter_intra_mode));
+        rect_mode_for_cache[i][0] = w0.as_ref().map(PartitionModeCache::from_winner);
 
         // is_not_edge_block[i] (:3550): has_rows for HORZ / has_cols VERT.
         let is_not_edge_block = if i == 0 { has_rows } else { has_cols };
@@ -4265,9 +4641,7 @@ pub fn rd_pick_partition_real(
             );
             *last_source_variance = sv1;
             rect_part_rd[i][1] = rd1;
-            rect_mode_for_cache[i][1] = got
-                .as_ref()
-                .map(|w| (w.mode, w.use_filter_intra, w.filter_intra_mode));
+            rect_mode_for_cache[i][1] = got.as_ref().map(PartitionModeCache::from_winner);
             w1 = got;
         }
         // Best update (:3626-3632).
@@ -4472,14 +4846,15 @@ pub fn rd_pick_partition_real(
                 _ => unreachable!("ab_type is 0..4"),
             };
             // set_mode_cache_for_partition_ab (partition_search.c:3729-3759),
-            // gated on `part_sf.reuse_best_prediction_for_part_ab` — allintra
-            // speed >= 1 (speed_features.c:397 / speed_features.rs:528; the
-            // GOOD envelope runs speed 0 where the default is 0). Entries:
+            // gated on `part_sf.reuse_best_prediction_for_part_ab`: ALLINTRA
+            // from speed 1 and GOOD inter frames from speed 2. Entries:
             //   HORZ_A: {split[0].none, split[1].none, horizontal[1]}
             //   HORZ_B: {horizontal[0], split[2].none, split[3].none}
             //   VERT_A: {split[0].none, split[2].none, vertical[1]}
             //   VERT_B: {vertical[0],   split[1].none, split[3].none}
-            let mode_cache: [Option<(usize, bool, usize)>; 3] = if cfg.allintra && cfg.speed >= 1 {
+            let mode_cache: [Option<PartitionModeCache>; 3] = if cfg.allintra && cfg.speed >= 1
+                || cfg.inter.is_some_and(|inter| inter.cpu_used >= 2)
+            {
                 match ab_type {
                     0 => [
                         split_none_cache[0],
@@ -4709,11 +5084,22 @@ pub fn rd_pick_partition_real(
                 }
             }
         }
-        if part4_allowed == [true, true]
+        // GOOD uses the motion-only comparison at speed 1 and 2 on
+        // non-boosted frames, and on every inter frame at speed 3.
+        let prune_four_way_with_sms = cfg.inter.is_some_and(|ic| {
+            ic.cpu_used >= 3
+                || (ic.cpu_used >= 1
+                    && !matches!(
+                        ic.update_type,
+                        crate::rd::FrameUpdateType::Gf | crate::rd::FrameUpdateType::Arf
+                    ))
+        });
+        if prune_four_way_with_sms
+            && part4_allowed == [true, true]
             && best_rdc.rdcost != i64::MAX
             && mi_row + MI_SIZE_HIGH_B[bsize] as i32 <= env.mi_rows
             && mi_col + MI_SIZE_WIDE_B[bsize] as i32 <= env.mi_cols
-            && let (Some(sms), Some(frame)) = (&part_info.simple_motion, &sms_frame)
+            && let (Some(sms), Some(frame)) = (&part_info.simple_motion, &sms_frame(tile))
         {
             part4_allowed = sms.prune_four_way(
                 frame,
@@ -6359,6 +6745,7 @@ fn nonrd_leaf_pick_and_encode(
         crate::tx_search::copy_ctx(&mut above_y, &tile.above_ectx[0][a0..], mi_w);
         crate::tx_search::copy_ctx(&mut left_y, &tile.left_ectx[0][l0..], mi_h);
         let mut y_env = TxfmYrdEnv {
+            frame_edge: env.frame_edge_for_block(bsize, mi_row, mi_col),
             sb_size: env.sb_size,
             bsize,
             mi_row,
@@ -6389,6 +6776,7 @@ fn nonrd_leaf_pick_and_encode(
             rdmult: env.rdmult,
             coeff_costs: env.coeff_costs_y,
             tx_type_costs: cfg.tx_type_costs_y,
+            frame_tx_type_probs: None,
             skip_costs: cfg.skip_costs,
             skip_ctx,
             tx_size_costs: cfg.tx_size_costs,
@@ -6585,6 +6973,7 @@ fn nonrd_leaf_pick_and_encode(
         // DCT_DCT (:1727 — see the copy gate above).
         tx_type_map,
         skip_txfm: false,
+        skip_mode_second_mv: None,
         skippable: false,
         use_intrabc: false,
         inter_tx_size: [0; 16],

@@ -217,6 +217,7 @@ fn cfl_rd_pick_alpha_matches_c() {
             let ref_best_rd = if iter == 7 { 1 << 12 } else { i64::MAX };
 
             let env = UvRdEnv {
+                frame_edge: None,
                 sb_size: 12,
                 bsize,
                 mi_row,

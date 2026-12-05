@@ -206,6 +206,30 @@ impl MvSpeedFeatures {
             use_intrabc: true,
         }
     }
+
+    // The full-pel part of av1_set_speed_features_qindex_dependent applies
+    // to both GOOD and ALLINTRA key frames.
+    fn apply_qindex_search_method(&mut self, speed: i32, min_dimension: usize, base_qindex: i32) {
+        if speed > 2 {
+            return;
+        }
+        let speed = speed.clamp(0, 2) as usize;
+        if min_dimension < 720 {
+            let [clamp_threshold, nstep_threshold] = [[200, 70], [170, 50], [170, 40]][speed];
+            if base_qindex > clamp_threshold {
+                self.search_method = MvSearchMethod::ClampedDiamond;
+            } else if base_qindex > nstep_threshold {
+                self.search_method = MvSearchMethod::Nstep8Pt;
+            }
+        } else {
+            let [diamond_threshold, nstep_threshold] = [[255, 200], [255, -1], [200, -1]][speed];
+            if base_qindex > diamond_threshold {
+                self.search_method = MvSearchMethod::Diamond;
+            } else if base_qindex > nstep_threshold {
+                self.search_method = MvSearchMethod::Nstep8Pt;
+            }
+        }
+    }
 }
 
 /// The intra-still-relevant subset of libaom's `SPEED_FEATURES`, resolved for
@@ -665,9 +689,18 @@ pub struct SpeedFeatures {
 
 impl SpeedFeatures {
     /// Apply the GOOD key-frame settings for transform search, IntraBC and CDEF.
-    pub fn apply_good_key_frame_overrides(&mut self, speed: i32, min_dimension: usize) {
+    pub fn apply_good_key_frame_overrides(
+        &mut self,
+        speed: i32,
+        min_dimension: usize,
+        base_qindex: i32,
+    ) {
         self.use_chroma_trellis_rd_mult = false;
         self.prune_tx_type_using_stats = u8::from(speed >= 2 && min_dimension >= 480);
+        self.mv_sf.prune_intrabc_candidate_block_hash_search = false;
+        self.mv_sf.use_downsampled_sad = 2 * i32::from(min_dimension >= 720);
+        self.mv_sf
+            .apply_qindex_search_method(speed, min_dimension, base_qindex);
         if speed == 3 {
             self.prune_2d_txfm_mode = 3;
             self.use_rd_based_breakout_for_intra_tx_search = false;
@@ -1408,31 +1441,8 @@ impl SpeedFeatures {
     ) {
         let min_dim = width.min(height);
         let is_720p_or_larger = min_dim >= 720;
-        // `if (speed <= 2)` (speed_features.c:2986-3027): the full-pel search
-        // method by resolution + qindex band (`aggr = speed`). Top-level in
-        // the C function, so it applies to ALLINTRA; a KEY frame is never
-        // `is_stat_generation_stage`. Only the `mv_sf` column is carried (the
-        // `tpl_sf` column has no TPL stage on a single all-intra KEY).
-        if speed <= 2 {
-            let aggr = speed.clamp(0, 2) as usize;
-            if !is_720p_or_larger {
-                const MS_QINDEX_THRESH: [[i32; 2]; 3] = [[200, 70], [170, 50], [170, 40]];
-                if base_qindex > MS_QINDEX_THRESH[aggr][0] {
-                    self.mv_sf.search_method = MvSearchMethod::ClampedDiamond;
-                } else if base_qindex > MS_QINDEX_THRESH[aggr][1] {
-                    self.mv_sf.search_method = MvSearchMethod::Nstep8Pt;
-                }
-            } else {
-                const MAXQ: i32 = 255;
-                const MS_QINDEX_THRESH: [[i32; 2]; 3] = [[MAXQ, 200], [MAXQ, -1], [200, -1]];
-                if base_qindex > MS_QINDEX_THRESH[aggr][0] {
-                    self.mv_sf.search_method = MvSearchMethod::Diamond;
-                } else if base_qindex > MS_QINDEX_THRESH[aggr][1] {
-                    // motion_search_method[aggr][0] == NSTEP_8PT for every aggr.
-                    self.mv_sf.search_method = MvSearchMethod::Nstep8Pt;
-                }
-            }
-        }
+        self.mv_sf
+            .apply_qindex_search_method(speed, min_dim, base_qindex);
         if speed != 0 {
             return;
         }

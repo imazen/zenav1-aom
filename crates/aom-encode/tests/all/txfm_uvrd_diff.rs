@@ -258,6 +258,7 @@ fn txfm_uvrd_matches_c_walk() {
             let ref_best_rd = if iter == 7 { 1 << 10 } else { i64::MAX };
 
             let env = UvRdEnv {
+                frame_edge: None,
                 sb_size: 12,
                 bsize: sc.bsize,
                 mi_row: sc.mi_row,
@@ -486,6 +487,7 @@ fn txfm_uvrd_matches_c_walk_lossless_q0() {
             };
 
             let env = UvRdEnv {
+                frame_edge: None,
                 sb_size: 12,
                 bsize: sc.bsize,
                 mi_row: sc.mi_row,
@@ -789,6 +791,7 @@ fn txfm_rd_in_plane_uv_cfl_matches_c_walk() {
             );
 
             let env = UvRdEnv {
+                frame_edge: None,
                 sb_size: 12,
                 bsize: sc.bsize,
                 mi_row: sc.mi_row,

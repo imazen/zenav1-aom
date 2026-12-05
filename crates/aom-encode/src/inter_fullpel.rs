@@ -97,11 +97,17 @@ pub struct RefineSearch8pResult {
 ///   differential green. They are kept because they are what C does and what
 ///   its cost profile assumes, not because dropping them would diverge.
 ///
-/// `second_pred`/`mask` are not modelled (the compound arms of
-/// `get_mvpred_compound_sad`); this is the single-reference `ms_params->sdf`
-/// path.
 #[must_use]
 pub fn refining_search_8p(p: &RefineSearch8pParams, start_mv: (i32, i32)) -> RefineSearch8pResult {
+    refine_fullpel_8p(p, start_mv, None, 8)
+}
+
+pub(crate) fn refine_fullpel_8p(
+    p: &RefineSearch8pParams<'_>,
+    start_mv: (i32, i32),
+    second_pred: Option<&[u16]>,
+    bit_depth: u8,
+) -> RefineSearch8pResult {
     let n = (SEARCH_GRID_STRIDE_8P * SEARCH_GRID_STRIDE_8P) as usize;
     let mut visited = vec![0u8; n];
     let mut grid_center = SEARCH_GRID_CENTER_8P;
@@ -114,6 +120,17 @@ pub fn refining_search_8p(p: &RefineSearch8pParams, start_mv: (i32, i32)) -> Ref
     let sad_at = |mv: (i32, i32)| -> u32 {
         let off = (p.ref_origin as isize + mv.0 as isize * p.ref_stride as isize + mv.1 as isize)
             as usize;
+        if let Some(second_pred) = second_pred {
+            return aom_dsp::dist::highbd_sad_avg(
+                &p.src[p.src_off..],
+                p.src_stride,
+                &p.refb[off..],
+                p.ref_stride,
+                second_pred,
+                p.w,
+                p.h,
+            ) >> (bit_depth - 8);
+        }
         sad_wxh(
             p.src,
             p.src_off,

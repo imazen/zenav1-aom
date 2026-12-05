@@ -1,4 +1,4 @@
-//! TPL's source/reference block analysis for single-reference prediction.
+//! TPL's source and reference block analysis.
 
 use aom_dsp::entropy::partition::intra_avail;
 use aom_dsp::quant::{Dequants, Quants, av1_build_quantizer, set_q_index};
@@ -21,6 +21,7 @@ const BLOCK_PIXELS: usize = 16;
 const BLOCK_16X16: usize = 6;
 const TX_16X16: usize = 2;
 const DCT_DCT: usize = 0;
+const COMPOUND_REFERENCE_PAIRS: [[usize; 2]; 3] = [[0, 4], [0, 6], [3, 6]];
 
 /// Speed and quantization settings for one TPL analysis frame. The GOP
 /// planner supplies the analysis qindex and its two RD multipliers.
@@ -40,6 +41,7 @@ pub struct TplAnalysisConfig {
     sb_size: usize,
     enable_intra_edge_filter: bool,
     pub(crate) use_previous_group_reference: bool,
+    pub(crate) motion_cdfs: crate::inter_costs::MotionVectorCdfs,
 }
 
 impl TplAnalysisConfig {
@@ -76,6 +78,7 @@ impl TplAnalysisConfig {
             sb_size: if sb_128 { 15 } else { 12 },
             enable_intra_edge_filter,
             use_previous_group_reference: false,
+            motion_cdfs: Default::default(),
         }
     }
 }
@@ -119,8 +122,8 @@ impl Plane {
 
 /// Run the TPL block walk with source and TPL reconstruction for each named
 /// reference. The frame's reference-map indices are supplied by the GOP walk
-/// before it propagates dependencies. This path searches one reference per
-/// predictor, as GOOD speeds 2 and 3 do.
+/// before it propagates dependencies. GOOD speeds 0 and 1 also search the
+/// compound reference pairs used by TPL.
 pub fn analyze_single_reference_frame(
     source: &RefFrame,
     references: [Option<(&RefFrame, &RefFrame)>; INTER_REFS_PER_FRAME],
@@ -154,6 +157,11 @@ pub fn analyze_single_reference_frame(
         reference.map(|(src, _)| {
             InterPartitionModel::new(src, config.speed, config.allow_high_precision_mv)
         })
+    });
+    let motion_costs = config.motion_cdfs.costs(if config.allow_high_precision_mv {
+        crate::intrabc_search::MV_SUBPEL_HIGH
+    } else {
+        crate::intrabc_search::MV_SUBPEL_LOW
     });
     let mut quant = Quants::zeroed();
     let mut dequant = Dequants::zeroed();
@@ -194,8 +202,15 @@ pub fn analyze_single_reference_frame(
                 let (Some((src_ref, rec_ref)), Some(model)) = (reference, &models[index]) else {
                     continue;
                 };
-                let mv =
-                    search_reference(model, &planes[0], (y, x), (&stats, stride), index, config);
+                let mv = search_reference(
+                    model,
+                    &planes[0],
+                    (y, x),
+                    (&stats, stride),
+                    index,
+                    &motion_costs,
+                    config,
+                );
                 cell.mv[index] = Mv::new(mv.0 as i16, mv.1 as i16);
                 work.inter(src_ref, 0, (y, x), (0, 0), mv, config.bit_depth);
                 let cost = work.satd(&planes[0], (y, x));
@@ -207,16 +222,100 @@ pub fn analyze_single_reference_frame(
                     selected = Some((index, mv));
                 }
             }
+            let mut compound = None;
+            if config.speed < 2 {
+                for indices @ [first, second] in COMPOUND_REFERENCE_PAIRS {
+                    let (Some((src0, rec0)), Some((src1, rec1))) =
+                        (references[first], references[second])
+                    else {
+                        continue;
+                    };
+                    if config.use_previous_group_reference
+                        && (std::ptr::eq(src0, rec0) || std::ptr::eq(src1, rec1))
+                    {
+                        continue;
+                    }
+                    let initial = indices.map(|index| {
+                        let mv = cell.mv[index];
+                        (i32::from(mv.row), i32::from(mv.col))
+                    });
+                    let pair = [src0, src1];
+                    let Some(vectors) = crate::inter_me::refine_compound_vectors(
+                        initial,
+                        true,
+                        0,
+                        |side, vectors| {
+                            let other = 1 - side;
+                            work.inter(
+                                pair[other],
+                                0,
+                                (y, x),
+                                (0, 0),
+                                vectors[other],
+                                config.bit_depth,
+                            );
+                            Some(models[indices[side]].as_ref()?.tpl_compound_mv(
+                                &planes[0].source,
+                                planes[0].stride,
+                                (y, x),
+                                vectors[side],
+                                initial[side],
+                                &motion_costs,
+                                config,
+                                &work.pred,
+                            ))
+                        },
+                    ) else {
+                        continue;
+                    };
+                    work.compound(pair, 0, (y, x), (0, 0), vectors, config.bit_depth);
+                    let cost = work.satd(&planes[0], (y, x));
+                    if cost < inter_cost {
+                        inter_cost = cost;
+                        compound = Some((indices, vectors));
+                    }
+                }
+            }
             cell.intra_cost = intra_cost.max(1);
             cell.inter_cost = inter_cost.min(cell.intra_cost);
             let mut source_rd = TplBlockCost::default();
             let mut recon_rd = TplBlockCost::default();
+            let mut mixed_rd = [TplBlockCost::default(), TplBlockCost::default()];
             for (plane, pixels) in planes.iter_mut().enumerate().take(num_planes) {
                 let (sx, sy) = if plane == 0 { (0, 0) } else { (ss_x, ss_y) };
                 let pos = (y >> sy, x >> sx);
                 let size = (BLOCK_PIXELS >> sx, BLOCK_PIXELS >> sy);
                 let tx_size = tpl_tx_size(size);
-                if let Some((index, mv)) = selected.filter(|_| inter_cost < intra_cost) {
+                if let Some((indices, vectors)) = compound.filter(|_| inter_cost < intra_cost) {
+                    let [(src0, rec0), (src1, rec1)] =
+                        indices.map(|index| references[index].expect("selected reference"));
+                    for (side, index) in indices.into_iter().enumerate() {
+                        cell.ref_frame_index[side] = index as i8;
+                        let (row, col) = vectors[side];
+                        cell.mv[index] = Mv::new(row as i16, col as i16);
+                    }
+                    work.compound(
+                        [src0, src1],
+                        plane,
+                        pos,
+                        (sx, sy),
+                        vectors,
+                        config.bit_depth,
+                    );
+                    source_rd.add(work.transform(pixels, pos, tx_size, &qp, false));
+                    for (cost, pair) in mixed_rd.iter_mut().zip([[rec0, src1], [src0, rec1]]) {
+                        work.compound(pair, plane, pos, (sx, sy), vectors, config.bit_depth);
+                        cost.add(work.transform(pixels, pos, tx_size, &qp, false));
+                    }
+                    work.compound(
+                        [rec0, rec1],
+                        plane,
+                        pos,
+                        (sx, sy),
+                        vectors,
+                        config.bit_depth,
+                    );
+                } else if let Some((index, mv)) = selected.filter(|_| inter_cost < intra_cost) {
                     let (src_ref, rec_ref) = references[index].expect("selected reference");
                     cell.ref_frame_index[0] = index as i8;
                     work.inter(src_ref, plane, pos, (sx, sy), mv, config.bit_depth);
@@ -246,6 +345,13 @@ pub fn analyze_single_reference_frame(
             cell.recrf_dist = (recon_rd.dist << TPL_DEP_COST_SCALE_LOG2).max(cell.srcrf_dist);
             cell.recrf_sse = recon_rd.sse << TPL_DEP_COST_SCALE_LOG2;
             cell.recrf_rate = recon_rd.rate.max(cell.srcrf_rate);
+            if cell.ref_frame_index[1] >= 0 {
+                cell.cmp_recrf_dist = mixed_rd.map(|rd| {
+                    (rd.dist << TPL_DEP_COST_SCALE_LOG2).clamp(cell.srcrf_dist, cell.recrf_dist)
+                });
+                cell.cmp_recrf_rate =
+                    mixed_rd.map(|rd| rd.rate.clamp(cell.srcrf_rate, cell.recrf_rate));
+            }
             stats[row * stride + col] = cell;
         }
     }
@@ -286,6 +392,7 @@ fn search_reference(
     (y, x): (usize, usize),
     (stats, stride): (&[TplDepStats], usize),
     reference: usize,
+    motion_costs: &crate::intrabc_search::DvCosts,
     config: &TplAnalysisConfig,
 ) -> (i32, i32) {
     let (row, col) = (y / BLOCK_PIXELS, x / BLOCK_PIXELS);
@@ -331,6 +438,7 @@ fn search_reference(
                 luma.stride,
                 (y, x),
                 (i32::from(center.row), i32::from(center.col)),
+                motion_costs,
                 config,
             )
         })
@@ -495,6 +603,63 @@ impl TplBlockScratch {
             bit_depth,
             &mut self.pred,
             w,
+        );
+    }
+
+    fn compound(
+        &mut self,
+        refs: [&RefFrame; 2],
+        plane: usize,
+        (y, x): (usize, usize),
+        (sx, sy): (usize, usize),
+        vectors: [(i32, i32); 2],
+        bit_depth: u8,
+    ) {
+        use aom_dsp::inter::{
+            CompoundRefPlane, build_compound_inter_predictor, compound::DistWtdWeights,
+            scale::ScaleFactors,
+        };
+
+        let width = refs[0].width as i32;
+        let height = refs[0].height as i32;
+        let scale = ScaleFactors::for_frame(width, height, width, height);
+        let pair = std::array::from_fn(|side| {
+            let r = refs[side];
+            let (plane, stride, w, h) = match plane {
+                0 => (&r.y, r.stride, r.width, r.height),
+                1 => (&r.u, r.stride_uv, r.width_uv, r.height_uv),
+                _ => (&r.v, r.stride_uv, r.width_uv, r.height_uv),
+            };
+            CompoundRefPlane {
+                plane,
+                stride,
+                w,
+                h,
+                sf: &scale,
+                mv: vectors[side],
+                raw_mv: vectors[side],
+            }
+        });
+        let (w, h) = (BLOCK_PIXELS >> sx, BLOCK_PIXELS >> sy);
+        build_compound_inter_predictor(
+            pair,
+            &mut self.pred,
+            0,
+            w,
+            x,
+            y,
+            w,
+            h,
+            sx,
+            sy,
+            0,
+            0,
+            u32::from(bit_depth),
+            DistWtdWeights {
+                fwd_offset: 0,
+                bck_offset: 0,
+                use_dist_wtd_comp_avg: false,
+            },
         );
     }
 

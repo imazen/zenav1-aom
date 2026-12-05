@@ -200,7 +200,8 @@ fn c_try_no_split(
 
     let inp = InterLeafInputs {
         do_border_pad: false,
-        is_lf_update: false,
+        update_type: aom_encode::rd::FrameUpdateType::Kf,
+        tx_type_probs: None,
         use_chroma_trellis_rd_mult: true,
         // speed-0 DEFAULT_EVAL: pixel-domain distortion, no predict-dc, PRUNE_1,
         // no skip_tx_search, no stats prune.
@@ -564,7 +565,8 @@ fn pick_recursive_tx_size_type_matches_c_recursion() {
             // ---- Port side ----
             let env = VarTxEnv {
                 pixels_to_frame_edge: None,
-                is_lf_update: false,
+                update_type: aom_encode::rd::FrameUpdateType::Kf,
+                tx_type_probs: None,
                 use_transform_domain_distortion: 0,
                 tx_domain_dist_threshold: u32::MAX,
                 predict_dc_level: 0,

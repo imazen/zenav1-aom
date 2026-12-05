@@ -14,24 +14,32 @@ use crate::ref_gop::{
     FrameType, FrameUpdateType, RefFrameMapPair, RefbufState, get_ref_frames,
     get_refresh_frame_flags, refresh_ref_frame_map,
 };
-use crate::temporal_filter::{TF_BLOCK_DIM, filter_with_next_frame};
+use crate::temporal_filter::{MAX_KEYFRAME_FUTURE, TF_BLOCK_DIM, filter_keyframe};
 use crate::tpl_model::{
     INTER_REFS_PER_FRAME, TplAnalysisConfig, TplDepStats, TplParams, analyze_single_reference_frame,
 };
 
-use super::{LowDelayGoodEncoder, REFERENCE_PRIORITY, REFERENCE_SLOTS};
+use super::{
+    FramePlan, LowDelayGoodEncoder, REFERENCE_PRIORITY, REFERENCE_SLOTS, limit_good_references,
+};
+
+mod hierarchy;
+use hierarchy::AltRefLookahead;
+mod filter;
 
 const GROUP_LENGTH: i32 = 2;
 
-/// A one-pass GOOD encoder with one queued frame and two-frame GOPs. Input is
-/// displayed in submission order. Uses single-tile, fixed-quality encoding
-/// with TPL at speeds 1 through 3.
+/// A one-pass, single-tile GOOD encoder with fixed-quality encoding and TPL
+/// at speeds 1 through 3. Input is displayed in submission order. The default
+/// two-frame GOPs queue one frame. Use [`Self::set_alt_ref_gop`] to configure
+/// larger groups with hidden alternate references.
 pub struct LookaheadGoodEncoder {
     encoder: LowDelayGoodEncoder,
     pending: Option<RefFrame>,
     group: Option<TplGroup>,
     previous_group_reference: Option<(RefFrame, RefFrame)>,
     filter_keyframe: bool,
+    alt_ref: Option<AltRefLookahead>,
     flushed: bool,
 }
 
@@ -63,6 +71,7 @@ impl LookaheadGoodEncoder {
             group: None,
             previous_group_reference: None,
             filter_keyframe: false,
+            alt_ref: None,
             flushed: false,
         })
     }
@@ -91,7 +100,7 @@ impl LookaheadGoodEncoder {
         self.encoder.set_global_motion(enabled)
     }
 
-    /// Enable the key-frame temporal filter with the next source frame.
+    /// Enable the key-frame temporal filter using the queued future frames.
     /// Call before submitting input.
     pub fn set_keyframe_temporal_filter(&mut self, enabled: bool) -> Result<(), At<KeyFrameError>> {
         self.check_tool_change()?;
@@ -99,8 +108,43 @@ impl LookaheadGoodEncoder {
         Ok(())
     }
 
+    /// Use a fixed golden-frame interval and up to `max_layers` layers of
+    /// alternate references. Call before submitting input. The interval is
+    /// 4–32 displayed frames and the number of layers is 1–5. The encoder
+    /// buffers a complete group before emitting its temporal units.
+    pub fn set_alt_ref_gop(
+        &mut self,
+        interval: u8,
+        max_layers: u8,
+    ) -> Result<(), At<KeyFrameError>> {
+        self.check_tool_change()?;
+        self.alt_ref = Some(AltRefLookahead::new(interval, max_layers)?);
+        Ok(())
+    }
+
+    /// Apply the GOOD temporal filter to alternate references. The default
+    /// libaom filter uses up to seven frames before its content adjustments.
+    /// Configure the alternate-reference GOP first, then set its source queue
+    /// length to at least the GOP interval plus one and at most 48 frames.
+    /// Call before submitting input.
+    pub fn set_alt_ref_temporal_filter(
+        &mut self,
+        lag_in_frames: u8,
+    ) -> Result<(), At<KeyFrameError>> {
+        self.check_tool_change()?;
+        let alt_ref = self.alt_ref.as_mut().ok_or_else(|| {
+            at!(KeyFrameError::Unsupported(
+                "configure an alternate-reference GOP before its temporal filter"
+            ))
+        })?;
+        alt_ref.enable_temporal_filter(lag_in_frames)
+    }
+
     fn check_tool_change(&self) -> Result<(), At<KeyFrameError>> {
-        if self.pending.is_some() || self.flushed {
+        if self.pending.is_some()
+            || self.flushed
+            || self.alt_ref.as_ref().is_some_and(AltRefLookahead::started)
+        {
             return Err(at!(KeyFrameError::Unsupported(
                 "frame tools are fixed after the first frame"
             )));
@@ -114,9 +158,17 @@ impl LookaheadGoodEncoder {
         let (w, h) = (cfg.width as u64, cfg.height as u64);
         let padded_pixels = w.next_multiple_of(16) * h.next_multiple_of(16);
         let grid = (w.div_ceil(128) * 8) * (h.div_ceil(128) * 8);
-        let filter_bytes = if self.filter_keyframe {
+        let filter_bytes = if self.filter_keyframe
+            || self.alt_ref.as_ref().is_some_and(AltRefLookahead::filters)
+        {
             let block = TF_BLOCK_DIM as u64;
-            2 * w.next_multiple_of(block) * h.next_multiple_of(block) * 6 + 3 * block * block * 8
+            let neighbors = self
+                .alt_ref
+                .as_ref()
+                .map_or(1, |alt_ref| alt_ref.key_filter_neighbors());
+            2 * w.next_multiple_of(block) * h.next_multiple_of(block) * 6
+                + 3 * block * block * 8
+                + neighbors as u64 * InterPartitionModel::allocation_bytes(w, h)
         } else {
             0
         };
@@ -126,21 +178,28 @@ impl LookaheadGoodEncoder {
                 + u64::from(INTER_REFS_PER_FRAME as u32)
                     * InterPartitionModel::allocation_bytes(w, h)
                 + GROUP_LENGTH as u64 * grid * size_of::<TplDepStats>() as u64
-                + filter_bytes,
+                + filter_bytes
+                + self.alt_ref.as_ref().map_or(0, |alt_ref| {
+                    alt_ref.allocation_bytes(w, h, padded_pixels, grid)
+                }),
         }
     }
 
-    /// Queue a source frame and emit the previous frame's temporal unit when
-    /// available. An error leaves the pending picture and reference state intact.
+    /// Queue a source frame and return the next temporal unit when available.
+    /// An error leaves the pending pictures and reference state intact.
     pub fn encode(
         &mut self,
         planes: KeyFramePlanes<'_>,
         opts: &EncodeConfig<'_>,
     ) -> Result<Option<Vec<u8>>, At<KeyFrameError>> {
+        let queued = self
+            .alt_ref
+            .as_ref()
+            .map_or(i32::from(self.pending.is_some()), AltRefLookahead::queued);
         let order = self
             .encoder
             .next_display_order
-            .checked_add(i32::from(self.pending.is_some()))
+            .checked_add(queued)
             .ok_or_else(|| at!(KeyFrameError::Unsupported("video order limit")))?;
         if self.flushed || self.encoder.frame_limit.is_some_and(|limit| order >= limit) {
             return Err(at!(KeyFrameError::Unsupported("video frame limit reached")));
@@ -174,21 +233,33 @@ impl LookaheadGoodEncoder {
             ch,
             order,
         );
+        if let Some(alt_ref) = self.alt_ref.as_mut() {
+            return alt_ref.encode(&mut self.encoder, source, self.filter_keyframe, opts);
+        }
         let unit = self.encode_pending(Some(&source), opts)?;
         self.pending = Some(source);
         Ok(unit)
     }
 
-    /// Finish the stream and return its pending temporal unit, if any.
+    /// Finish the stream and return the next pending temporal unit.
+    /// Call until this returns `None` to drain a stream with alternate references.
     pub fn finish(
         &mut self,
         opts: &EncodeConfig<'_>,
     ) -> Result<Option<Vec<u8>>, At<KeyFrameError>> {
+        let peak_memory = self.estimate().peak_memory_bytes;
+        if let Some(alt_ref) = &mut self.alt_ref {
+            opts.check_alloc_budget(peak_memory)
+                .map_err(|error| at!(error))?;
+            let result = alt_ref.finish(&mut self.encoder, self.filter_keyframe, opts)?;
+            self.flushed = true;
+            return Ok(result);
+        }
         if self.pending.is_none() {
             self.flushed = true;
             return Ok(None);
         }
-        opts.check_alloc_budget(self.estimate().peak_memory_bytes)
+        opts.check_alloc_budget(peak_memory)
             .map_err(|error| at!(error))?;
         let original_limit = self.encoder.frame_limit;
         self.encoder.frame_limit = self.encoder.next_display_order.checked_add(1);
@@ -218,9 +289,9 @@ impl LookaheadGoodEncoder {
             && let Some(next) = next
         {
             Some(
-                filter_with_next_frame(
+                filter_keyframe(
                     pending,
-                    next,
+                    &[next],
                     &self.encoder.cfg,
                     base_qindex_lowdelay_p_from_cq(self.encoder.cfg.cq_level),
                     opts.stop,
@@ -231,11 +302,44 @@ impl LookaheadGoodEncoder {
             None
         };
         let new_group = if index == 0 {
+            let first_update = if pending.order_hint == 0 {
+                FrameUpdateType::Kf
+            } else {
+                FrameUpdateType::Gf
+            };
+            let first = filtered.as_ref().map_or(pending, |(picture, _)| picture);
+            let mut sources: smallvec::SmallVec<[(FramePlan, &RefFrame); 2]> =
+                smallvec::smallvec![(
+                    FramePlan {
+                        display_order: pending.order_hint,
+                        update: first_update,
+                        layer_depth: 0,
+                        pyramid_level: 1,
+                        showable: true,
+                        boost_index: None,
+                        arnr_enabled: false,
+                    },
+                    first,
+                )];
+            if let Some(source) = next {
+                sources.push((
+                    FramePlan {
+                        display_order: source.order_hint,
+                        update: FrameUpdateType::Lf,
+                        layer_depth: 1,
+                        pyramid_level: 1,
+                        showable: true,
+                        boost_index: None,
+                        arnr_enabled: false,
+                    },
+                    source,
+                ));
+            }
             Some(Self::analyze_group(
                 &self.encoder,
-                filtered.as_ref().map_or(pending, |(picture, _)| picture),
-                next,
+                &sources,
                 self.previous_group_reference.as_ref(),
+                None,
                 opts.stop,
             )?)
         } else {
@@ -252,6 +356,7 @@ impl LookaheadGoodEncoder {
             opts,
             tpl,
             coding_source.map(|_| pending.y.as_slice()),
+            None,
         )?;
         if index == 0 {
             self.group = new_group;
@@ -263,47 +368,69 @@ impl LookaheadGoodEncoder {
 
     fn analyze_group(
         encoder: &LowDelayGoodEncoder,
-        first: &RefFrame,
-        next: Option<&RefFrame>,
+        sources: &[(FramePlan, &RefFrame)],
         previous_group_reference: Option<&(RefFrame, RefFrame)>,
+        first_pass: Option<(i32, bool)>,
         stop: Option<&dyn enough::Stop>,
     ) -> Result<TplGroup, At<KeyFrameError>> {
         let mut tpl = TplParams::default();
         tpl.set_tpl_stats_block_size();
-        let key_group = first.order_hint == 0;
-        let update = if key_group {
-            rd::FrameUpdateType::Kf
-        } else {
-            rd::FrameUpdateType::Gf
-        };
+        let first = sources[0].0;
+        let key_group = first.update == FrameUpdateType::Kf;
         let cfg = &encoder.cfg;
         // init_gop_frames_for_tpl gets pframe_qindex from the leaf. A
         // one-frame final group retains the initial value of zero.
-        let qindex = if next.is_some() {
+        let qindex = if sources
+            .iter()
+            .any(|(plan, _)| plan.update == FrameUpdateType::Lf)
+        {
             base_qindex_lowdelay_p_from_cq(cfg.cq_level)
         } else {
             0
         };
-        let rdmult = rd::av1_compute_rd_mult_based_on_qindex(
+        let base_rdmult = rd::av1_compute_rd_mult_based_on_qindex(
             cfg.bit_depth,
-            update,
+            first.rd_update(),
             qindex,
             TuneMetric::Psnr,
             EncMode::Good,
         );
+        let rdmult = first_pass.map_or(base_rdmult, |(boost, _)| {
+            rd::av1_compute_rd_mult(
+                qindex,
+                cfg.bit_depth,
+                first.rd_update(),
+                i32::from(first.layer_depth.min(6)),
+                (boost / 100).min(15),
+                if sources.len() == 1 && key_group {
+                    rd::FrameType::Key
+                } else {
+                    rd::FrameType::NonKey
+                },
+                false,
+                true,
+                TuneMetric::Psnr,
+                EncMode::Good,
+            )
+        });
         let mut cfg = TplAnalysisConfig::good(
             (cfg.width, cfg.height),
             cfg.bit_depth,
             cfg.cpu_used,
             qindex,
-            (rdmult, rdmult / 6),
+            (rdmult, base_rdmult / 6),
             (true, cfg.sb_size_128, cfg.tools.enable_intra_edge_filter),
-            false,
+            first_pass.is_some_and(|(_, graphics)| graphics),
         );
         // The first lookahead pass runs before the size-dependent speed-1
         // feature updates that switch this search to diamond on HD input.
         if key_group && encoder.cfg.cpu_used == 1 {
             cfg.search_method = SiteCfg::Nstep8Pt;
+        }
+        // Later first-pass-backed groups price TPL motion using the most
+        // recently encoded frame's entropy context.
+        if !key_group && first_pass.is_some() {
+            cfg.motion_cdfs = encoder.last_motion_cdfs;
         }
         let mut pairs = encoder.reference_map_pairs();
         let previous_group_reference = previous_group_reference.filter(|(source, _)| {
@@ -313,10 +440,9 @@ impl LookaheadGoodEncoder {
         });
         cfg.use_previous_group_reference = previous_group_reference.is_some();
         let mut mapped = std::array::from_fn::<_, REFERENCE_SLOTS, _>(|i| -(i as i32) - 1);
-        let mut analyzed = Vec::with_capacity(GROUP_LENGTH as usize);
-        let sources = [Some(first), next];
-        for (index, source) in sources.into_iter().flatten().enumerate() {
-            let order = source.order_hint;
+        let mut analyzed = Vec::with_capacity(sources.len());
+        for (index, &(plan, source)) in sources.iter().enumerate() {
+            let order = plan.display_order;
             let mut inputs = [None; INTER_REFS_PER_FRAME];
             let mut ref_map_index = [-1; 8];
             let frame_type = if order == 0 {
@@ -324,13 +450,14 @@ impl LookaheadGoodEncoder {
             } else {
                 FrameType::Inter
             };
-            let update = if order == 0 {
-                FrameUpdateType::Kf
-            } else if index == 0 {
-                FrameUpdateType::Gf
-            } else {
-                FrameUpdateType::Lf
-            };
+            if matches!(
+                plan.update,
+                FrameUpdateType::Overlay | FrameUpdateType::IntnlOverlay
+            ) {
+                analyzed.push(None);
+                tpl.frames.push(Default::default());
+                continue;
+            }
             if frame_type == FrameType::Inter {
                 let selected = get_ref_frames(&pairs, order, None);
                 let mut used = 0u8;
@@ -343,8 +470,10 @@ impl LookaheadGoodEncoder {
                     ref_map_index[name] = reference;
                     if reference >= 0 {
                         inputs[name] = Some((
-                            sources[reference as usize].expect("prior input"),
-                            &analyzed[reference as usize],
+                            sources[reference as usize].1,
+                            analyzed[reference as usize]
+                                .as_ref()
+                                .expect("coded reference"),
                         ));
                     } else if let Some(picture) = encoder.map[slot].as_ref() {
                         inputs[name] = Some(
@@ -357,6 +486,17 @@ impl LookaheadGoodEncoder {
                     }
                     used |= 1 << slot;
                 }
+                if first_pass.is_some() && cfg.speed >= 2 {
+                    let order_at = |name: usize| pairs[selected[name] as usize].disp_order;
+                    limit_good_references(&mut inputs, cfg.speed, order.abs_diff(order_at(1)));
+                    if !matches!(plan.update, FrameUpdateType::Arf | FrameUpdateType::Gf) {
+                        for (reference, anchor) in [(1, 3), (2, 3), (4, 0), (5, 0)] {
+                            if order_at(reference) < order_at(anchor) {
+                                inputs[reference] = None;
+                            }
+                        }
+                    }
+                }
             }
             let (mut frame, recon) = analyze_single_reference_frame(source, inputs, &cfg, stop)
                 .map_err(|reason| at!(KeyFrameError::Cancelled(reason)))?;
@@ -366,7 +506,7 @@ impl LookaheadGoodEncoder {
                 RefbufState::Update,
                 frame_type,
                 false,
-                update,
+                plan.update,
                 &[-1; REFERENCE_SLOTS],
                 true,
                 order,
@@ -379,20 +519,26 @@ impl LookaheadGoodEncoder {
             })?;
             if let Some(slot) = refresh_ref_frame_map(flags) {
                 pairs[slot] = RefFrameMapPair {
-                    pyr_level: 1,
+                    pyr_level: i32::from(plan.pyramid_level),
                     disp_order: order,
                 };
                 mapped[slot] = index as i32;
             }
-            analyzed.push(recon);
+            analyzed.push(Some(recon));
             tpl.frames.push(frame);
         }
         for i in (1..tpl.frames.len()).rev() {
             let frame = &tpl.frames[i];
-            tpl.mc_flow_synthesizer(i, frame.mi_rows, frame.mi_cols);
+            if frame.is_valid {
+                tpl.mc_flow_synthesizer(i, frame.mi_rows, frame.mi_cols);
+            }
         }
         tpl.ready = true;
-        let last_recon = analyzed.pop().expect("the current group contains a frame");
+        let last_recon = analyzed
+            .into_iter()
+            .flatten()
+            .max_by_key(|picture| picture.order_hint)
+            .expect("the current group contains a frame");
         Ok(TplGroup {
             stats: tpl,
             last_recon,

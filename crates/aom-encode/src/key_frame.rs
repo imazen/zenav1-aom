@@ -3504,7 +3504,7 @@ fn encode_key_frame_impl(
             1
         };
     } else {
-        sf.apply_good_key_frame_overrides(speed, enc_w.min(h));
+        sf.apply_good_key_frame_overrides(speed, enc_w.min(h), qindex);
     }
 
     // ---- delta-q (`setup_delta_q`, encodeframe.c:316-375) -----------------
@@ -3659,7 +3659,7 @@ fn encode_key_frame_impl(
 
     let mut env = SbEncodeEnv {
         ref_frame: None,
-        do_border_pad: false,
+        do_border_pad: keep_reference && cfg.usage == 0 && quality.sharpness != 3,
         sb_size: sb_block,
         mi_rows,
         mi_cols,
@@ -3835,7 +3835,6 @@ fn encode_key_frame_impl(
             // KB-15 root-3 class: `error_per_bit` is recomputed per block from
             // `x->rdmult`, not taken from the frame-init value.
             error_per_bit: (rdmult >> 6).max(1),
-            sad_per_bit: crate::rd::av1_set_sad_per_bit(qindex, bd),
             mv_step_param: init_search_range(enc_w.max(h) as i32),
             mv_sf: sf.mv_sf,
         }),
@@ -4174,6 +4173,8 @@ fn encode_key_frame_impl(
     // and the pack then writes — which is why both are set here off this port's
     // own winner trees rather than guessed before the walk.
     p.allow_intrabc = search_allow_intrabc && trees.iter().any(SbTree::any_intrabc);
+    // The delta-q header omits the delta-loop-filter flag on IntraBC frames.
+    p.delta_q.allow_intrabc = p.allow_intrabc;
     // `uncompressed_header` SKIPS loop_filter_params, cdef_params and
     // lr_params entirely when `allow_intrabc` is set (`write_uncompressed_header`
     // gates all three; the DECODER skips them the same way). The three sub-header

@@ -17,7 +17,7 @@
 //! tx-type cost, and the trellis rd-mult (16 vs intra's 17,
 //! `plane_rd_mult[is_inter=1][luma]`, encodetxb.h:270).
 
-use crate::rd::rdcost;
+use crate::rd::{FrameUpdateType, rdcost};
 use crate::tx_search::{
     AV1_EXT_TX_USED_FLAG, DCT_ADST_TX_MASK, TX_SIZE_2D_TBL, av1_pixel_diff_dist,
     dist_block_px_domain,
@@ -196,8 +196,8 @@ pub fn get_tx_mask_inter(
 pub struct InterLeafInputs<'a> {
     /// Pad the residual beyond the frame edge for this transform.
     pub do_border_pad: bool,
-    /// Use the LF_UPDATE transform probabilities for GOOD inter frames.
-    pub is_lf_update: bool,
+    /// GOP role that supplies frame transform-type probabilities.
+    pub update_type: FrameUpdateType,
     /// Use the reduced chroma trellis RD multiplier (ALLINTRA and IntraBC).
     pub use_chroma_trellis_rd_mult: bool,
     pub residual: &'a [i16],
@@ -248,6 +248,8 @@ pub struct InterLeafInputs<'a> {
     pub prune_2d_txfm_mode: i32,
     pub skip_tx_search: bool,
     pub prune_tx_type_using_stats: u8,
+    /// Adapted transform-type probabilities for this frame's role and size.
+    pub tx_type_probs: Option<&'a [i32; 16]>,
     /// `tx_sf.tx_type_search.prune_tx_type_est_rd` (allintra speed 4/5): the
     /// est-rd tx-type prune (`prune_txk_type` / `_separ`, tx_search.c:1911-1928)
     /// REPLACES the 2D-NN prune when more than 2 types are allowed. KB-41 root #16.
@@ -468,29 +470,13 @@ pub fn search_tx_type_inter(
         && inp.forced_uv_tx_type.is_none()
         && inp.prune_tx_type_using_stats != 0
     {
-        let probs = if inp.is_lf_update {
-            &crate::tx_search::DEFAULT_TX_TYPE_PROBS_LF[tx_size]
-        } else {
-            &crate::tx_search::DEFAULT_TX_TYPE_PROBS_KF[tx_size]
-        };
+        let probs = inp.tx_type_probs.unwrap_or_else(|| {
+            &crate::tx_type_probs::default_tx_type_probs(inp.update_type)[tx_size]
+        });
         let thresh = crate::tx_search::TX_TYPE_STATS_THRESH
-            [(inp.prune_tx_type_using_stats - 1) as usize][usize::from(inp.is_lf_update)];
-        let mut prune: u16 = 0;
-        let mut max_prob: i32 = -1;
-        let mut max_idx: usize = 0;
-        for i in 0..TX_TYPES {
-            if probs[i] > max_prob && (allowed_tx_mask & (1 << i)) != 0 {
-                max_prob = probs[i];
-                max_idx = i;
-            }
-            if probs[i] < thresh {
-                prune |= 1 << i;
-            }
-        }
-        if (prune >> max_idx) & 1 != 0 {
-            prune &= !(1 << max_idx);
-        }
-        allowed_tx_mask &= !prune;
+            [(inp.prune_tx_type_using_stats - 1) as usize][inp.update_type as usize];
+        allowed_tx_mask =
+            crate::tx_search::prune_tx_mask_using_stats(allowed_tx_mask, probs, thresh);
     }
     // `prune_tx_2D` (tx_search.c:1931-1936): the multi-type inter arm, when the
     // set has more than `allowed_tx_count` (1 at PRUNE_4+, else 5) candidates —
@@ -1003,8 +989,10 @@ pub struct VarTxLeaf {
 pub struct VarTxEnv<'a> {
     /// Visible pixels to the right and bottom of the block when border padding is enabled.
     pub pixels_to_frame_edge: Option<(usize, usize)>,
-    /// Use the LF_UPDATE transform probabilities for GOOD inter frames.
-    pub is_lf_update: bool,
+    /// GOP role that supplies frame transform-type probabilities.
+    pub update_type: FrameUpdateType,
+    /// Adapted transform-type probabilities indexed by transform size.
+    pub tx_type_probs: Option<&'a [[i32; 16]; 19]>,
     pub bsize: usize,
     /// Block extent in 4x4 tx units, clipped to the frame edge (`max_block_*`).
     pub max_blocks_wide: usize,
@@ -1171,14 +1159,13 @@ fn try_tx_block_no_split(
 ) -> (RdStats, NoSplit) {
     let txw = TXS_W[tx_size];
     let txh = TXS_H[tx_size];
-    let txwu = TX_SIZE_WIDE_UNIT[tx_size];
-    let txhu = TX_SIZE_HIGH_UNIT[tx_size];
 
-    // Frame/block-visible txb extent (interior => full txb).
-    let visible_cols = (env.max_blocks_wide.saturating_sub(blk_col)).min(txwu) * 4;
-    let visible_rows = (env.max_blocks_high.saturating_sub(blk_row)).min(txhu) * 4;
-    let visible_cols = visible_cols.min(txw);
-    let visible_rows = visible_rows.min(txh);
+    // Use the cropped pixel extent for a padded transform at the frame edge.
+    let (visible_width, visible_height) = env
+        .pixels_to_frame_edge
+        .unwrap_or((env.max_blocks_wide * 4, env.max_blocks_high * 4));
+    let visible_cols = txw.min(visible_width.saturating_sub(blk_col * 4));
+    let visible_rows = txh.min(visible_height.saturating_sub(blk_row * 4));
 
     let residual = extract_i16(
         env.residual,
@@ -1213,8 +1200,9 @@ fn try_tx_block_no_split(
         0
     };
     let leaf_inputs = InterLeafInputs {
-        do_border_pad: false,
-        is_lf_update: env.is_lf_update,
+        do_border_pad: env.pixels_to_frame_edge.is_some(),
+        update_type: env.update_type,
+        tx_type_probs: env.tx_type_probs.map(|probs| &probs[tx_size]),
         use_chroma_trellis_rd_mult: true,
         // Luma var-tx leaf: the multi-type inter arm (chroma pins a type instead).
         forced_uv_tx_type: None,
@@ -1660,6 +1648,7 @@ fn try_tx_block_split(
                 tx_left,
                 child_prev,
                 child_ref,
+                None,
             );
             if !child_valid {
                 return (RdStats::invalid(), false, leaves, i64::MAX);
@@ -1694,6 +1683,7 @@ fn select_tx_block(
     tx_left: &mut [u8],
     prev_level_rd: i64,
     ref_best_rd: i64,
+    no_split_history: Option<&mut [i64]>,
 ) -> (RdStats, bool, Vec<VarTxLeaf>) {
     let rd_stats_init = RdStats::init();
     if ref_best_rd < 0 {
@@ -1725,7 +1715,16 @@ fn select_tx_block(
             ref_best_rd,
         );
         no_split_rd = ns.rd;
-        // prune_inter_tx_split_rd_eval_lvl == 0 (+ intrabc hard-skip): no push.
+        if let Some(history) = no_split_history
+            && no_split_rd != i64::MAX
+        {
+            let last = history.len() - 1;
+            if let Some(index) = history.iter().position(|&rd| no_split_rd < rd) {
+                history.copy_within(index..last, index + 1);
+                history[index] = no_split_rd;
+            }
+            try_split &= no_split_rd <= history[last];
+        }
         let level = env.adaptive_txb_search_level;
         if level > 0 {
             if no_split_rd != i64::MAX && (no_split_rd - (no_split_rd >> (1 + level))) > ref_best_rd
@@ -1825,7 +1824,11 @@ fn select_tx_block(
 /// `select_tx_size_and_type` (tx_search.c:3433): the max-tx-size raster over the
 /// block, each unit driven through [`select_tx_block`]. Returns
 /// `(final_rd, VarTxResult)`; `final_rd == i64::MAX` when invalid.
-fn select_tx_size_and_type(env: &VarTxEnv, ref_best_rd: i64) -> (i64, VarTxResult) {
+fn select_tx_size_and_type(
+    env: &VarTxEnv,
+    ref_best_rd: i64,
+    mut no_split_history: Option<(&mut [[i64; 4]; 4], usize)>,
+) -> (i64, VarTxResult) {
     let invalid_res = VarTxResult {
         valid: false,
         rate: i32::MAX,
@@ -1864,6 +1867,7 @@ fn select_tx_size_and_type(env: &VarTxEnv, ref_best_rd: i64) -> (i64, VarTxResul
     let mut rd_stats = RdStats::init();
     let mut leaves: Vec<VarTxLeaf> = Vec::new();
 
+    let mut block_index = 0;
     let mut idy = 0usize;
     while idy < env.max_blocks_high {
         let mut idx = 0usize;
@@ -1885,7 +1889,11 @@ fn select_tx_size_and_type(env: &VarTxEnv, ref_best_rd: i64) -> (i64, VarTxResul
                 &mut tx_left,
                 i64::MAX,
                 best_rd_sofar,
+                no_split_history
+                    .as_mut()
+                    .map(|(history, len)| &mut history[block_index][..*len]),
             );
+            block_index += 1;
             if !valid || pn_stats.rate == i32::MAX {
                 return (i64::MAX, invalid_res);
             }
@@ -2041,7 +2049,8 @@ pub(crate) fn search_uniform_inter_tx(
             };
             let leaf_inputs = InterLeafInputs {
                 do_border_pad: env.pixels_to_frame_edge.is_some(),
-                is_lf_update: env.is_lf_update,
+                update_type: env.update_type,
+                tx_type_probs: env.tx_type_probs.map(|probs| &probs[tx_size]),
                 use_chroma_trellis_rd_mult: true,
                 forced_uv_tx_type: None,
                 use_transform_domain_distortion: env.use_transform_domain_distortion,
@@ -2141,7 +2150,15 @@ pub(crate) fn search_uniform_inter_tx(
 /// block's fixed residual. `ref_best_rd` is the tx-search rd threshold
 /// (`ref_best_rd - mode_rd`, av1_txfm_search:3816).
 pub fn pick_recursive_tx_size_type_yrd(env: &VarTxEnv, ref_best_rd: i64) -> VarTxResult {
-    let (rd, res) = select_tx_size_and_type(env, ref_best_rd);
+    pick_recursive_tx_size_type_yrd_with_history(env, ref_best_rd, None)
+}
+
+pub(crate) fn pick_recursive_tx_size_type_yrd_with_history(
+    env: &VarTxEnv,
+    ref_best_rd: i64,
+    no_split_history: Option<(&mut [[i64; 4]; 4], usize)>,
+) -> VarTxResult {
+    let (rd, res) = select_tx_size_and_type(env, ref_best_rd, no_split_history);
     if rd == i64::MAX {
         return VarTxResult {
             valid: false,
@@ -2392,7 +2409,8 @@ pub fn txfm_uvrd_inter(env: &InterUvEnv, ref_best_rd: i64) -> Option<InterUvResu
                 };
                 let inp = InterLeafInputs {
                     do_border_pad: env.pixels_to_frame_edge.is_some(),
-                    is_lf_update: false,
+                    update_type: FrameUpdateType::Kf,
+                    tx_type_probs: None,
                     use_chroma_trellis_rd_mult: env.use_chroma_trellis_rd_mult,
                     forced_uv_tx_type: Some(uv_tt),
                     use_transform_domain_distortion: env.use_transform_domain_distortion,

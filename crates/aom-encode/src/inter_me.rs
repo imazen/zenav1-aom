@@ -258,6 +258,7 @@ struct Search<'a> {
     p: &'a SubpelSearchParams<'a>,
     bit_depth: u8,
     filters: &'static [[i16; 8]; 16],
+    second_pred: Option<&'a [u16]>,
     best_mv: (i32, i32),
     besterr: u32,
     distortion: i32,
@@ -274,6 +275,7 @@ impl<'a> Search<'a> {
             p,
             bit_depth,
             filters: &SUB_PEL_FILTERS_8,
+            second_pred: None,
             best_mv: p.start_mv,
             besterr: SUBPEL_INT_MAX,
             distortion: 0,
@@ -304,7 +306,7 @@ impl<'a> Search<'a> {
         let ref_ptr = (self.p.ref_origin as isize
             + (mv.0 >> 3) as isize * self.p.ref_stride as isize
             + (mv.1 >> 3) as isize) as usize;
-        let pred = crate::inter_pred_enc::highbd_upsampled_pred_with_filter(
+        let mut pred = crate::inter_pred_enc::highbd_upsampled_pred_with_filter(
             self.p.refb,
             ref_ptr,
             self.p.ref_stride,
@@ -315,6 +317,11 @@ impl<'a> Search<'a> {
             u32::from(self.bit_depth),
             self.filters,
         );
+        if let Some(second_pred) = self.second_pred {
+            for (value, &second) in pred.iter_mut().zip(second_pred) {
+                *value = (*value + second + 1) >> 1;
+            }
+        }
         // vfp->vf(pred, pred_stride=w, src, src_stride, &sse) -> (variance, sse).
         self.variance(&pred, self.p.w)
     }
@@ -421,11 +428,21 @@ fn find_accurate_subpel(
     bit_depth: u8,
     filters: &'static [[i16; 8]; 16],
 ) -> SubpelResult {
+    accurate_subpel(p, bit_depth, filters, None)
+}
+
+fn accurate_subpel(
+    p: &SubpelSearchParams,
+    bit_depth: u8,
+    filters: &'static [[i16; 8]; 16],
+    second_pred: Option<&[u16]>,
+) -> SubpelResult {
     // round = AOMMIN(FULL_PEL - forced_stop, 3 - !allow_hp).
     let round = (FULL_PEL - p.forced_stop).min(3 - (!p.allow_hp) as i32);
     let mut hstep = INIT_SUBPEL_STEP_SIZE;
     let mut s = Search::with_bit_depth(p, bit_depth);
     s.filters = filters;
+    s.second_pred = second_pred;
 
     // upsampled_setup_center_error (mcomp.c:2962): besterr = pref_error;
     // *distortion = besterr; besterr += mv_err_cost.
@@ -483,7 +500,7 @@ impl Search<'_> {
         let ref_ptr = (self.p.ref_origin as isize
             + (mv.0 >> 3) as isize * self.p.ref_stride as isize
             + (mv.1 >> 3) as isize) as usize;
-        aom_dsp::dist::highbd_sub_pixel_variance(
+        aom_dsp::dist::highbd_sub_pixel_avg_variance(
             &self.p.refb[ref_ptr..],
             self.p.ref_stride,
             sx,
@@ -493,6 +510,7 @@ impl Search<'_> {
             self.p.w,
             self.p.h,
             self.bit_depth,
+            self.second_pred,
         )
     }
 
@@ -572,7 +590,11 @@ impl Search<'_> {
         let ref_ptr = (self.p.ref_origin as isize
             + (mv.0 >> 3) as isize * self.p.ref_stride as isize
             + (mv.1 >> 3) as isize) as usize;
-        let (var, sse) = self.variance(&self.p.refb[ref_ptr..], self.p.ref_stride);
+        let (var, sse) = if self.second_pred.is_some() {
+            self.est_pref_error((mv.0 & !7, mv.1 & !7))
+        } else {
+            self.variance(&self.p.refb[ref_ptr..], self.p.ref_stride)
+        };
         self.distortion = var as i32;
         self.sse = sse;
         self.besterr = (var as i64 + self.mv_err_cost(mv) as i64) as u32;
@@ -725,8 +747,19 @@ fn find_best_sub_pixel_tree_pruned_with_depth(
     bit_depth: u8,
     start_stats: Option<(u32, u32)>,
 ) -> SubpelResult {
+    pruned_subpel(p, cost_list, bit_depth, start_stats, None)
+}
+
+fn pruned_subpel(
+    p: &SubpelSearchParams,
+    cost_list: Option<&[i32; 5]>,
+    bit_depth: u8,
+    start_stats: Option<(u32, u32)>,
+    second_pred: Option<&[u16]>,
+) -> SubpelResult {
     let mut hstep = INIT_SUBPEL_STEP_SIZE;
     let mut s = Search::with_bit_depth(p, bit_depth);
+    s.second_pred = second_pred;
     if let Some((var, sse)) = start_stats {
         s.distortion = var as i32;
         s.sse = sse;
@@ -1003,7 +1036,7 @@ impl<'a> SingleMotionSearchParams<'a> {
         }
     }
 
-    fn mv_rate(&self, mv: (i32, i32)) -> i32 {
+    pub(crate) fn mv_rate(&self, mv: (i32, i32)) -> i32 {
         mv_bit_cost(
             mv,
             self.ref_mv,
@@ -1018,18 +1051,122 @@ impl<'a> SingleMotionSearchParams<'a> {
 /// GOOD single-reference motion estimation for NEWMV.
 pub(crate) fn good_motion_search(
     p: &SingleMotionSearchParams<'_>,
+    tpl_start: Option<(i32, i32)>,
     bit_depth: u8,
     skip_rows: bool,
     method: crate::intrabc_search::SiteCfg,
     speed: i32,
-) -> ((i32, i32), i32, u32) {
+    try_second: bool,
+    keep_fullpel: impl FnOnce((i32, i32)) -> bool,
+) -> Option<(SubpelResult, Option<SubpelResult>)> {
     use crate::intrabc_search::get_fullmv_from_mv;
     let fullpel_start = (
         get_fullmv_from_mv(p.ref_mv.0),
         get_fullmv_from_mv(p.ref_mv.1),
     );
-    let (mv, sse) = good_motion_mv_with_sse(p, fullpel_start, bit_depth, skip_rows, method, speed);
-    (mv, p.mv_rate(mv), sse)
+    good_motion_candidates(
+        p,
+        fullpel_start,
+        tpl_start,
+        bit_depth,
+        skip_rows,
+        method,
+        speed,
+        try_second,
+        keep_fullpel,
+    )
+}
+
+/// Alternate the two sides of a joint search, or refine one side once.
+pub(crate) fn refine_compound_vectors(
+    initial: [(i32, i32); 2],
+    joint: bool,
+    first_side: usize,
+    mut refine: impl FnMut(usize, [(i32, i32); 2]) -> Option<((i32, i32), u32)>,
+) -> Option<[(i32, i32); 2]> {
+    let mut vectors = initial;
+    let mut best_error = [u32::MAX; 2];
+    for iteration in 0..if joint { 4 } else { 1 } {
+        let side = first_side ^ (iteration % 2);
+        let other = side ^ 1;
+        if iteration >= 2
+            && vectors[other] == initial[other]
+            && (vectors[side].0 >> 3, vectors[side].1 >> 3)
+                == (initial[side].0 >> 3, initial[side].1 >> 3)
+        {
+            break;
+        }
+        let (mv, error) = refine(side, vectors)?;
+        if error >= best_error[side] {
+            break;
+        }
+        vectors[side] = mv;
+        best_error[side] = error;
+    }
+    Some(vectors)
+}
+
+/// Refine one side of a compound average while holding its other predictor fixed.
+pub(crate) fn compound_motion_search(
+    p: &SingleMotionSearchParams<'_>,
+    start: (i32, i32),
+    bit_depth: u8,
+    speed: i32,
+    method: crate::intrabc_search::SiteCfg,
+    second_pred: &[u16],
+    joint: bool,
+) -> ((i32, i32), u32) {
+    use crate::inter_fullpel::{RefineSearch8pParams, refine_fullpel_8p};
+    use crate::intrabc_search::{get_fullmv_from_mv, set_mv_search_range};
+    let fullpel = |(row, col)| (get_fullmv_from_mv(row), get_fullmv_from_mv(col));
+    let start = fullpel(start);
+    let (mv, stats, fullpel_error) = if joint {
+        let mut limits = p.mv_limits;
+        set_mv_search_range(&mut limits, p.ref_mv.0, p.ref_mv.1);
+        let result = refine_fullpel_8p(
+            &RefineSearch8pParams {
+                src: p.src,
+                src_off: p.src_off,
+                src_stride: p.src_stride,
+                refb: p.refb,
+                ref_origin: p.ref_origin,
+                ref_stride: p.ref_stride,
+                w: p.w,
+                h: p.h,
+                limits,
+                dv: p.dv,
+                full_ref_mv: fullpel(p.ref_mv),
+                sad_per_bit: p.sad_per_bit,
+            },
+            start,
+            Some(second_pred),
+            bit_depth,
+        );
+        (
+            (result.best_mv.0 * 8, result.best_mv.1 * 8),
+            None,
+            result.best_sad,
+        )
+    } else {
+        let (mv, stats) = crate::intrabc_search::compound_fullpel_motion_search(
+            p,
+            start,
+            bit_depth,
+            method,
+            second_pred,
+        );
+        (mv, Some(stats), stats.0)
+    };
+    if p.force_integer_mv {
+        return (mv, fullpel_error);
+    }
+    let params = p.subpel(mv);
+    let result = if speed == 3 {
+        pruned_subpel(&params, None, bit_depth, stats, Some(second_pred))
+    } else {
+        accurate_subpel(&params, bit_depth, &SUB_PEL_FILTERS_4, Some(second_pred))
+    };
+    (result.best_mv, result.besterr)
 }
 
 /// Simple motion search can start at an inherited candidate while pricing MV
@@ -1042,18 +1179,36 @@ pub(crate) fn good_motion_mv(
     method: crate::intrabc_search::SiteCfg,
     speed: i32,
 ) -> (i32, i32) {
-    good_motion_mv_with_sse(p, fullpel_start, bit_depth, skip_rows, method, speed).0
+    good_motion_candidates(
+        p,
+        fullpel_start,
+        None,
+        bit_depth,
+        skip_rows,
+        method,
+        speed,
+        false,
+        |_| true,
+    )
+    .expect("simple motion search keeps the full-pixel candidate")
+    .0
+    .best_mv
 }
 
-fn good_motion_mv_with_sse(
+#[allow(clippy::too_many_arguments)]
+fn good_motion_candidates(
     p: &SingleMotionSearchParams<'_>,
     fullpel_start: (i32, i32),
+    tpl_start: Option<(i32, i32)>,
     bit_depth: u8,
     skip_rows: bool,
     method: crate::intrabc_search::SiteCfg,
     speed: i32,
-) -> ((i32, i32), u32) {
-    let (start_mv, stats) = crate::intrabc_search::good_fullpel_motion_search(
+    try_second: bool,
+    keep_fullpel: impl FnOnce((i32, i32)) -> bool,
+) -> Option<(SubpelResult, Option<SubpelResult>)> {
+    let mut second_start = None;
+    let (mut start_mv, mut stats, cost) = crate::intrabc_search::good_fullpel_motion_search(
         p,
         fullpel_start,
         bit_depth,
@@ -1061,21 +1216,60 @@ fn good_motion_mv_with_sse(
         method,
         speed,
         1 << 26,
+        &mut second_start,
     );
-    if p.force_integer_mv {
-        return (start_mv, crate::rdopt_sse::NO_SINGLE_SSE);
-    }
-    let result = if speed == 3 {
-        find_best_sub_pixel_tree_pruned_with_depth(
-            &p.subpel(start_mv),
-            None,
+    if let Some(tpl_start) = tpl_start {
+        let mut tpl_second = None;
+        let (tpl_mv, tpl_stats, tpl_cost) = crate::intrabc_search::good_fullpel_motion_search(
+            p,
+            tpl_start,
             bit_depth,
-            Some(stats),
-        )
-    } else {
-        find_accurate_subpel(&p.subpel(start_mv), bit_depth, &SUB_PEL_FILTERS_4)
+            skip_rows,
+            method,
+            speed,
+            1 << 26,
+            &mut tpl_second,
+        );
+        if tpl_cost < cost {
+            start_mv = tpl_mv;
+            stats = tpl_stats;
+            second_start = tpl_second;
+        }
+    }
+    if !keep_fullpel(start_mv) {
+        return None;
+    }
+    if p.force_integer_mv {
+        return Some((
+            SubpelResult {
+                best_mv: start_mv,
+                distortion: stats.0 as i32,
+                sse: crate::rdopt_sse::NO_SINGLE_SSE,
+                besterr: stats.0,
+            },
+            None,
+        ));
+    }
+    let refine = |mv, stats| {
+        let params = p.subpel(mv);
+        if speed == 3 {
+            find_best_sub_pixel_tree_pruned_with_depth(&params, None, bit_depth, stats)
+        } else {
+            find_accurate_subpel(&params, bit_depth, &SUB_PEL_FILTERS_4)
+        }
     };
-    (result.best_mv, result.sse)
+    let best = refine(start_mv, Some(stats));
+    let second = second_start
+        .filter(|_| try_second)
+        .map(|(row, col)| (row * 8, col * 8))
+        .filter(|&(row, col)| {
+            let limits = p.subpel((row, col)).limits;
+            (row, col) != start_mv
+                && (limits.row_min..=limits.row_max).contains(&row)
+                && (limits.col_min..=limits.col_max).contains(&col)
+        })
+        .map(|mv| refine(mv, None));
+    Some((best, second))
 }
 
 /// TPL starts with the entropy-priced full-pel search. Its fractional
@@ -1094,7 +1288,7 @@ pub(crate) fn tpl_motion_search(
         get_fullmv_from_mv(p.ref_mv.0),
         get_fullmv_from_mv(p.ref_mv.1),
     );
-    let (start_mv, stats) = crate::intrabc_search::good_fullpel_motion_search(
+    let (start_mv, stats, _) = crate::intrabc_search::good_fullpel_motion_search(
         p,
         fullpel_start,
         bit_depth,
@@ -1102,6 +1296,7 @@ pub(crate) fn tpl_motion_search(
         method,
         speed,
         mesh_threshold,
+        &mut None,
     );
     let mut p = p.subpel(start_mv);
     p.error_per_bit = 0;

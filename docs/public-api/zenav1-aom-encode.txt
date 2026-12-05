@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenav1-aom-encode.txt 308 lines (supported surface) | zenav1-aom-encode.features.txt 0 added (features: avx512,census,rayon,trace-env) | zenav1-aom-encode.internal.txt 5133 lines (349 hidden + 8090 excluded-feature)
+# files: zenav1-aom-encode.txt 310 lines (supported surface) | zenav1-aom-encode.features.txt 0 added (features: avx512,census,rayon,trace-env) | zenav1-aom-encode.internal.txt 5155 lines (351 hidden + 8129 excluded-feature)
 # arch-unique surface: (none — portable on every target)
 
 ## summary
@@ -15,7 +15,7 @@
 #   pub types (struct/enum/trait/alias)        30
 #   pub consts/statics                         11
 #   free functions                             24
-#   inherent methods                           44
+#   inherent methods                           46
 #   struct fields                             139
 #   enum variants                              25
 #   re-exports                                  1
@@ -25,9 +25,9 @@
 #
 # per-module pub lines:
 #   (root)                            7
-#   aom_encode                      270
+#   aom_encode                      272
 
-## items (277 lines)
+## items (279 lines)
 
 pub mod aom_encode
 pub use aom_encode::reconstruct_txb
@@ -199,6 +199,8 @@ pub fn aom_encode::video::LookaheadGoodEncoder::encode(&mut self, aom_encode::ke
 pub fn aom_encode::video::LookaheadGoodEncoder::estimate(&self) -> aom_encode::key_frame::EncodeEstimate
 pub fn aom_encode::video::LookaheadGoodEncoder::finish(&mut self, &aom_encode::key_frame::EncodeConfig<'_>) -> core::result::Result<core::option::Option<alloc::vec::Vec<u8>>, whereat::at::At<aom_encode::key_frame::KeyFrameError>>
 pub fn aom_encode::video::LookaheadGoodEncoder::new(aom_encode::key_frame::KeyFrameConfig, f64, bool, core::option::Option<core::num::nonzero::NonZeroU32>) -> core::result::Result<Self, whereat::at::At<aom_encode::key_frame::KeyFrameError>>
+pub fn aom_encode::video::LookaheadGoodEncoder::set_alt_ref_gop(&mut self, u8, u8) -> core::result::Result<(), whereat::at::At<aom_encode::key_frame::KeyFrameError>>
+pub fn aom_encode::video::LookaheadGoodEncoder::set_alt_ref_temporal_filter(&mut self, u8) -> core::result::Result<(), whereat::at::At<aom_encode::key_frame::KeyFrameError>>
 pub fn aom_encode::video::LookaheadGoodEncoder::set_global_motion(&mut self, bool) -> core::result::Result<(), whereat::at::At<aom_encode::key_frame::KeyFrameError>>
 pub fn aom_encode::video::LookaheadGoodEncoder::set_keyframe_temporal_filter(&mut self, bool) -> core::result::Result<(), whereat::at::At<aom_encode::key_frame::KeyFrameError>>
 pub fn aom_encode::video::LookaheadGoodEncoder::set_obmc(&mut self, bool) -> core::result::Result<(), whereat::at::At<aom_encode::key_frame::KeyFrameError>>

@@ -499,8 +499,8 @@ fn native_good_fast_decode_carries_screen_tools_to_inter_frames() {
     frame.v.fill(512);
     let clip = MultiFrameEncodeCell::translational(&frame, 0, 0);
     let tools = LowDelayTestTools::default();
-    let oracle = libaom_lowdelay_fast_decode(&clip, false, 2, tools).concat();
-    let native = native_lowdelay_video(&clip, false, 2, tools).concat();
+    let oracle = libaom_lowdelay_fast_decode(&clip, [false; 2], 2, tools).concat();
+    let native = native_lowdelay_video(&clip, [false; 2], 2, tools).concat();
     for stream in [&oracle, &native] {
         let inter = parse_inter_2frame_reference(stream).real_f1;
         assert!(inter.allow_screen_content_tools);
@@ -509,6 +509,357 @@ fn native_good_fast_decode_carries_screen_tools_to_inter_frames() {
     }
     let decoded = aom_sys_ref::ref_decode_av1_stream_frame(&native, 1, frame.w, frame.h);
     assert_eq!(decoded.y.len(), frame.y.len());
+}
+
+fn frame_obus(mut bytes: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
+    use aom_dsp::entropy::leb128::uleb_decode;
+    use aom_dsp::entropy::obu::read_obu_header;
+
+    std::iter::from_fn(move || {
+        let obu = read_obu_header(bytes)?;
+        let (len, size_len) = uleb_decode(&bytes[obu.header_len..]).unwrap();
+        let (payload, rest) = bytes[obu.header_len + size_len..].split_at(len as usize);
+        bytes = rest;
+        Some((obu.obu_type, payload))
+    })
+    .filter(|(obu_type, _)| matches!(obu_type, 3 | 6))
+}
+
+#[test]
+fn native_good_fast_decode_alt_ref_groups_match_libaom() {
+    use aom_dsp::entropy::header::read_uncompressed_header;
+    use aom_dsp::entropy::rb::ReadBitBuffer;
+
+    let mut frame = base("lookahead-alt-ref", 720, 720, false, 42);
+    frame.bd = 10;
+    frame.y.fill(66 << 2);
+    frame.u.fill(154 << 2);
+    frame.v.fill(105 << 2);
+    let mut clip = MultiFrameEncodeCell::translational(&frame, 0, 0);
+    clip.frames.resize(13, clip.frames[0].clone());
+    let cases = (1..=3)
+        .flat_map(|speed| {
+            [
+                (speed, false, 1, None),
+                (speed, false, 2, None),
+                (speed, true, 1, None),
+                (speed, true, 2, None),
+            ]
+        })
+        .chain([(3, false, 1, Some(8)), (3, true, 2, Some(8))]);
+    for (speed, fast_decode, layers, filter_lag) in cases {
+        clip.speed = speed;
+        let tools = LowDelayTestTools {
+            lookahead: true,
+            temporal_mvs: true,
+            alt_ref: Some((4, layers)),
+            alt_ref_filter_lag: filter_lag,
+            keyframe_filter: filter_lag.is_some(),
+            fast_decode,
+            ..Default::default()
+        };
+        let oracle = libaom_lowdelay_fast_decode(&clip, [false; 2], 13, tools);
+        let native = native_lowdelay_video(&clip, [false; 2], 13, tools);
+        assert_eq!(oracle.len(), 13);
+        assert_eq!(native.len(), oracle.len());
+        for (i, (actual, expected)) in native.iter().zip(&oracle).enumerate() {
+            assert_eq!(
+                actual, expected,
+                "speed {speed}, fast-decode {fast_decode}, layers {layers}, filter lag {filter_lag:?}, temporal unit {i}"
+            );
+        }
+        let mut seq =
+            parse_inter_2frame_reference(&[oracle[0].as_slice(), &oracle[12]].concat()).seq_cfg;
+        seq.skip_mode_allowed = true;
+        seq.derive_skip_mode_allowed = true;
+        let mut hidden = 0;
+        let mut show_existing = 0;
+        let mut skip = 0;
+        for unit in &native {
+            for (ty, payload) in frame_obus(unit) {
+                if ty == 3 {
+                    show_existing += 1;
+                    continue;
+                }
+                let header = read_uncompressed_header(&mut ReadBitBuffer::new(payload), &seq);
+                hidden += u32::from(!header.prefix.show_frame);
+                skip += u32::from(header.skip_mode_flag);
+            }
+        }
+        assert_eq!(hidden, 3 * u32::from(layers));
+        assert_eq!(show_existing, 3 * (layers - 1));
+        assert_eq!(skip, 3 * u32::from(layers + 1));
+        let native_last = aom_sys_ref::ref_decode_av1_stream_frame(&native.concat(), 12, 720, 720);
+        let oracle_last = aom_sys_ref::ref_decode_av1_stream_frame(&oracle.concat(), 12, 720, 720);
+        assert_eq!(native_last.y, oracle_last.y);
+        assert_eq!(native_last.u, oracle_last.u);
+        assert_eq!(native_last.v, oracle_last.v);
+    }
+}
+
+fn filtered_moving_good_clip(speed: i32, width: usize, bit_depth: u8) -> MultiFrameEncodeCell {
+    let mut config = base("lookahead-alt-ref-filter", width, 720, false, 42);
+    config.bd = bit_depth;
+    config.speed = speed;
+    let mut clip = MultiFrameEncodeCell::translational(&config, 0, 0);
+    clip.frames.resize(13, clip.frames[0].clone());
+    for (order, frame) in clip.frames.iter_mut().enumerate() {
+        for (plane, pixels) in [&mut frame.y, &mut frame.u, &mut frame.v]
+            .into_iter()
+            .enumerate()
+        {
+            let width = if plane == 0 { width } else { width / 2 };
+            let sample = |row: usize, col: usize| {
+                let level = if plane == 0 {
+                    76 + (row / 15 + col / 18) % 90
+                } else {
+                    110 + (row * 2 + col) % 40 + 3 * (plane - 1)
+                };
+                let seed = ((col * 81817 + row * 35269) as u32).wrapping_mul(0x9e37_79b9);
+                (4 * level + ((seed ^ (seed >> 11)) % 4) as usize) as u16
+            };
+            for (y, line) in pixels.chunks_exact_mut(width).enumerate() {
+                for (x, value) in line.iter_mut().enumerate() {
+                    let y = y.saturating_sub(order / 2);
+                    let x = x.saturating_sub(order / 2);
+                    *value = sample(y, x);
+                    if order % 2 == 1 {
+                        let (above, left) = (y.saturating_sub(1), x.saturating_sub(1));
+                        *value =
+                            (*value + sample(y, left) + sample(above, x) + sample(above, left) + 2)
+                                / 4;
+                    }
+                    *value = match bit_depth {
+                        8 => *value >> 2,
+                        10 => *value,
+                        12 => *value << 2,
+                        _ => unreachable!("moving fixture bit depth"),
+                    };
+                }
+            }
+        }
+    }
+    clip
+}
+
+fn filtered_moving_good_tools() -> LowDelayTestTools {
+    LowDelayTestTools {
+        lookahead: true,
+        temporal_mvs: true,
+        keyframe_filter: true,
+        alt_ref: Some((4, 1)),
+        alt_ref_filter_lag: Some(8),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn native_good_fast_decode_filtered_key_and_overlay_match_libaom() {
+    let clip = filtered_moving_good_clip(3, 720, 10);
+    let tools = filtered_moving_good_tools();
+    let oracle = libaom_lowdelay_fast_decode(&clip, [false; 2], 13, tools);
+    let native = native_lowdelay_video(&clip, [false; 2], 13, tools);
+    assert_eq!(native.len(), oracle.len());
+    assert_eq!(native[0], oracle[0], "filtered key frame");
+    assert_eq!(
+        native[1], oracle[1],
+        "first hidden alternate reference and shown companion"
+    );
+    assert_eq!(
+        native[2], oracle[2],
+        "shown frame with regular compound motion"
+    );
+    assert_eq!(
+        native[3], oracle[3],
+        "next shown frame after compound motion"
+    );
+    assert_eq!(oracle[4], [0x12, 0x00, 0x1a, 0x01, 0x98]);
+    assert_eq!(native[4], oracle[4], "show-existing alternate reference");
+    assert_eq!(
+        native[5], oracle[5],
+        "second hidden alternate reference and shown companion"
+    );
+    assert_eq!(
+        native[6], oracle[6],
+        "shown frame with compound skip mode and motion-vector pruning"
+    );
+    assert_eq!(
+        native[7], oracle[7],
+        "shown frame with neighbor-based compound pruning"
+    );
+    assert_eq!(native[8], oracle[8], "second group overlay");
+    assert_eq!(
+        native[9], oracle[9],
+        "third hidden reference and shown companion"
+    );
+    assert_eq!(native[10], oracle[10], "compound-average shortlist");
+    assert_eq!(native[11], oracle[11], "compound skip at a cropped edge");
+    assert_eq!(native[12], oracle[12], "third group overlay");
+    let last = aom_sys_ref::ref_decode_av1_stream_frame(&native.concat(), 12, 720, 720);
+    assert_eq!(
+        (last.y.len(), last.u.len(), last.v.len()),
+        (720 * 720, 360 * 360, 360 * 360)
+    );
+}
+
+#[test]
+fn native_good_speed2_filtered_translation_matches_libaom() {
+    let clip = filtered_moving_good_clip(2, 720, 10);
+    let tools = filtered_moving_good_tools();
+    let oracle = libaom_lowdelay_fast_decode(&clip, [false; 2], 13, tools);
+    let native = native_lowdelay_video(&clip, [false; 2], 13, tools);
+    let (tile, _, header) = aom_decode::frame::decode_frame_obus_prefilter(&native[0]).unwrap();
+    assert!(header.allow_intrabc && header.delta_q.delta_q_present && header.tx_mode_select);
+    assert!(
+        tile.blocks.iter().any(|block| {
+            (block.mi_row, block.mi_col) == (16, 88) && block.info.use_intrabc != 0
+        })
+    );
+    let key = aom_sys_ref::ref_decode_av1_stream_frame(&native[0], 0, clip.w, clip.h);
+    assert_eq!(key.y.len(), clip.w * clip.h);
+    assert_eq!(native, oracle);
+}
+
+#[test]
+fn native_good_speed1_filtered_translation_matches_libaom() {
+    use aom_decode::frame::decode_frame_obus_prefilter;
+
+    let clip = filtered_moving_good_clip(1, 720, 10);
+    let tools = filtered_moving_good_tools();
+    let oracle = libaom_lowdelay_fast_decode(&clip, [false; 2], 13, tools);
+    let native = native_lowdelay_video(&clip, [false; 2], 13, tools);
+    let key_quantizers = |unit: &[u8]| {
+        let (tile, _, header) = decode_frame_obus_prefilter(unit).unwrap();
+        let base = header.quant.base_qindex;
+        let mut qindices = [None; 36];
+        for block in tile.blocks {
+            let index = block.mi_row as usize / 32 * 6 + block.mi_col as usize / 32;
+            qindices[index].get_or_insert(block.info.current_qindex);
+        }
+        (
+            base,
+            header.delta_q.delta_q_present,
+            qindices.map(Option::unwrap),
+        )
+    };
+    let expected = key_quantizers(&oracle[0]);
+    assert!(expected.1 && expected.2.iter().any(|q| *q != expected.0));
+    assert_eq!(key_quantizers(&native[0]), expected);
+    assert_eq!(native, oracle);
+}
+
+fn assert_good_postfiltered_translation(clip: &MultiFrameEncodeCell, postfilters: [bool; 2]) {
+    let tools = filtered_moving_good_tools();
+    let frame_count = clip.frames.len();
+    let oracle = libaom_lowdelay_fast_decode(clip, postfilters, frame_count, tools);
+    let native = native_lowdelay_video(clip, postfilters, frame_count as u32, tools);
+    assert_eq!(native.len(), oracle.len());
+    for (index, (native, oracle)) in native.iter().zip(&oracle).enumerate() {
+        assert!(
+            native == oracle,
+            "{}x{} {}-bit speed {}, filters {postfilters:?}, temporal unit {index}, native and libaom lengths {} and {}",
+            clip.w,
+            clip.h,
+            clip.bd,
+            clip.speed,
+            native.len(),
+            oracle.len(),
+        );
+    }
+}
+
+#[test]
+fn native_good_speed1_postfiltered_translation_matches_libaom() {
+    assert_good_postfiltered_translation(&filtered_moving_good_clip(1, 720, 10), [true; 2]);
+}
+
+#[test]
+fn native_good_speed2_postfiltered_translation_matches_libaom() {
+    assert_good_postfiltered_translation(&filtered_moving_good_clip(2, 720, 10), [true; 2]);
+}
+
+#[test]
+fn native_good_speed3_postfiltered_translation_matches_libaom() {
+    assert_good_postfiltered_translation(&filtered_moving_good_clip(3, 720, 10), [true; 2]);
+}
+
+#[test]
+fn native_good_speed3_postfiltered_high_bit_depth_matches_libaom() {
+    assert_good_postfiltered_translation(&filtered_moving_good_clip(3, 720, 12), [true; 2]);
+}
+
+#[test]
+fn native_good_speed3_two_layer_postfiltered_translation_matches_libaom() {
+    let clip = filtered_moving_good_clip(3, 720, 10);
+    let tools = LowDelayTestTools {
+        alt_ref: Some((4, 2)),
+        ..filtered_moving_good_tools()
+    };
+    assert_lowdelay_video_matches_libaom(&clip, true, 13, tools);
+}
+
+#[test]
+fn native_good_speed3_individual_postfilters_match_libaom() {
+    let clip = filtered_moving_good_clip(3, 720, 10);
+    for postfilters in [[true, false], [false, true]] {
+        assert_good_postfiltered_translation(&clip, postfilters);
+    }
+}
+
+#[test]
+fn native_good_speed1_postfiltered_portrait_matches_libaom() {
+    assert_good_postfiltered_translation(&filtered_moving_good_clip(1, 608, 8), [true; 2]);
+}
+
+#[test]
+fn native_good_speed2_postfiltered_portrait_matches_libaom() {
+    assert_good_postfiltered_translation(&filtered_moving_good_clip(2, 608, 8), [true; 2]);
+}
+
+#[test]
+fn native_good_speed3_postfiltered_portrait_matches_libaom() {
+    assert_good_postfiltered_translation(&filtered_moving_good_clip(3, 608, 8), [true; 2]);
+}
+
+fn tiled_moving_good_clip(speed: i32, width: usize, height: usize) -> MultiFrameEncodeCell {
+    let mut clip = filtered_moving_good_clip(speed, 720, 10);
+    clip.frames.truncate(5);
+    clip.w = width;
+    clip.h = height;
+    for frame in &mut clip.frames {
+        let repeat = |plane: &[u16], side, width, height| {
+            let mut samples = Vec::with_capacity(width * height);
+            for row in plane.chunks_exact(side).cycle().take(height) {
+                samples.extend(row.iter().copied().cycle().take(width));
+            }
+            samples
+        };
+        frame.y = repeat(&frame.y, 720, clip.w, clip.h);
+        frame.u = repeat(&frame.u, 360, clip.w / 2, clip.h / 2);
+        frame.v = repeat(&frame.v, 360, clip.w / 2, clip.h / 2);
+    }
+    clip
+}
+
+#[test]
+fn native_good_speed1_postfiltered_1080p_matches_libaom() {
+    for (width, height) in [(1280, 1080), (1080, 1280)] {
+        assert_good_postfiltered_translation(&tiled_moving_good_clip(1, width, height), [true; 2]);
+    }
+}
+
+#[test]
+fn native_good_speed2_postfiltered_1080p_matches_libaom() {
+    for (width, height) in [(1280, 1080), (1080, 1280)] {
+        assert_good_postfiltered_translation(&tiled_moving_good_clip(2, width, height), [true; 2]);
+    }
+}
+
+#[test]
+fn native_good_speed3_postfiltered_1080p_matches_libaom() {
+    for (width, height) in [(1280, 1080), (1080, 1280)] {
+        assert_good_postfiltered_translation(&tiled_moving_good_clip(3, width, height), [true; 2]);
+    }
 }
 
 #[test]
@@ -540,8 +891,8 @@ fn native_good_fast_decode_lookahead_key_deltaq_matches_libaom() {
         lookahead: true,
         ..Default::default()
     };
-    let oracle = libaom_lowdelay_fast_decode(&clip, false, 5, tools);
-    let native = native_lowdelay_video(&clip, false, 5, tools);
+    let oracle = libaom_lowdelay_fast_decode(&clip, [false; 2], 5, tools);
+    let native = native_lowdelay_video(&clip, [false; 2], 5, tools);
     assert!(
         native[0] == oracle[0],
         "objective delta-q key frame differs"
@@ -759,8 +1110,8 @@ fn native_good_fast_decode_global_motion_models_match_libaom() {
             fast_decode,
             ..Default::default()
         };
-        let oracle = libaom_lowdelay_fast_decode(&clip, false, 4, tools);
-        let native = native_lowdelay_video(&clip, false, 4, tools);
+        let oracle = libaom_lowdelay_fast_decode(&clip, [false; 2], 4, tools);
+        let native = native_lowdelay_video(&clip, [false; 2], 4, tools);
         let c = parse_inter_2frame_reference(&oracle[..2].concat())
             .real_f1
             .global_motion;
@@ -793,6 +1144,8 @@ struct LowDelayTestTools {
     sharpness: i32,
     lookahead: bool,
     keyframe_filter: bool,
+    alt_ref: Option<(u8, u8)>,
+    alt_ref_filter_lag: Option<u8>,
 }
 
 impl Default for LowDelayTestTools {
@@ -806,6 +1159,8 @@ impl Default for LowDelayTestTools {
             sharpness: 0,
             lookahead: false,
             keyframe_filter: false,
+            alt_ref: None,
+            alt_ref_filter_lag: None,
         }
     }
 }
@@ -816,8 +1171,9 @@ fn assert_lowdelay_video_matches_libaom(
     frame_limit: u32,
     tools: LowDelayTestTools,
 ) -> Vec<Vec<u8>> {
-    let oracle = libaom_lowdelay_fast_decode(clip, postfilters, frame_limit as usize, tools);
-    let stream = native_lowdelay_video(clip, postfilters, frame_limit, tools);
+    let oracle = libaom_lowdelay_fast_decode(clip, [postfilters; 2], frame_limit as usize, tools);
+    let stream = native_lowdelay_video(clip, [postfilters; 2], frame_limit, tools);
+    assert_eq!(stream.len(), oracle.len());
     for (index, (unit, expected)) in stream.iter().zip(&oracle).enumerate() {
         assert_eq!(
             unit, expected,
@@ -841,7 +1197,7 @@ fn assert_lowdelay_video_matches_libaom(
 
 fn native_lowdelay_video(
     clip: &MultiFrameEncodeCell,
-    postfilters: bool,
+    [cdef, restoration]: [bool; 2],
     frame_limit: u32,
     tools: LowDelayTestTools,
 ) -> Vec<Vec<u8>> {
@@ -859,13 +1215,19 @@ fn native_lowdelay_video(
     );
     cfg.cpu_used = clip.speed;
     cfg.sb_size_128 = true;
-    cfg.enable_cdef = postfilters;
-    cfg.enable_restoration = postfilters;
+    cfg.enable_cdef = cdef;
+    cfg.enable_restoration = restoration;
     cfg.quality.sharpness = tools.sharpness;
     let limit = std::num::NonZeroU32::new(frame_limit);
     let opts = EncodeConfig::new();
     if tools.lookahead {
         let mut encoder = LookaheadGoodEncoder::new(cfg, 30.0, tools.fast_decode, limit).unwrap();
+        if let Some((interval, layers)) = tools.alt_ref {
+            encoder.set_alt_ref_gop(interval, layers).unwrap();
+            if let Some(lag) = tools.alt_ref_filter_lag {
+                encoder.set_alt_ref_temporal_filter(lag).unwrap();
+            }
+        }
         encoder
             .set_keyframe_temporal_filter(tools.keyframe_filter)
             .unwrap();
@@ -881,7 +1243,9 @@ fn native_lowdelay_video(
                     .expect("queue the next lookahead picture"),
             );
         }
-        units.extend(encoder.finish(&opts).expect("flush lookahead"));
+        while let Some(unit) = encoder.finish(&opts).expect("flush lookahead") {
+            units.push(unit);
+        }
         return units;
     }
     let mut encoder = LowDelayGoodEncoder::new(cfg, 30.0, tools.fast_decode, limit).unwrap();
@@ -1170,8 +1534,12 @@ fn fast_decode_hd_translated_clip(
     }
     let mut clip = MultiFrameEncodeCell::translational(&frame, dx, dy);
     modify_p(&mut clip.frames[1]);
-    let reference =
-        libaom_lowdelay_fast_decode(&clip, postfilters, clip.frames.len(), Default::default());
+    let reference = libaom_lowdelay_fast_decode(
+        &clip,
+        [postfilters; 2],
+        clip.frames.len(),
+        Default::default(),
+    );
 
     let mut cfg = KeyFrameConfig::allintra_speed0(frame.w, frame.h, bit_depth, false, 1, 1, 42);
     cfg.usage = 0;
@@ -1204,7 +1572,7 @@ fn fast_decode_hd_translated_clip(
 
 fn libaom_lowdelay_fast_decode(
     clip: &MultiFrameEncodeCell,
-    postfilters: bool,
+    [cdef, restoration]: [bool; 2],
     frame_limit: usize,
     tools: LowDelayTestTools,
 ) -> Vec<Vec<u8>> {
@@ -1229,6 +1597,24 @@ fn libaom_lowdelay_fast_decode(
             "--arnr-maxframes=0"
         },
     ];
+    let alt_ref_args = tools.alt_ref.map(|(interval, layers)| {
+        [
+            format!("--lag-in-frames={}", tools.alt_ref_filter_lag.unwrap_or(8)),
+            "--auto-alt-ref=1".to_owned(),
+            format!(
+                "--arnr-maxframes={}",
+                if tools.alt_ref_filter_lag.is_some() {
+                    7
+                } else {
+                    0
+                }
+            ),
+            format!("--min-gf-interval={interval}"),
+            format!("--max-gf-interval={interval}"),
+            format!("--gf-min-pyr-height={layers}"),
+            format!("--gf-max-pyr-height={layers}"),
+        ]
+    });
     let mut child = Command::new(env!("ZENAV1_AOMENC"))
         .args([
             "--quiet",
@@ -1245,11 +1631,14 @@ fn libaom_lowdelay_fast_decode(
             "--enable-diff-wtd-comp=0",
             "--enable-dual-filter=0",
         ])
-        .args(if tools.lookahead {
+        .args(if alt_ref_args.is_some() {
+            &[][..]
+        } else if tools.lookahead {
             &lookahead_args[..]
         } else {
             &["--lag-in-frames=0"][..]
         })
+        .args(alt_ref_args.into_iter().flatten())
         .arg(format!("--limit={frame_limit}"))
         .arg(format!(
             "--enable-ref-frame-mvs={}",
@@ -1275,8 +1664,8 @@ fn libaom_lowdelay_fast_decode(
         .arg(format!("--height={height}"))
         .arg(format!("--bit-depth={bit_depth}"))
         .arg(format!("--input-bit-depth={bit_depth}"))
-        .arg(format!("--enable-cdef={}", u8::from(postfilters)))
-        .arg(format!("--enable-restoration={}", u8::from(postfilters)))
+        .arg(format!("--enable-cdef={}", u8::from(cdef)))
+        .arg(format!("--enable-restoration={}", u8::from(restoration)))
         .args(["--output=-", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

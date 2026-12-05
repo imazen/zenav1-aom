@@ -42,6 +42,77 @@ pub struct InterPartitionModel {
 }
 
 impl InterPartitionModel {
+    pub(crate) fn firstpass_motion_search(
+        &self,
+        src: &[u16],
+        stride: usize,
+        (row, col): (usize, usize),
+        (w, h): (usize, usize),
+        center: (i32, i32),
+        bit_depth: u8,
+        qindex: i32,
+    ) -> (i64, (i32, i32)) {
+        let (row_min, row_max) = mv_limits(row as i32, h, self.height_mi_aligned);
+        let (col_min, col_max) = mv_limits(col as i32, w, self.width_mi_aligned);
+        let rdmult = crate::rd::av1_compute_rd_mult_based_on_qindex(
+            bit_depth,
+            // The lookahead stage uses the initial GF entry for all input.
+            crate::rd::FrameUpdateType::Kf,
+            qindex,
+            crate::rd::TuneMetric::Psnr,
+            crate::rd::EncMode::Good,
+        );
+        let error_per_bit = av1_set_error_per_bit(rdmult);
+        let params = SingleMotionSearchParams {
+            src,
+            src_off: 0,
+            src_stride: stride,
+            refb: &self.reference,
+            ref_origin: (row + REF_MARGIN) * self.stride + col + REF_MARGIN,
+            ref_stride: self.stride,
+            w,
+            h,
+            ref_mv: center,
+            dv: &self.mv_costs,
+            error_per_bit,
+            sad_per_bit: av1_set_sad_per_bit(qindex, bit_depth),
+            mv_limits: FullMvLimits {
+                row_min,
+                row_max,
+                col_min,
+                col_max,
+            },
+            step_param: 3 + crate::firstpass::get_search_range(
+                self.width as i32,
+                self.height as i32,
+            ) as usize,
+            allow_hp: true,
+            force_integer_mv: false,
+            forced_stop: 0,
+            iters_per_step: 1,
+        };
+        let (mv, (_, sse), _) = crate::intrabc_search::good_fullpel_motion_search(
+            &params,
+            (get_fullmv_from_mv(center.0), get_fullmv_from_mv(center.1)),
+            bit_depth,
+            false,
+            SiteCfg::FirstPass,
+            self.speed,
+            i64::MAX,
+            &mut None,
+        );
+        let mv_cost = crate::intrabc_search::mv_err_cost(
+            mv.0 - center.0,
+            mv.1 - center.1,
+            &self.mv_costs,
+            error_per_bit,
+        );
+        (
+            i64::from(sse) + i64::from(mv_cost) + 32,
+            (mv.0 / 8, mv.1 / 8),
+        )
+    }
+
     pub(crate) fn allocation_bytes(width: u64, height: u64) -> u64 {
         (width.next_multiple_of(8) + 2 * REF_MARGIN as u64)
             * (height.next_multiple_of(8) + 2 * REF_MARGIN as u64)
@@ -93,10 +164,12 @@ impl InterPartitionModel {
         &self,
         a: &crate::inter_rd::InterLeafArgs<'_>,
         ref_mv: (i32, i32),
+        search_range: Option<i32>,
         mv_costs: &DvCosts,
         allow_hp: bool,
         force_integer_mv: bool,
-    ) -> ((i32, i32), i32, u32) {
+        keep_fullpel: Option<impl FnOnce((i32, i32), i32) -> bool>,
+    ) -> Option<((i32, i32), i32, u32)> {
         let row = a.mi_row * 4;
         let col = a.mi_col * 4;
         let w = crate::tx_search::BLK_W_B[a.bsize];
@@ -107,6 +180,16 @@ impl InterPartitionModel {
             .max()
             .unwrap_or(0) as usize
             >> 3;
+        let tx = a.transform_search.as_ref();
+        let method = self.search_method(a.qindex);
+        let mut step_param = (motion_search_step(max_mv) + self.step_param) / 2;
+        if let Some(range) = search_range {
+            // motion_search_facade caps the initial diamond radius at twice
+            // the range. A zero range skips all diamond steps.
+            let radii = method.radii();
+            let steps = radii.partition_point(|&radius| radius <= 2 * range);
+            step_param = step_param.max(radii.len() - steps);
+        }
         let p = SingleMotionSearchParams {
             src: a.src_y,
             src_off: a.off_y,
@@ -121,19 +204,58 @@ impl InterPartitionModel {
             error_per_bit: av1_set_error_per_bit(a.rdmult),
             sad_per_bit: av1_set_sad_per_bit(a.qindex, a.bd),
             mv_limits: self.block_mv_limits(a),
-            step_param: (motion_search_step(max_mv) + self.step_param) / 2,
+            step_param,
             allow_hp,
             force_integer_mv,
             forced_stop: 0,
             iters_per_step: if self.speed == 1 { 2 } else { 1 },
         };
-        good_motion_search(
+        let tpl_start = tx.and_then(|search| search.tpl).and_then(|(tpl, index)| {
+            use crate::intrabc_search::get_fullmv_from_mv;
+            tpl.motion_search_start(
+                index,
+                (a.mi_row, a.mi_col),
+                a.bsize,
+                (a.ref_frame_id - 1) as usize,
+                (get_fullmv_from_mv(ref_mv.0), get_fullmv_from_mv(ref_mv.1)),
+            )
+        });
+        let second_mv_level = if self.speed == 1 {
+            0
+        } else if self.width.min(self.height) < 720 {
+            1
+        } else if tx.is_some_and(|search| search.boosted()) {
+            0
+        } else {
+            2
+        };
+        let (mut best, second) = good_motion_search(
             &p,
+            tpl_start,
             a.bd,
             h >= 16 && self.width.min(self.height) >= 720,
-            self.search_method(a.qindex),
+            method,
             self.speed,
-        )
+            second_mv_level < 2,
+            |mv| keep_fullpel.is_none_or(|keep| keep(mv, p.mv_rate(mv))),
+        )?;
+        if let Some(second) = second
+            && second.best_mv != best.best_mv
+        {
+            let second_wins = if second_mv_level == 0 {
+                let rate = |mv| p.mv_rate(mv);
+                tx.is_some_and(|search| {
+                    search.estimate_motion_tx_rd(a, second.best_mv, rate(second.best_mv))
+                        < search.estimate_motion_tx_rd(a, best.best_mv, rate(best.best_mv))
+                })
+            } else {
+                second.besterr < best.besterr
+            };
+            if second_wins {
+                best = second;
+            }
+        }
+        Some((best.best_mv, p.mv_rate(best.best_mv), best.sse))
     }
 
     pub(crate) fn block_mv_limits(&self, a: &crate::inter_rd::InterLeafArgs<'_>) -> FullMvLimits {
@@ -145,6 +267,95 @@ impl InterPartitionModel {
             col_min,
             col_max,
         }
+    }
+
+    /// Minimum full-pixel SAD of the first two reference MVs (`av1_mv_pred`).
+    pub(crate) fn reference_sad(
+        &self,
+        env: &crate::encode_sb::SbEncodeEnv<'_>,
+        (mi_row, mi_col): (i32, i32),
+        bsize: usize,
+        mvs: &aom_dsp::entropy::dv_ref::InterMvRefs,
+    ) -> u32 {
+        use crate::intrabc_search::{get_fullmv_from_mv, sad_wxh};
+        let (row, col) = (mi_row * 4, mi_col * 4);
+        let (w, h) = (BLK_W_B[bsize], BLK_H_B[bsize]);
+        let origin = (row as usize + REF_MARGIN) * self.stride + col as usize + REF_MARGIN;
+        let clamp = |mv, pos: i32, extent, block| {
+            let mv = get_fullmv_from_mv(mv);
+            mv.clamp(-pos - block - 4, extent - pos + 4)
+        };
+        let candidate = |index| {
+            if index < usize::from(mvs.ref_mv_count) {
+                mvs.stack[index]
+            } else {
+                mvs.global_mv
+            }
+        };
+        let sad = |(y, x)| {
+            let y = clamp(y, row, self.height_mi_aligned as i32, h as i32);
+            let x = clamp(x, col, self.width_mi_aligned as i32, w as i32);
+            let offset = origin as isize + y as isize * self.stride as isize + x as isize;
+            sad_wxh(
+                env.src_y,
+                env.y_off(mi_row, mi_col),
+                env.stride,
+                &self.reference,
+                offset as usize,
+                self.stride,
+                w,
+                h,
+            ) >> (env.bd - 8)
+        };
+        let first = candidate(0);
+        let second = candidate(1);
+        if first == second {
+            sad(first)
+        } else {
+            sad(first).min(sad(second))
+        }
+    }
+
+    pub(crate) fn compound_mv(
+        &self,
+        a: &crate::inter_rd::InterLeafArgs<'_>,
+        motion: &crate::inter_rd::InterMotionSearch<'_>,
+        start: (i32, i32),
+        ref_mv: (i32, i32),
+        second_pred: &[u16],
+        joint: bool,
+    ) -> ((i32, i32), u32) {
+        use crate::intrabc_search::{MV_SUBPEL_HIGH, MV_SUBPEL_NONE};
+        let row = a.mi_row as usize * 4;
+        let col = a.mi_col as usize * 4;
+        crate::inter_me::compound_motion_search(
+            &SingleMotionSearchParams {
+                src: a.src_y,
+                src_off: a.off_y,
+                src_stride: a.stride,
+                refb: &self.reference,
+                ref_origin: (row + REF_MARGIN) * self.stride + col + REF_MARGIN,
+                ref_stride: self.stride,
+                w: BLK_W_B[a.bsize],
+                h: BLK_H_B[a.bsize],
+                ref_mv,
+                dv: motion.costs,
+                error_per_bit: av1_set_error_per_bit(a.rdmult),
+                sad_per_bit: av1_set_sad_per_bit(a.qindex, a.bd),
+                mv_limits: self.block_mv_limits(a),
+                step_param: 5,
+                allow_hp: motion.precision == MV_SUBPEL_HIGH,
+                force_integer_mv: motion.precision == MV_SUBPEL_NONE,
+                forced_stop: 0,
+                iters_per_step: if self.speed == 1 { 2 } else { 1 },
+            },
+            start,
+            a.bd,
+            self.speed,
+            self.search_method(a.qindex),
+            second_pred,
+            joint,
+        )
     }
 
     fn tpl_mv_limits(&self, (y, x): (usize, usize)) -> FullMvLimits {
@@ -196,12 +407,60 @@ impl InterPartitionModel {
         &self,
         src: &[u16],
         src_stride: usize,
-        (y, x): (usize, usize),
+        pos: (usize, usize),
         center: (i32, i32),
+        motion_costs: &DvCosts,
         config: &crate::tpl_model::TplAnalysisConfig,
     ) -> crate::inter_me::SubpelResult {
+        let p = self.tpl_motion_params(src, src_stride, pos, center, motion_costs, config);
+        crate::inter_me::tpl_motion_search(
+            &p,
+            config.bit_depth,
+            config.skip_sad_rows,
+            config.search_method,
+            self.speed,
+            config.mesh_threshold,
+        )
+    }
+
+    pub(crate) fn tpl_compound_mv(
+        &self,
+        src: &[u16],
+        src_stride: usize,
+        pos: (usize, usize),
+        start: (i32, i32),
+        reference_mv: (i32, i32),
+        motion_costs: &DvCosts,
+        config: &crate::tpl_model::TplAnalysisConfig,
+        second_pred: &[u16],
+    ) -> ((i32, i32), u32) {
+        let mut p =
+            self.tpl_motion_params(src, src_stride, pos, reference_mv, motion_costs, config);
+        // TPL's joint search prices full-pixel motion using the initial
+        // single-reference vector. Its fractional refinement uses variance.
+        p.error_per_bit = 0;
+        crate::inter_me::compound_motion_search(
+            &p,
+            start,
+            config.bit_depth,
+            self.speed,
+            config.search_method,
+            second_pred,
+            true,
+        )
+    }
+
+    fn tpl_motion_params<'a>(
+        &'a self,
+        src: &'a [u16],
+        src_stride: usize,
+        (y, x): (usize, usize),
+        center: (i32, i32),
+        motion_costs: &'a DvCosts,
+        config: &crate::tpl_model::TplAnalysisConfig,
+    ) -> SingleMotionSearchParams<'a> {
         const SIZE: usize = 16;
-        let p = SingleMotionSearchParams {
+        SingleMotionSearchParams {
             src,
             src_off: y * src_stride + x,
             src_stride,
@@ -211,7 +470,7 @@ impl InterPartitionModel {
             w: SIZE,
             h: SIZE,
             ref_mv: center,
-            dv: &self.mv_costs,
+            dv: motion_costs,
             error_per_bit: av1_set_error_per_bit(config.rdmult),
             sad_per_bit: av1_set_sad_per_bit(config.qindex, config.bit_depth),
             mv_limits: self.tpl_mv_limits((y, x)),
@@ -220,15 +479,7 @@ impl InterPartitionModel {
             force_integer_mv: false,
             forced_stop: i32::from(self.speed >= 3),
             iters_per_step: if self.speed <= 1 { 2 } else { 1 },
-        };
-        crate::inter_me::tpl_motion_search(
-            &p,
-            config.bit_depth,
-            config.skip_sad_rows,
-            config.search_method,
-            self.speed,
-            config.mesh_threshold,
-        )
+        }
     }
 
     pub(crate) fn temporal_filter_mv(
@@ -561,9 +812,12 @@ pub(crate) struct SimpleMotionFrame<'a> {
     pub model: &'a InterPartitionModel,
     pub env: &'a SbEncodeEnv<'a>,
     pub mv_costs: &'a DvCosts,
+    pub error_per_bit: i32,
     pub qindex: i32,
     pub allow_hp: bool,
     pub force_integer_mv: bool,
+    pub screen_content_tools: bool,
+    pub boosted: bool,
 }
 
 type MotionBlock = (i32, i32, usize);
@@ -593,8 +847,8 @@ impl SimpleMotionFrame<'_> {
         }
         let luma = env
             .ref_frame
-            .and_then(|refs| refs[0])
-            .expect("simple motion search needs LAST");
+            .and_then(|refs| refs.iter().flatten().next().copied())
+            .expect("simple motion search needs an active reference");
         let model = self.model;
         let (row, col) = (mi_row * 4, mi_col * 4);
         let (w, h) = (BLK_W_B[bsize], BLK_H_B[bsize]);
@@ -612,7 +866,7 @@ impl SimpleMotionFrame<'_> {
             h,
             ref_mv: (0, 0),
             dv: self.mv_costs,
-            error_per_bit: av1_set_error_per_bit(env.rdmult),
+            error_per_bit: self.error_per_bit,
             sad_per_bit: av1_set_sad_per_bit(self.qindex, env.bd),
             mv_limits: FullMvLimits {
                 row_min,
@@ -778,10 +1032,16 @@ impl SimpleMotionTree {
         let size = (15 - bsize) / 3;
         let short_edge = frame.env.frame_min_dim();
         let res = usize::from(short_edge >= 480) + usize::from(short_edge >= 720);
-        let threshold = if frame.model.speed < 3 {
+        let threshold = if frame.screen_content_tools {
+            if frame.model.speed < 3 {
+                return [false; 2];
+            }
+            // Aggressiveness level 0 uses the same row at all resolutions.
+            weights::SMS_RECT_THRESH_LOWER_SPEED[size]
+        } else if frame.model.speed < 3 {
             weights::SMS_RECT_THRESH_LOWER_SPEED[res * 5 + size]
         } else {
-            let agg = usize::from(frame.qindex <= 90);
+            let agg = usize::from(!frame.boosted && frame.qindex <= 90);
             weights::SMS_RECT_THRESH[agg * 15 + res * 5 + size]
         };
         if threshold == 0.0 {
@@ -811,6 +1071,10 @@ impl SimpleMotionTree {
         block: MotionBlock,
         neighbors: [Option<usize>; 2],
     ) -> SplitPruning {
+        let speed = frame.model.speed;
+        if frame.screen_content_tools && speed < 3 {
+            return SplitPruning::default();
+        }
         let (row, col, bsize) = block;
         let mut features = [0.0; 17];
         for (dst, sample) in features[..10]
@@ -821,12 +1085,16 @@ impl SimpleMotionTree {
         }
         append_context_features(&mut features[10..], frame, bsize, neighbors);
         let idx = (15 - bsize) / 3;
-        let speed = frame.model.speed;
         let [score] = split_model(idx, speed < 3).predict(features);
         let short_edge = frame.env.frame_min_dim();
         let res_idx = usize::from(short_edge >= 480) + usize::from(short_edge >= 720);
         let threshold_idx = res_idx * 5 + idx;
-        let (split_only, no_split) = if speed < 3 {
+        let (split_only, no_split) = if frame.screen_content_tools {
+            (
+                weights::SMS_SPLIT_THRESH_SCREEN_CONTENT[usize::from(res_idx > 0)][idx],
+                weights::SMS_NO_SPLIT_THRESH_AGG_3[threshold_idx],
+            )
+        } else if speed < 3 {
             let i = (speed - 1) as usize;
             (
                 weights::SMS_SPLIT_THRESH_LOWER_SPEED[i][threshold_idx],
@@ -846,7 +1114,7 @@ impl SimpleMotionTree {
         }
         SplitPruning {
             square_split_only: score > split_only,
-            disable_square_split: score < no_split,
+            disable_square_split: !frame.screen_content_tools && score < no_split,
             disable_rectangular_split: speed == 3 && score < rect_scale * no_split,
         }
     }
@@ -1059,6 +1327,7 @@ fn append_context_features(
     }
 }
 
+#[derive(Default)]
 pub(crate) struct SplitPruning {
     pub square_split_only: bool,
     pub disable_square_split: bool,

@@ -162,6 +162,7 @@ fn gen_winner(rng: &mut Rng, bsize: usize, reduced: bool) -> LeafWinner {
         uv_edge_filter_type: 0,
         tx_type_map: map,
         skip_txfm: false,
+        skip_mode_second_mv: None,
         skippable: false,
         use_intrabc: false,
         inter_tx_size: [0; 16],

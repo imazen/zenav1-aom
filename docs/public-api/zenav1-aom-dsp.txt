@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenav1-aom-dsp.txt 1873 lines (supported surface) | zenav1-aom-dsp.features.txt 0 added (features: avx512,census,rayon,trace-env) | zenav1-aom-dsp.internal.txt 132 lines (77 hidden + 89 excluded-feature)
+# files: zenav1-aom-dsp.txt 1874 lines (supported surface) | zenav1-aom-dsp.features.txt 0 added (features: avx512,census,rayon,trace-env) | zenav1-aom-dsp.internal.txt 132 lines (77 hidden + 89 excluded-feature)
 # arch-unique surface: aarch64 5 | x86_64 8
 
 ## summary
@@ -15,7 +15,7 @@
 #   pub types (struct/enum/trait/alias)       101
 #   pub consts/statics                        212
 #   pub macros                                  4
-#   free functions                            549
+#   free functions                            550
 #   inherent methods                          107
 #   struct fields                             730
 #   enum variants                              39
@@ -25,9 +25,9 @@
 #
 # per-module pub lines:
 #   (root)                            8
-#   aom_dsp                        1791
+#   aom_dsp                        1792
 
-## items (1790 lines)
+## items (1791 lines)
 
 pub mod aom_dsp
 pub mod aom_dsp::blocksize
@@ -280,6 +280,7 @@ pub fn aom_dsp::dist::highbd_masked_sad(&[u16], usize, &[u16], usize, &[u16], &[
 pub fn aom_dsp::dist::highbd_obmc_sad(&[u16], usize, &[i32], &[i32], usize, usize) -> u32
 pub fn aom_dsp::dist::highbd_sad(&[u16], usize, &[u16], usize, usize, usize) -> u32
 pub fn aom_dsp::dist::highbd_sad_avg(&[u16], usize, &[u16], usize, &[u16], usize, usize) -> u32
+pub fn aom_dsp::dist::highbd_sub_pixel_avg_variance(&[u16], usize, usize, usize, &[u16], usize, usize, usize, u8, core::option::Option<&[u16]>) -> (u32, u32)
 pub fn aom_dsp::dist::highbd_sub_pixel_variance(&[u16], usize, usize, usize, &[u16], usize, usize, usize, u8) -> (u32, u32)
 pub fn aom_dsp::dist::highbd_subtract_block(usize, usize, &mut [i16], usize, &[u16], usize, &[u16], usize)
 pub fn aom_dsp::dist::highbd_variance(&[u16], usize, &[u16], usize, usize, usize, u8) -> (u32, u32)

@@ -404,7 +404,10 @@ pub fn pack_leaf(
                 (mi_w as i32).min(env.mi_cols - mi_col),
             ),
             [i32::from(winner.ref_frame0), i32::from(winner.ref_frame1)],
-            [(winner.mv_row, winner.mv_col), (0, 0)],
+            [
+                (winner.mv_row, winner.mv_col),
+                winner.second_mv().unwrap_or_default(),
+            ],
             side,
         );
     }
@@ -511,6 +514,20 @@ pub fn pack_leaf(
     };
     // ---- 1 (INTER frame): `pack_inter_mode_mvs` (bitstream.c:1092) reduced
     //      skip → CDEF → inter prediction fields → coefficients. ----
+    let compound_skip = winner.skip_mode_second_mv.is_some();
+    if let Some(cdf) = inter_cdfs.as_deref_mut()
+        && cdf.signal_skip_mode
+        && crate::inter_rd::skip_mode::is_signaled_at_size(bsize)
+    {
+        let context = usize::from(has_above && grid.dv_at(mi_row - 1, mi_col).skip_mode)
+            + usize::from(has_left && grid.dv_at(mi_row, mi_col - 1).skip_mode);
+        aom_dsp::entropy::cdf::write_symbol(
+            enc,
+            i32::from(compound_skip),
+            &mut cdf.skip_mode[context],
+            2,
+        );
+    }
     if winner.is_inter {
         let inter_cdfs = inter_cdfs.expect("an inter leaf needs the frame's inter CDF set");
         debug_assert!(!kfs.dlf_present);
@@ -566,7 +583,14 @@ pub fn pack_leaf(
             mode_context: winner.inter_mode_context,
             motion: winner.motion,
         };
-        aom_dsp::entropy::partition::write_skip(enc, &mut kf.skip[skip_ctx], false, info.skip_txfm);
+        if !compound_skip {
+            aom_dsp::entropy::partition::write_skip(
+                enc,
+                &mut kf.skip[skip_ctx],
+                false,
+                info.skip_txfm,
+            );
+        }
         if nbr.cdef.is_some() {
             aom_dsp::entropy::partition::write_cdef(
                 enc,
@@ -591,22 +615,62 @@ pub fn pack_leaf(
             info.skip_txfm,
             sb_current_qindex,
         );
-        crate::inter_pack::write_inter_leaf_prediction(
-            enc,
-            inter_cdfs,
-            &crate::inter_pack::InterLeafCtx {
-                skip_ctx,
-                intra_inter_ctx,
-                single_ref,
+        nbr.stamp(
+            mi_row,
+            mi_col,
+            mi_w,
+            mi_h,
+            env.mi_cols,
+            env.mi_rows,
+            MiNbrKf {
+                y_mode: winner.mode as i32,
+                skip_txfm: i32::from(winner.skip_txfm),
             },
-            &info,
+            None,
         );
-        if enc.allow_update_cdf
-            && let Some(cdf) = &mut inter_cdfs.comp_inter
-            && let Some(ctx) =
-                crate::inter_costs::comp_mode_context(bsize, above_dv.as_ref(), left_dv.as_ref())
-        {
-            aom_dsp::entropy::cdf::update_cdf(&mut cdf[ctx], 0, 2);
+        if compound_skip {
+            return;
+        }
+        let comp_ctx =
+            crate::inter_costs::comp_mode_context(bsize, above_dv.as_ref(), left_dv.as_ref());
+        if let Some(compound) = winner.motion_mode.compound {
+            crate::inter_pack::write_compound_prediction(
+                enc,
+                inter_cdfs,
+                &info,
+                winner.ref_frame1,
+                compound.second_delta,
+                comp_ctx.expect("compound prediction requires at least 8x8"),
+                crate::inter_costs::compound::CompoundRefContexts::new(
+                    &rc,
+                    above_dv.as_ref(),
+                    left_dv.as_ref(),
+                ),
+                intra_inter_ctx as usize,
+            );
+            if cfg.allow_update_cdf {
+                // The encoder adapts the compound index used by RD even
+                // when the sequence omits the index from the bitstream.
+                let context = crate::inter_costs::compound::average_context(
+                    [winner.ref_frame0, winner.ref_frame1]
+                        .map(|r| inter_cdfs.reference_order_offsets[r as usize]),
+                    above_dv.as_ref(),
+                    left_dv.as_ref(),
+                );
+                aom_dsp::entropy::cdf::update_cdf(&mut inter_cdfs.compound.average[context], 1, 2);
+            }
+        } else {
+            crate::inter_pack::write_inter_leaf_prediction(
+                enc,
+                inter_cdfs,
+                &crate::inter_pack::InterLeafCtx {
+                    skip_ctx,
+                    intra_inter_ctx,
+                    single_ref,
+                },
+                &info,
+                comp_ctx,
+            );
         }
         if inter_cdfs.switchable_motion_mode {
             aom_dsp::entropy::partition::write_motion_mode(
@@ -618,10 +682,11 @@ pub fn pack_leaf(
             );
         }
         if inter_cdfs.write_interp_filter && !winner.motion_mode.skip_interp_filter {
-            let ctx = crate::interp_rd::single_ref_interp_ctx(
+            let ctx = crate::interp_rd::interp_context(
                 above_dv.as_ref(),
                 left_dv.as_ref(),
                 i32::from(winner.ref_frame0),
+                winner.motion_mode.compound.is_some(),
             );
             aom_dsp::entropy::cdf::write_symbol(
                 enc,
@@ -663,23 +728,18 @@ pub fn pack_leaf(
                 );
             }
             if cfg.allow_update_cdf && out.u.is_some() {
-                update_inter_chroma_coeffs(inter_cdfs, kf, env, &out);
+                update_search_chroma_coeffs(tile, kf, env, &out);
             }
-            pack_inter_coefficients(enc, kf, cfg, env, winner, &out);
+            pack_inter_coefficients(
+                enc,
+                kf,
+                cfg,
+                env,
+                winner,
+                &out,
+                inter_cdfs.tx_type_counts.as_deref_mut(),
+            );
         }
-        nbr.stamp(
-            mi_row,
-            mi_col,
-            mi_w,
-            mi_h,
-            env.mi_cols,
-            env.mi_rows,
-            MiNbrKf {
-                y_mode: winner.mode as i32,
-                skip_txfm: i32::from(winner.skip_txfm),
-            },
-            None,
-        );
         return;
     }
     // IntraBC COEFF-arm leaves: run the re-encode BEFORE the mode-info write.
@@ -1151,20 +1211,27 @@ pub fn pack_leaf(
 
     // ---- 4. write_tokens_b: coefficient bytes, gated on !skip_txfm (always
     //     true in the KEY intra envelope, asserted by encode_b_intra_dry). ----
+    if !winner.skip_txfm && cfg.allow_update_cdf && out.u.is_some() {
+        update_search_chroma_coeffs(tile, kf, env, &out);
+    }
     if !winner.skip_txfm && winner.use_intrabc {
-        pack_inter_coefficients(enc, kf, cfg, env, winner, &out);
+        pack_inter_coefficients(enc, kf, cfg, env, winner, &out, None);
     }
 
     // The INTRA coefficient write (av1_write_intra_coeffs_mb). Excludes the
     // intrabc COEFF arm handled above; step 5 below runs for BOTH.
     if !winner.skip_txfm && !winner.use_intrabc {
-        if cfg.allow_update_cdf
-            && out.u.is_some()
-            && let Some(inter_cdfs) = inter_cdfs
-        {
-            update_inter_chroma_coeffs(inter_cdfs, kf, env, &out);
-        }
         let uv_tx = av1_get_tx_size_uv(bsize, env.lossless, env.ss_x, env.ss_y);
+        if let Some(counts) = inter_cdfs.and_then(|cdf| cdf.tx_type_counts.as_deref_mut()) {
+            for txb in out.y.txbs.iter() {
+                record_tx_type(counts, txb, winner.tx_size);
+            }
+            for chroma in [&out.u, &out.v].into_iter().flatten() {
+                for txb in chroma.txbs.iter() {
+                    record_tx_type(counts, txb, uv_tx);
+                }
+            }
+        }
         // av1_write_intra_coeffs_mb (encodetxb.c:431-472): the 64x64-chunk
         // outer walk, planes INTERLEAVED per chunk (L, then U, then V) — the
         // decoder's read order for coding blocks > 64x64 (KB-1 encoder
@@ -1962,6 +2029,11 @@ pub fn pack_tile_lr_stop(
     let mi_cols = env.mi_cols as usize;
     let mut search_tile = TileCtxState::zeroed(mi_cols);
     search_tile.seed_search_palette(kf);
+    search_tile.motion_error_per_bit.set(
+        pick_cfg
+            .inter
+            .map(|_| crate::rd::av1_set_error_per_bit(env.rdmult)),
+    );
     let mut pack_tile_ctx = TileCtxState::zeroed(mi_cols);
     pack_tile_ctx.seed_search_palette(kf);
     let mut grid = ModeGrid::dc_screen(
@@ -2133,6 +2205,12 @@ pub fn pack_tile_lr_stop(
                 (pack_cfg.base_qindex, None)
             };
             let sb_base_rdmult = delta_q_sb_rdmult(env, pick_cfg, sb_current_qindex);
+            if dq_rows.is_some() && pick_cfg.inter.is_some() {
+                // Reinitializing the quantizer also resets errorperbit.
+                search_tile
+                    .motion_error_per_bit
+                    .set(Some(crate::rd::av1_set_error_per_bit(sb_base_rdmult)));
+            }
 
             // ALLINTRA SB-root rdmult modifier (setup_block_rdmult,
             // partition_search.c:652/5710-5722): computed ONCE per SB from
@@ -2242,6 +2320,7 @@ pub fn pack_tile_lr_stop(
                         &pack_tile_ctx.search_tx_size,
                     )),
                     inter_cdfs.as_deref(),
+                    pack_tile_ctx.search_chroma_coeff.as_deref(),
                 ));
             }
             let sb_real: Option<&crate::real_costs::RealCosts> = row_real.as_ref();
@@ -2352,10 +2431,32 @@ pub fn pack_tile_lr_stop(
                 },
             };
 
+            // GOOD refreshes displacement-vector costs from the tile CDFs
+            // before each superblock (av1_set_cost_upd_freq).
+            let dv_costs = sb_pick_cfg
+                .intrabc
+                .filter(|_| !pick_cfg.allintra && pack_cfg.allow_update_cdf && (r != 0 || c != 0))
+                .map(|_| {
+                    crate::intrabc_search::fill_dv_costs(
+                        &kf.ndvc_joints,
+                        &kf.ndvc_comp0,
+                        &kf.ndvc_comp1,
+                    )
+                });
+            if let (Some(intrabc), Some(costs)) = (&mut sb_pick_cfg.intrabc, dv_costs.as_ref()) {
+                intrabc.dv_costs = costs;
+            }
             if let (Some(inter), Some(rows)) = (&mut sb_pick_cfg.inter, &dq_rows) {
                 inter.dequant_ac = i32::from(rows.0.dequant[1]);
             }
-            if let Some(inter) = sb_pick_cfg.inter
+            // use_auto_max_partition excludes screen content and overlays.
+            // Their references still supply the other simple-motion features.
+            if !sb_pick_cfg.allow_screen_content_tools
+                && let Some(inter) = sb_pick_cfg.inter
+                && !matches!(
+                    inter.update_type,
+                    crate::rd::FrameUpdateType::Overlay | crate::rd::FrameUpdateType::IntnlOverlay
+                )
                 && let Some(model) = inter.max_partition_model
                 && let Some(max_partition) = model.predict(
                     env.src_y_frame,
@@ -2392,6 +2493,7 @@ pub fn pack_tile_lr_stop(
             if let Some(ic) = sb_pick_cfg.inter
                 && ic.max_partition_model.is_some()
                 && ic.mv_costs.is_some()
+                && let Some(index) = ic.motion_models.iter().position(Option::is_some)
             {
                 let refs = crate::partition_pick::single_mv_refs(
                     &sb_env,
@@ -2400,7 +2502,7 @@ pub fn pack_tile_lr_stop(
                     (mi_row, mi_col),
                     sb_size,
                     0,
-                    crate::inter_costs::LAST_FRAME,
+                    index as i32 + crate::inter_costs::LAST_FRAME,
                 );
                 let root_mv = if refs.ref_mv_count > 0 {
                     refs.stack[0]
@@ -2548,6 +2650,15 @@ pub fn pack_tile_lr_stop(
                 );
                 tree.expect("found implies a winning tree")
             };
+
+            if let Some(models) = sb_pick_cfg.inter.and_then(|inter| inter.inter_rd_models) {
+                let mut models = models
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for (bsize, model) in models.iter_mut().enumerate() {
+                    model.fit(bsize);
+                }
+            }
 
             // C `write_modes_sb` (bitstream.c:1625-1645): at the superblock
             // root — BEFORE the partition symbol — write every restoration
@@ -2907,6 +3018,7 @@ pub fn pack_tile_from_trees_lr(
                         &pack_tile_ctx.search_tx_size,
                     )),
                     inter_cdfs.as_deref(),
+                    pack_tile_ctx.search_chroma_coeff.as_deref(),
                 ));
             }
             let sb_real: Option<&crate::real_costs::RealCosts> = row_real.as_ref();
@@ -3000,22 +3112,22 @@ pub fn pack_tile_from_trees_lr(
     Ok(())
 }
 
-/// `av1_tokenize_sb_vartx` adapts all U transforms before all V transforms.
+/// Encoder tokenization adapts all U transforms before all V transforms.
 /// The bitstream interleaves U and V by 64x64 luma units. Once these orders
 /// diverge, keep the search CDFs separate for the rest of the tile.
-fn update_inter_chroma_coeffs(
-    inter: &mut crate::inter_costs::InterFrameCdfs,
+fn update_search_chroma_coeffs(
+    tile: &mut TileCtxState,
     kf: &KfFrameContext,
     env: &SbEncodeEnv,
     out: &crate::encode_sb::LeafEncodeOut,
 ) {
-    if inter.chroma_coeff.is_none() {
+    if tile.search_chroma_coeff.is_none() {
         if MI_SIZE_WIDE_B[out.bsize].max(MI_SIZE_HIGH_B[out.bsize]) <= 16 {
             return;
         }
-        inter.chroma_coeff = Some(kf.coeff.clone());
+        tile.search_chroma_coeff = Some(kf.coeff.clone());
     }
-    let cdfs = inter.chroma_coeff.as_mut().unwrap();
+    let cdfs = tile.search_chroma_coeff.as_mut().unwrap();
     let tx_size = av1_get_tx_size_uv(out.bsize, env.lossless, env.ss_x, env.ss_y);
     for plane in [&out.u, &out.v].into_iter().flatten() {
         for txb in plane.txbs.iter() {
@@ -3033,6 +3145,7 @@ fn update_inter_chroma_coeffs(
 }
 
 /// Write inter residuals in 64x64 chunks, interleaving the planes.
+#[allow(clippy::too_many_arguments)]
 fn pack_inter_coefficients(
     enc: &mut OdEcEnc,
     kf: &mut KfFrameContext,
@@ -3040,6 +3153,7 @@ fn pack_inter_coefficients(
     env: &SbEncodeEnv,
     winner: &LeafWinner,
     out: &crate::encode_sb::LeafEncodeOut,
+    mut tx_type_counts: Option<&mut crate::tx_type_probs::TxTypeTable>,
 ) {
     let bsize = out.bsize;
     let (mi_row, mi_col) = (out.mi_row, out.mi_col);
@@ -3147,6 +3261,7 @@ fn pack_inter_coefficients(
                         max_bh,
                         mi_row,
                         mi_col,
+                        tx_type_counts.as_deref_mut(),
                     );
                     bc += bkw;
                 }
@@ -3190,6 +3305,7 @@ fn pack_inter_coefficients(
                                 mi_row,
                                 mi_col,
                                 bsize,
+                                tx_type_counts.as_deref_mut(),
                             );
                             *cursor += 1;
                             cbc += utxw_u;
@@ -3235,6 +3351,7 @@ fn pack_vartx_txb(
     max_blocks_high: usize,
     wmi_row: i32,
     wmi_col: i32,
+    mut tx_type_counts: Option<&mut crate::tx_type_probs::TxTypeTable>,
 ) {
     if blk_row >= max_blocks_high || blk_col >= max_blocks_wide {
         return;
@@ -3264,6 +3381,7 @@ fn pack_vartx_txb(
             wmi_row,
             wmi_col,
             winner.bsize,
+            tx_type_counts,
         );
         *cursor += 1;
         return;
@@ -3292,10 +3410,17 @@ fn pack_vartx_txb(
                 max_blocks_high,
                 wmi_row,
                 wmi_col,
+                tx_type_counts.as_deref_mut(),
             );
             col += bsw;
         }
         row += bsh;
+    }
+}
+
+fn record_tx_type(counts: &mut crate::tx_type_probs::TxTypeTable, txb: &TxbEncode, tx_size: usize) {
+    if txb.eob != 0 {
+        counts[tx_size][txb.tx_type] += 1;
     }
 }
 
@@ -3315,7 +3440,11 @@ fn write_one_txb_inter(
     wmi_row: i32,
     wmi_col: i32,
     wbsize: usize,
+    tx_type_counts: Option<&mut crate::tx_type_probs::TxTypeTable>,
 ) {
+    if let Some(counts) = tx_type_counts {
+        record_tx_type(counts, txb, tx_size);
+    }
     if aom_dsp::trace_on!(aom_dsp::trace::Trace::Ctxb) {
         aom_dsp::trace_out!(
             "[wtxb] mi({wmi_row},{wmi_col}) bs={wbsize} plane={plane} eob={} tsc={} dsc={} tx={tx_size}",

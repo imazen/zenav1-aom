@@ -56,7 +56,10 @@ whereat::define_at_crate_info!();
 // The still and video entry points are always available. The implementation
 // modules are public under `__internals` for workspace consumers and tests.
 // ---------------------------------------------------------------------------
+mod inter_intra_prune;
 pub mod key_frame;
+mod mv_precision;
+mod tx_type_probs;
 pub mod video;
 
 #[cfg(feature = "__internals")]
@@ -147,6 +150,8 @@ impl_mods!(
 );
 
 mod inter_partition_weights;
+mod partition_breakout;
+mod rect_partition_prune;
 
 use aom_dsp::entropy::dec::OdEcDec;
 use aom_dsp::entropy::enc::OdEcEnc;

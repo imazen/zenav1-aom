@@ -25,6 +25,9 @@ use aom_dsp::entropy::default_cdfs::{
 };
 use aom_dsp::txb::cost_tokens_from_cdf;
 
+pub(crate) mod compound;
+use compound::{CompoundModeCdfs, CompoundModeCosts};
+
 /// `NEWMV_MODE_CONTEXTS` (enums.h:482).
 pub const NEWMV_MODE_CONTEXTS: usize = 6;
 /// `GLOBALMV_MODE_CONTEXTS` (enums.h:483).
@@ -97,7 +100,12 @@ pub struct InterFrameCdfs {
     pub(crate) switchable_interp: [[u16; 4]; 16],
     pub(crate) write_interp_filter: bool,
     pub(crate) comp_inter: Option<[[u16; 3]; 5]>,
-    pub(crate) chroma_coeff: Option<Vec<u16>>,
+    pub(crate) compound: CompoundModeCdfs,
+    pub(crate) reference_order_offsets: [i32; 8],
+    pub(crate) skip_mode: [[u16; 3]; 3],
+    pub(crate) signal_skip_mode: bool,
+    pub(crate) signal_reference_mode: bool,
+    pub(crate) tx_type_counts: Option<Box<crate::tx_type_probs::TxTypeTable>>,
     pub(crate) intra_y: [[u16; 14]; 4],
     pub(crate) motion_mode: [[u16; 4]; 22],
     pub(crate) obmc: [[u16; 3]; 22],
@@ -107,6 +115,32 @@ pub struct InterFrameCdfs {
 impl Default for InterFrameCdfs {
     fn default() -> Self {
         Self::defaults()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MotionVectorCdfs {
+    pub(crate) joints: [u16; 5],
+    pub(crate) components: [[u16; 69]; 2],
+}
+
+impl Default for MotionVectorCdfs {
+    fn default() -> Self {
+        Self {
+            joints: DEFAULT_NMV_JOINTS,
+            components: DEFAULT_NMV_COMPS,
+        }
+    }
+}
+
+impl MotionVectorCdfs {
+    pub(crate) fn costs(&self, precision: i32) -> crate::intrabc_search::DvCosts {
+        crate::intrabc_search::fill_nmv_costs(
+            precision,
+            &self.joints,
+            &self.components[0],
+            &self.components[1],
+        )
     }
 }
 
@@ -126,7 +160,12 @@ impl InterFrameCdfs {
             switchable_interp: DEFAULT_SWITCHABLE_INTERP,
             write_interp_filter: false,
             comp_inter: None,
-            chroma_coeff: None,
+            compound: CompoundModeCdfs::default(),
+            reference_order_offsets: [0; 8],
+            skip_mode: [[147, 0, 0], [12060, 0, 0], [24641, 0, 0]],
+            signal_skip_mode: false,
+            signal_reference_mode: false,
+            tx_type_counts: None,
             intra_y: DEFAULT_Y_MODE,
             motion_mode: DEFAULT_MOTION_MODE,
             obmc: DEFAULT_OBMC,
@@ -149,6 +188,7 @@ impl InterFrameCdfs {
     pub(crate) fn reset_cdf_counters(&mut self) {
         use aom_dsp::entropy::partition::reset_nmv_comp_counters;
 
+        self.compound.reset_cdf_counters();
         for row in self
             .intra_inter
             .iter_mut()
@@ -158,6 +198,7 @@ impl InterFrameCdfs {
             .chain(self.refmv.iter_mut())
             .chain(self.drl.iter_mut())
             .chain(self.comp_inter.iter_mut().flatten())
+            .chain(self.skip_mode.iter_mut())
         {
             row[2] = 0;
         }
@@ -279,6 +320,10 @@ pub struct InterModeCosts {
     pub drl_mode_cost0: [[i32; 2]; DRL_MODE_CONTEXTS],
     /// Rate of `comp_inter=0` in a search that allows mode selection.
     pub single_comp_mode_cost: Option<[i32; 5]>,
+    pub(crate) compound: CompoundModeCosts,
+    pub(crate) compound_flag_cost: Option<[i32; 5]>,
+    /// Rate of either compound skip flag value for each neighbor context.
+    pub skip_mode_cost: [[i32; 2]; 3],
     /// Motion-mode symbol costs when the frame enables switchable modes.
     pub motion_mode: Option<MotionModeCosts>,
 }
@@ -306,6 +351,19 @@ pub fn derive_inter_mode_costs(cdfs: &InterFrameCdfs) -> InterModeCosts {
                 cost_tokens_from_cdf(&mut cost, &cdf, None);
                 cost[0]
             })
+        }),
+        compound: cdfs.compound.costs(),
+        compound_flag_cost: cdfs.comp_inter.map(|rows| {
+            rows.map(|cdf| {
+                let mut cost = [0; 2];
+                cost_tokens_from_cdf(&mut cost, &cdf, None);
+                cost[1]
+            })
+        }),
+        skip_mode_cost: cdfs.skip_mode.map(|cdf| {
+            let mut cost = [0; 2];
+            cost_tokens_from_cdf(&mut cost, &cdf, None);
+            cost
         }),
         motion_mode: cdfs.switchable_motion_mode.then(|| MotionModeCosts {
             warp: cdfs.motion_mode.map(|cdf| {

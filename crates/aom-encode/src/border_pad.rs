@@ -59,6 +59,38 @@ pub fn set_pixels_to_frame_edge(
     )
 }
 
+/// Luma-pixel distances from the coding block's bottom and right edges.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameEdge {
+    pub(crate) bottom: i32,
+    pub(crate) right: i32,
+}
+
+impl FrameEdge {
+    pub(crate) fn visible(
+        self,
+        (ss_x, ss_y): (usize, usize),
+        (plane_w, plane_h): (usize, usize),
+        (col, row): (usize, usize),
+        (tx_w, tx_h): (usize, usize),
+    ) -> (usize, usize) {
+        let (width, height, _) = get_visible_dimensions(
+            self.bottom,
+            self.right,
+            ss_x as u32,
+            ss_y as u32,
+            plane_w,
+            plane_h,
+            col,
+            row,
+            tx_w,
+            tx_h,
+            true,
+        );
+        (width, height)
+    }
+}
+
 /// `ROUND_POWER_OF_TWO(v, n)` for `v >= 0`.
 const fn round_pow2(v: i32, n: u32) -> i32 {
     (v + ((1i32 << n) >> 1)) >> n

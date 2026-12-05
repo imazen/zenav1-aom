@@ -372,22 +372,7 @@ fn get_tx_mask_intra_inner(
         if p.prune_tx_type_using_stats != 0 {
             let probs = &DEFAULT_TX_TYPE_PROBS_KF[tx_size];
             let thresh = TX_TYPE_STATS_THRESH[(p.prune_tx_type_using_stats - 1) as usize][0];
-            let mut prune: u16 = 0;
-            let mut max_prob: i32 = -1;
-            let mut max_idx: usize = 0;
-            for i in 0..TX_TYPES {
-                if probs[i] > max_prob && (allowed_tx_mask & (1 << i)) != 0 {
-                    max_prob = probs[i];
-                    max_idx = i;
-                }
-                if probs[i] < thresh {
-                    prune |= 1 << i;
-                }
-            }
-            if (prune >> max_idx) & 1 != 0 {
-                prune &= !(1 << max_idx);
-            }
-            allowed_tx_mask &= !prune;
+            allowed_tx_mask = prune_tx_mask_using_stats(allowed_tx_mask, probs, thresh);
         }
         // est-rd prune / prune_tx_2D: handled by the caller's est-rd stage
         // (prune_txk_type_intra), not here.
@@ -405,6 +390,27 @@ fn get_tx_mask_intra_inner(
     };
     debug_assert!(single.is_none_or(|t| allowed_tx_mask == 1 << t));
     (allowed_tx_mask, single)
+}
+
+/// Drop low-probability transforms while keeping the best allowed type.
+pub(crate) fn prune_tx_mask_using_stats(
+    allowed: u16,
+    probs: &[i32; TX_TYPES],
+    threshold: i32,
+) -> u16 {
+    let mut prune = 0u16;
+    let mut max_prob = -1;
+    let mut max_idx = 0;
+    for (i, &prob) in probs.iter().enumerate() {
+        if prob > max_prob && (allowed & (1 << i)) != 0 {
+            max_prob = prob;
+            max_idx = i;
+        }
+        if prob < threshold {
+            prune |= 1 << i;
+        }
+    }
+    allowed & (!prune | (1 << max_idx))
 }
 
 /// `intra_mode_to_tx_type` (blockd.h): the per-intra-direction default tx
@@ -1586,10 +1592,21 @@ pub fn search_tx_type_intra_into(
     ref_best_rd: i64,
     scratch: &mut TxSearchScratch,
 ) -> Option<TxTypeSearchSummary> {
+    search_tx_type_intra_with_padding(inp, pol, ref_best_rd, false, None, scratch)
+}
+
+pub(crate) fn search_tx_type_intra_with_padding(
+    inp: &TxTypeSearchInputs,
+    pol: &TxTypeSearchPolicy,
+    ref_best_rd: i64,
+    pad_residual: bool,
+    frame_tx_type_probs: Option<(crate::rd::FrameUpdateType, &[i32; TX_TYPES])>,
+    scratch: &mut TxSearchScratch,
+) -> Option<TxTypeSearchSummary> {
     let tx_size = inp.tx_size;
     // Only the txb WIDTH is needed here now (residual stride + block_sse math);
     // the distortion measures `inp.visible_{cols,rows}`, not the full tx height.
-    let w = TXS_W[tx_size];
+    let (w, h) = (TXS_W[tx_size], TXS_H[tx_size]);
     let hbd = inp.bd > 8;
 
     // qstep from the AC dequant lane (dequant_QTX[1] >> dequant_shift).
@@ -1704,7 +1721,11 @@ pub fn search_tx_type_intra_into(
         use_intra_dct_only: pol.use_intra_dct_only,
         // sf tx_type_search.prune_tx_type_using_stats (framesize+speed dependent;
         // 0 outside the >=480p speed>=2 allintra envelope, so byte-inert there).
-        prune_tx_type_using_stats: pol.prune_tx_type_using_stats,
+        prune_tx_type_using_stats: if frame_tx_type_probs.is_some() {
+            0
+        } else {
+            pol.prune_tx_type_using_stats
+        },
         ..TxMaskParams::speed0_allintra()
     };
     let (allowed_tx_mask, txk_allowed) = if inp.plane == 0 {
@@ -1731,6 +1752,15 @@ pub fn search_tx_type_intra_into(
         (m, Some(t))
     };
     let mut allowed_tx_mask = allowed_tx_mask;
+    if txk_allowed.is_none()
+        && !tx_mask_params.use_derived_intra_tx_type_set
+        && pol.prune_tx_type_using_stats != 0
+        && let Some((update_type, probs)) = frame_tx_type_probs
+    {
+        let threshold = TX_TYPE_STATS_THRESH[(pol.prune_tx_type_using_stats - 1) as usize]
+            [update_type as usize];
+        allowed_tx_mask = prune_tx_mask_using_stats(allowed_tx_mask, probs, threshold);
+    }
 
     // Est-rd tx-type prune + search-order reorder (get_tx_mask's multi-type
     // arm, tx_search.c:1911): `num_allowed > 2 && prune_tx_type_est_rd` — no
@@ -1873,6 +1903,8 @@ pub fn search_tx_type_intra_into(
     // every entry the rate loop reads — see `XformQuantScratch::levels`).
     scratch.xq.levels.resize(aom_dsp::txb::TX_PAD_2D, 0);
     scratch.xq.cost_ctx.resize(32 * 32, 0);
+    let mut padded = (pad_residual && (inp.visible_cols < w || inp.visible_rows < h))
+        .then(|| inp.residual.to_vec());
 
     // Iterate in txk_map order (tx_search.c:2199: `tx_type = txk_map[idx]`) —
     // the natural 0..16 order unless the est-rd prune reordered it. The order
@@ -1884,6 +1916,20 @@ pub fn search_tx_type_intra_into(
             continue;
         }
         evaluated_mask |= 1 << tx_type;
+        let residual = if let Some(padded) = padded.as_mut() {
+            crate::border_pad::fill_residue_outside_frame(
+                padded,
+                w,
+                w,
+                h,
+                inp.visible_cols,
+                inp.visible_rows,
+                tx_type,
+            );
+            padded.as_slice()
+        } else {
+            inp.residual
+        };
 
         // SATD-based trellis skip (tx_search.c:2217, skip_trellis_opt_based_on
         // _satd): short-circuited when skip_trellis || threshold == UINT_MAX
@@ -1895,7 +1941,7 @@ pub fn search_tx_type_intra_into(
             skip_trellis
         } else {
             skip_trellis_opt_based_on_satd(
-                inp.residual,
+                residual,
                 tx_size,
                 tx_type,
                 inp.bd,
@@ -1947,7 +1993,7 @@ pub fn search_tx_type_intra_into(
         // three `Vec`s per candidate tx type.
         let (res, rate_cost): (XformQuantOptSummary, i32) = if !skip_trellis_this {
             let r = xform_quant_optimize_split_into(
-                inp.residual,
+                residual,
                 tx_size,
                 tx_type,
                 kind_this,
@@ -1982,7 +2028,7 @@ pub fn search_tx_type_intra_into(
             // No-trellis arm: B quant, entropy ctx computed by av1_quant,
             // rate via av1_cost_coeffs_txb (+ tx_type inside its eob>0 body).
             let xq = xform_quant_into(
-                inp.residual,
+                residual,
                 tx_size,
                 tx_type,
                 kind_this,
@@ -2543,6 +2589,8 @@ pub(crate) const BLK_H_B: [usize; 22] = [
 pub struct TxfmYrdEnv<'a> {
     // intra_avail frame geometry (see aom_dsp::entropy::partition::intra_avail).
     pub sb_size: usize,
+    /// Actual frame edges when the encoder pads transform residuals.
+    pub frame_edge: Option<crate::border_pad::FrameEdge>,
     pub bsize: usize,
     pub mi_row: i32,
     pub mi_col: i32,
@@ -2588,6 +2636,8 @@ pub struct TxfmYrdEnv<'a> {
     /// depths).
     pub coeff_costs: &'a CoeffCostSet,
     pub tx_type_costs: &'a TxTypeCosts,
+    /// Current GOOD inter-frame role and adapted transform-type probabilities.
+    pub frame_tx_type_probs: Option<(crate::rd::FrameUpdateType, &'a [[i32; TX_TYPES]; 19])>,
     // Header rates: `skip_txfm_cost[skip_ctx][0/1]` (ctx = the
     // av1_get_skip_txfm_context facade, caller-supplied) and the tx-size cost
     // table + context (get_tx_size_context facade, caller-supplied).
@@ -2977,7 +3027,7 @@ pub fn txfm_rd_in_plane_intra(
                     let bh_mi = MI_SIZE_HIGH_B[bsize] as i32;
                     let mb_to_right_edge = (env.mi_cols - bw_mi - env.mi_col) * 32; // MI_SIZE*8
                     let mb_to_bottom_edge = (env.mi_rows - bh_mi - env.mi_row) * 32;
-                    let (vis_cols, vis_rows) = get_txb_visible_dimensions(
+                    let (mut vis_cols, mut vis_rows) = get_txb_visible_dimensions(
                         bw_mi as usize * 4,
                         bh_mi as usize * 4,
                         txw,
@@ -2989,6 +3039,14 @@ pub fn txfm_rd_in_plane_intra(
                         0,
                         0,
                     );
+                    if let Some(edge) = env.frame_edge {
+                        (vis_cols, vis_rows) = edge.visible(
+                            (0, 0),
+                            (bw_mi as usize * 4, bh_mi as usize * 4),
+                            (blk_col, blk_row),
+                            (txw, txh),
+                        );
+                    }
                     let inp = TxTypeSearchInputs {
                         residual,
                         src: env.src,
@@ -3047,10 +3105,13 @@ pub fn txfm_rd_in_plane_intra(
                     // `-` panicked "attempt to subtract with overflow" at this exact site
                     // for allintra/4:2:0/qindex=98 at the true (0,0) corner -- see
                     // `pack_tile_roundtrips_true_corner`'s `allintra=true` case.
-                    let win = search_tx_type_intra_into(
+                    let win = search_tx_type_intra_with_padding(
                         &inp,
                         pol,
                         ref_best_rd.wrapping_sub(current_rd),
+                        env.frame_edge.is_some(),
+                        env.frame_tx_type_probs
+                            .map(|(update, probs)| (update, &probs[tx_size])),
                         search,
                     )
                     .expect("search_tx_type always yields a winner");
@@ -3860,6 +3921,21 @@ pub fn intra_model_rd_y(
                 env.ref_stride,
             );
 
+            if let Some(edge) = env.frame_edge {
+                let (visible_cols, visible_rows) =
+                    edge.visible((0, 0), (bw, bh), (blk_col, blk_row), (txw, txh));
+                if visible_cols < txw || visible_rows < txh {
+                    crate::border_pad::fill_residue_outside_frame(
+                        &mut walk.residual[..txw * txh],
+                        txw,
+                        txw,
+                        txh,
+                        visible_cols,
+                        visible_rows,
+                        0, // DCT_DCT
+                    );
+                }
+            }
             let tile_satd = wht_satd(
                 &walk.residual[..txw * txh],
                 txw,
