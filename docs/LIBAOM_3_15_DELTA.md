@@ -1,6 +1,22 @@
-# libaom v3.14.1 → v3.15.1 — what changed, what the port did about it
+# libaom 3.15 update history
 
-**Status 2026-10-02.** The pinned oracle (`upstream/` submodule) is **libaom v3.15.1**
+## v3.15.1 → v3.15.3
+
+The C oracle is pinned to v3.15.3 (`b141d9c4`). The Rust port follows the
+upstream Wiener solver's switch to `f64` elimination for large matrix rows
+and the variance partitioner's widened scale calculation. Both paths have
+regression tests.
+
+The Rust IntraBC search takes the current plane stride directly. The HOG
+gradient cache belongs to each tile walk, and the still-image encoder derives
+sequence dimensions from its input. Those paths already cover the assumptions
+addressed by the corresponding C fixes. The upstream `avg_16x16` accumulator
+change is in the inter partitioning path. The two patch releases changed no
+decoder source or C API signatures.
+
+## v3.14.1 → v3.15.1
+
+**Status 2026-10-02.** The oracle (`upstream/` submodule) moved to **libaom v3.15.1**
 (`44d0a577`, tag `v3.15.1`, 2026-09-21; v3.15.0 is `de4c1d1e`, 2026-08-25). It was
 `03087864` (v3.14.1). Historical `benchmarks/*.meta` keep the old SHA on purpose — they
 record what each measurement ran against.

@@ -118,9 +118,9 @@ Bulk agents append rows here as features land (rule 2). Empty at pivot start.
 
 ## Section C — ABSENT (to port), by family
 
-> **Oracle (2026-10-02):** the pinned oracle is **libaom v3.15.1** (`44d0a577`); where this section
-> says "C entry points are libaom v3.14.1" and cites line numbers, re-find the symbol. What changed between the two,
-> and what the port did about each item, is in [`docs/LIBAOM_3_15_DELTA.md`](docs/LIBAOM_3_15_DELTA.md).
+> The pinned oracle is **libaom v3.15.3** (`b141d9c4`). For historical line numbers
+> in this section, re-find the symbol in the pinned source. The update history is
+> in [`docs/LIBAOM_3_15_DELTA.md`](docs/LIBAOM_3_15_DELTA.md).
 
 Status legend: **ABSENT** = no port; **PARTIAL** = kernels/plumbing exist, search/threading/
 validation missing. Size: S (≤1 day), M (1–3 days), L (multi-day → decompose). C entry
