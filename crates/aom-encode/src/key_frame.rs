@@ -215,6 +215,8 @@ pub struct ColorDescription {
     pub matrix_coefficients: u32,
     /// `AOM_CR_FULL_RANGE` when true, `AOM_CR_STUDIO_RANGE` when false.
     pub full_range: bool,
+    /// AV1 4:2:0 chroma position. 0 is unknown, 1 is vertical and 2 is colocated.
+    pub chroma_sample_position: u8,
 }
 
 impl Default for ColorDescription {
@@ -224,6 +226,7 @@ impl Default for ColorDescription {
             transfer_characteristics: 2,
             matrix_coefficients: 2,
             full_range: false,
+            chroma_sample_position: 0,
         }
     }
 }
@@ -834,6 +837,14 @@ impl KeyFrameConfig {
         {
             return Err(KeyFrameError::Unsupported(
                 "color: CICP code points are f(8) and must be <= 255",
+            ));
+        }
+        if cfg.color.chroma_sample_position > 2
+            || (cfg.color.chroma_sample_position != 0
+                && (cfg.monochrome || (cfg.ss_x, cfg.ss_y) != (1, 1)))
+        {
+            return Err(KeyFrameError::Unsupported(
+                "color: chroma sample position must be 0, 1 or 2 and applies only to 4:2:0",
             ));
         }
         // MC_IDENTITY means the three planes ARE G/B/R, so there is nothing to
@@ -1789,7 +1800,7 @@ pub fn derive_sequence_header(cfg: &KeyFrameConfig) -> SequenceHeaderObu {
             subsampling_x: cfg.ss_x as i32,
             subsampling_y: cfg.ss_y as i32,
             // AOM_CSP_UNKNOWN.
-            chroma_sample_position: 0,
+            chroma_sample_position: i32::from(cfg.color.chroma_sample_position),
             separate_uv_delta_q: false,
         },
         film_grain_params_present: cfg.film_grain.is_some(),

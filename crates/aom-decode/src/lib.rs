@@ -206,13 +206,13 @@ pub const EXPERIMENTAL_VIDEO: bool = cfg!(feature = "experimental-video");
 
 use enough::StopReason;
 
-// Crate-boundary info for `whereat::at!` (repo + commit + module), so the
-// optional `*_at` located-error entries link a `DecodeError` back to this
-// crate. Default-off `whereat` feature; a no-op otherwise.
-#[cfg(feature = "whereat")]
+// Crate-boundary info for located decode and pixel-view errors.
+#[cfg(any(feature = "whereat", feature = "zenpixels"))]
 whereat::define_at_crate_info!();
 
 pub mod frame;
+#[cfg(feature = "zenpixels")]
+mod pixels;
 
 // ---------------------------------------------------------------------------
 // INTERNALS. `frame` above, plus the `config`/`error` re-exports, are THE public

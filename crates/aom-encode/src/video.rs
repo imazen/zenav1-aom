@@ -185,34 +185,13 @@ impl LowDelayGoodEncoder {
 
     /// Start a low-delay stream at GOOD speed 0–3.
     pub fn new(config: GoodVideoConfig) -> Result<Self, At<KeyFrameError>> {
+        let frame_limit = config.validate().map_err(|err| at!(err))?;
         let GoodVideoConfig {
             frame: cfg,
             frame_rate: fps,
-            frame_limit,
             fast_decode,
+            ..
         } = config;
-        cfg.validate_frame_parameters().map_err(|err| at!(err))?;
-        if !(0..=3).contains(&cfg.cpu_used) {
-            return Err(at!(KeyFrameError::Unsupported(
-                "GOOD video speed must be 0 through 3"
-            )));
-        }
-        if !fps.is_finite() || fps <= 0.0 {
-            return Err(at!(KeyFrameError::Unsupported(
-                "video fps must be positive and finite"
-            )));
-        }
-        let tiles = cfg.derive_tiles().map_err(|err| at!(err))?;
-        if tiles.rows != 1 || tiles.cols != 1 {
-            return Err(at!(KeyFrameError::Unsupported(
-                "GOOD video requires a single tile"
-            )));
-        }
-        if cfg.cq_level == 0 {
-            return Err(at!(KeyFrameError::Unsupported(
-                "GOOD video requires a CQ level from 1 through 63"
-            )));
-        }
         let fast_decode = LowComplexityDecode::for_encoder(
             fast_decode,
             EncMode::Good,
@@ -221,10 +200,6 @@ impl LowDelayGoodEncoder {
             cfg.height,
             cfg.quality.sharpness as u8,
         );
-        let frame_limit = frame_limit
-            .map(|limit| i32::try_from(limit.get()))
-            .transpose()
-            .map_err(|_| at!(KeyFrameError::Unsupported("video frame limit")))?;
         let min_gf = crate::rate_model::rc_get_default_min_gf_interval(
             cfg.width as i32,
             cfg.height as i32,
@@ -345,6 +320,22 @@ impl LowDelayGoodEncoder {
             return self.encode_planned(packed.as_planes(&cfg), opts, None, None, None);
         }
         self.encode_planned(planes, opts, None, None, None)
+    }
+
+    /// Encode a zenpixels planar frame with the stream's fixed format.
+    #[cfg(feature = "zenpixels")]
+    pub fn encode_planar(
+        &mut self,
+        pixels: &zenpixels::PlanarView<'_>,
+        opts: &EncodeConfig<'_>,
+    ) -> Result<Vec<u8>, At<KeyFrameError>> {
+        let (planes, opts) = crate::pixels::prepare_planar(
+            pixels,
+            &self.cfg,
+            opts,
+            self.estimate().peak_memory_bytes,
+        )?;
+        self.encode(planes.as_planes(), &opts)
     }
 
     fn encode_planned(

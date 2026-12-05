@@ -59,6 +59,8 @@ whereat::define_at_crate_info!();
 mod inter_intra_prune;
 pub mod key_frame;
 mod mv_precision;
+#[cfg(feature = "zenpixels")]
+pub mod pixels;
 mod tx_type_probs;
 pub mod video;
 

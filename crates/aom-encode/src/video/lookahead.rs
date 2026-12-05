@@ -48,6 +48,21 @@ struct TplGroup {
 }
 
 impl LookaheadGoodEncoder {
+    /// Queue a zenpixels planar frame with the stream's fixed format.
+    #[cfg(feature = "zenpixels")]
+    pub fn encode_planar(
+        &mut self,
+        pixels: &zenpixels::PlanarView<'_>,
+        opts: &EncodeConfig<'_>,
+    ) -> Result<Option<Vec<u8>>, At<KeyFrameError>> {
+        let (planes, opts) = crate::pixels::prepare_planar(
+            pixels,
+            &self.encoder.cfg,
+            opts,
+            self.estimate().peak_memory_bytes,
+        )?;
+        self.encode(planes.as_planes(), &opts)
+    }
     /// Start a stream with a two-frame lookahead window.
     /// The group can begin once two source frames have been submitted. The
     /// pending picture is encoded by [`Self::finish`] when the input ends.

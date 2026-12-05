@@ -47,6 +47,8 @@ zenav1-aom-dsp = { path = "../aom-dsp", version = "0.0.1", default-features = fa
 # major would not type-check across the crate boundary.
 enough = "0.4.4"
 whereat = "0.1.5"
+zenpixels = { version = "0.5.0", optional = true, default-features = false }
+bytemuck = { version = "1.25", optional = true }
 
 [features]
 # Forwards `aom_dsp/census` and adds this crate's own hook (the coded-leaf
@@ -58,6 +60,7 @@ whereat = "0.1.5"
 # `--no-default-features`, which it could NOT before -- this crate depended on
 # aom-dsp with its defaults, so the switch was unreachable from outside.
 default = ["avx512"]
+zenpixels = ["dep:zenpixels", "dep:bytemuck"]
 avx512 = ["zenav1-aom-dsp/avx512"]
 census = ["zenav1-aom-dsp/census"]
 # Run the encoder's multi-worker spans (phase-1/phase-2 tile-row bands, the
@@ -87,7 +90,7 @@ archmage = { version = "0.9.33", features = ["testable_dispatch"] }
 # does not create a cycle in the library build graph (aom-decode's own
 # [dependencies] on aom-encode only applies when building aom-decode itself;
 # test binaries here are a separate compilation unit).
-zenav1-aom-decode = { path = "../aom-decode", features = ["__internals"] }
+zenav1-aom-decode = { path = "../aom-decode", features = ["__internals", "zenpixels"] }
 # AVIF container muxer -- used ONLY by the `avif_parity` test (Gate 4,
 # zenavif integration): wraps the port's byte-exact AV1 OBU frame into an
 # AVIF still, which the harness then round-trips (parse container -> extract
@@ -119,6 +122,10 @@ zenavif-parse = "0.6.2"
 name = "all"
 path = "tests/all/main.rs"
 required-features = ["__internals"]
+
+[[test]]
+name = "zenpixels"
+required-features = ["zenpixels"]
 
 # docs.rs builds the default surface; the implementation modules stay behind the
 # default-off `__internals` feature (see docs/public-api/) and are not rendered.

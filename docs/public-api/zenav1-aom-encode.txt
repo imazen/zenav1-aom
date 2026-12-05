@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenav1-aom-encode.txt 334 lines (supported surface) | zenav1-aom-encode.features.txt 0 added (features: avx512,census,rayon,trace-env) | zenav1-aom-encode.internal.txt 5156 lines (352 hidden + 8129 excluded-feature)
+# files: zenav1-aom-encode.txt 335 lines (supported surface) | zenav1-aom-encode.features.txt 11 added (features: avx512,census,rayon,trace-env,zenpixels) | zenav1-aom-encode.internal.txt 5156 lines (352 hidden + 8129 excluded-feature)
 # arch-unique surface: (none — portable on every target)
 
 ## summary
@@ -16,7 +16,7 @@
 #   pub consts/statics                         12
 #   free functions                             24
 #   inherent methods                           63
-#   struct fields                             142
+#   struct fields                             143
 #   enum variants                              26
 #   re-exports                                  1
 #   trait roster entries (type × trait)       134
@@ -25,9 +25,9 @@
 #
 # per-module pub lines:
 #   (root)                            8
-#   aom_encode                      294
+#   aom_encode                      295
 
-## items (302 lines)
+## items (303 lines)
 
 pub mod aom_encode
 pub use aom_encode::reconstruct_txb
@@ -103,6 +103,7 @@ pub aom_encode::key_frame::CodingTools::trellis: aom_encode::key_frame::TrellisM
 pub aom_encode::key_frame::CodingTools::use_intra_dct_only: bool
 pub aom_encode::key_frame::CodingTools::use_intra_default_tx_only: bool
 #[non_exhaustive] pub struct aom_encode::key_frame::ColorDescription
+pub aom_encode::key_frame::ColorDescription::chroma_sample_position: u8
 pub aom_encode::key_frame::ColorDescription::color_primaries: u32
 pub aom_encode::key_frame::ColorDescription::full_range: bool
 pub aom_encode::key_frame::ColorDescription::matrix_coefficients: u32
