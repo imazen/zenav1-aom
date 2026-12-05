@@ -512,29 +512,33 @@ pub fn pack_lowdelay_p(
     references[0] = Some(reference);
     pack_lowdelay_p_with_context(
         planes,
-        dims,
-        (ss_x, ss_y),
-        bd,
-        &references,
         header,
-        enable_filter_intra,
-        enable_intra_edge_filter,
-        previous_lf,
-        cpu_used,
-        enable_global_motion,
-        do_border_pad,
-        low_complexity_decode,
-        keep_reference,
-        stop,
-        None,
-        0,
-        None,
-        crate::rd::FrameUpdateType::Lf,
-        None,
-        false,
-        true,
-        None,
-        None,
+        InterFrameSettings {
+            dims,
+            subsampling: (ss_x, ss_y),
+            bd,
+            cpu_used,
+            sharpness: 0,
+            enable_filter_intra,
+            enable_intra_edge_filter,
+            enable_global_motion,
+            enable_obmc: false,
+            enable_palette: true,
+            do_border_pad,
+        },
+        InterFrameInput {
+            references: &references,
+            previous_lf,
+            low_complexity_decode,
+            keep_reference,
+            stop,
+            primary: None,
+            lf_context: None,
+            update_type: crate::rd::FrameUpdateType::Lf,
+            frame_motion: None,
+            lookahead: None,
+            tx_type_probs: None,
+        },
     )
     .map(|result| (result.tile, result.reference))
 }
@@ -598,35 +602,45 @@ pub(crate) struct FrameMotionInput<'a> {
     pub(crate) skip_mode_refs: Option<[i8; 2]>,
 }
 
-pub(crate) fn pack_lowdelay_p_with_context(
-    planes: crate::key_frame::KeyFramePlanes<'_>,
-    dims: (usize, usize),
-    (ss_x, ss_y): (usize, usize),
-    bd: u8,
-    references: &PredictionReferences<'_>,
-    header: &mut FrameHeaderObu,
-    enable_filter_intra: bool,
-    enable_intra_edge_filter: bool,
-    previous_lf: &LoopfilterHeader,
-    cpu_used: i32,
-    enable_global_motion: bool,
-    do_border_pad: bool,
-    low_complexity_decode: Option<&crate::low_complexity_decode::FrameOverrides>,
-    keep_reference: bool,
-    stop: Option<&dyn enough::Stop>,
-    primary: Option<&PFrameContext>,
-    sharpness: i32,
-    lf_context: Option<crate::lf_search::InterFilterContext>,
-    update_type: crate::rd::FrameUpdateType,
-    frame_motion: Option<FrameMotionInput<'_>>,
-    enable_obmc: bool,
-    enable_palette: bool,
-    lookahead: Option<(
-        &crate::tpl_model::TplParams,
+/// Geometry and encoder settings supplied by the caller.
+pub(crate) struct InterFrameSettings {
+    pub(crate) dims: (usize, usize),
+    pub(crate) subsampling: (usize, usize),
+    pub(crate) bd: u8,
+    pub(crate) cpu_used: i32,
+    pub(crate) sharpness: i32,
+    pub(crate) enable_filter_intra: bool,
+    pub(crate) enable_intra_edge_filter: bool,
+    pub(crate) enable_global_motion: bool,
+    pub(crate) enable_obmc: bool,
+    pub(crate) enable_palette: bool,
+    pub(crate) do_border_pad: bool,
+}
+
+/// References, lookahead statistics and options for one frame search.
+pub(crate) struct InterFrameInput<'a> {
+    pub(crate) references: &'a PredictionReferences<'a>,
+    pub(crate) previous_lf: &'a LoopfilterHeader,
+    pub(crate) low_complexity_decode: Option<&'a crate::low_complexity_decode::FrameOverrides>,
+    pub(crate) keep_reference: bool,
+    pub(crate) stop: Option<&'a dyn enough::Stop>,
+    pub(crate) primary: Option<&'a PFrameContext>,
+    pub(crate) lf_context: Option<crate::lf_search::InterFilterContext>,
+    pub(crate) update_type: crate::rd::FrameUpdateType,
+    pub(crate) frame_motion: Option<FrameMotionInput<'a>>,
+    pub(crate) lookahead: Option<(
+        &'a crate::tpl_model::TplParams,
         i32,
         crate::rd::LookaheadInterRdmult,
     )>,
-    tx_type_probs: Option<&crate::tx_type_probs::TxTypeTable>,
+    pub(crate) tx_type_probs: Option<&'a crate::tx_type_probs::TxTypeTable>,
+}
+
+pub(crate) fn pack_lowdelay_p_with_context(
+    planes: crate::key_frame::KeyFramePlanes<'_>,
+    header: &mut FrameHeaderObu,
+    settings: InterFrameSettings,
+    input: InterFrameInput<'_>,
 ) -> Result<PackedLowDelayP, enough::StopReason> {
     use crate::encode_intra::TrellisOptType;
     use crate::encode_sb::{DeltaQFrameCtx, SbEncodeEnv};
@@ -643,6 +657,32 @@ pub(crate) fn pack_lowdelay_p_with_context(
     use aom_dsp::entropy::lr::{LrFrameConfig, RESTORE_NONE};
     use aom_dsp::quant::{Dequants, Quants, av1_build_quantizer, set_q_index};
 
+    let InterFrameSettings {
+        dims,
+        subsampling: (ss_x, ss_y),
+        bd,
+        cpu_used,
+        sharpness,
+        enable_filter_intra,
+        enable_intra_edge_filter,
+        enable_global_motion,
+        enable_obmc,
+        enable_palette,
+        do_border_pad,
+    } = settings;
+    let InterFrameInput {
+        references,
+        previous_lf,
+        low_complexity_decode,
+        keep_reference,
+        stop,
+        primary,
+        lf_context,
+        update_type,
+        frame_motion,
+        lookahead,
+        tx_type_probs,
+    } = input;
     let (w, h) = dims;
     let mono = header.num_planes == 1;
     let qindex = header.quant.base_qindex;

@@ -9,8 +9,8 @@ use aom_dsp::entropy::partition::get_relative_dist;
 use whereat::{At, at};
 
 use crate::inter_frame::{
-    FrameMotionInput, LowDelayPHeaderParams, PFrameContext, RefFrame, ReferencePruning,
-    derive_lowdelay_p_frame_header, pack_lowdelay_p_with_context,
+    FrameMotionInput, InterFrameInput, InterFrameSettings, LowDelayPHeaderParams, PFrameContext,
+    RefFrame, ReferencePruning, derive_lowdelay_p_frame_header, pack_lowdelay_p_with_context,
 };
 use crate::key_frame::{
     CodingTools, EncodeConfig, EncodeEstimate, KeyFrameConfig, KeyFrameError, KeyFrameMode,
@@ -811,42 +811,46 @@ impl LowDelayGoodEncoder {
             });
         let packed = pack_lowdelay_p_with_context(
             planes,
-            (cfg.width, cfg.height),
-            (cfg.ss_x, cfg.ss_y),
-            cfg.bit_depth,
-            &prediction_refs,
             &mut header,
-            cfg.tools.enable_filter_intra,
-            cfg.tools.enable_intra_edge_filter,
-            &self.previous_lf,
-            cfg.cpu_used,
-            self.enable_global_motion,
-            cfg.quality.sharpness != 3,
-            mode.as_ref(),
-            true,
-            opts.stop,
-            primary,
-            cfg.quality.sharpness,
-            Some(crate::lf_search::InterFilterContext {
-                pyramid_level,
-                min_reference_luma,
-            }),
-            rd_update,
-            frame_motion,
-            self.enable_obmc,
-            cfg.enable_palette,
-            tpl.map(|(params, index)| {
-                let rdmult = crate::rd::LookaheadInterRdmult {
-                    update_type: rd_update,
-                    layer_depth: depth,
-                    boost_index: plan
-                        .boost_index
-                        .unwrap_or_else(|| params.low_delay_boost_index()),
-                };
-                (params, index, rdmult)
-            }),
-            (cfg.cpu_used >= 2 && cfg.width.min(cfg.height) >= 480)
-                .then(|| self.tx_type_probs.for_role(rd_update)),
+            InterFrameSettings {
+                dims: (cfg.width, cfg.height),
+                subsampling: (cfg.ss_x, cfg.ss_y),
+                bd: cfg.bit_depth,
+                cpu_used: cfg.cpu_used,
+                sharpness: cfg.quality.sharpness,
+                enable_filter_intra: cfg.tools.enable_filter_intra,
+                enable_intra_edge_filter: cfg.tools.enable_intra_edge_filter,
+                enable_global_motion: self.enable_global_motion,
+                enable_obmc: self.enable_obmc,
+                enable_palette: cfg.enable_palette,
+                do_border_pad: cfg.quality.sharpness != 3,
+            },
+            InterFrameInput {
+                references: &prediction_refs,
+                previous_lf: &self.previous_lf,
+                low_complexity_decode: mode.as_ref(),
+                keep_reference: true,
+                stop: opts.stop,
+                primary,
+                lf_context: Some(crate::lf_search::InterFilterContext {
+                    pyramid_level,
+                    min_reference_luma,
+                }),
+                update_type: rd_update,
+                frame_motion,
+                lookahead: tpl.map(|(params, index)| {
+                    let rdmult = crate::rd::LookaheadInterRdmult {
+                        update_type: rd_update,
+                        layer_depth: depth,
+                        boost_index: plan
+                            .boost_index
+                            .unwrap_or_else(|| params.low_delay_boost_index()),
+                    };
+                    (params, index, rdmult)
+                }),
+                tx_type_probs: (cfg.cpu_used >= 2 && cfg.width.min(cfg.height) >= 480)
+                    .then(|| self.tx_type_probs.for_role(rd_update)),
+            },
         )
         .map_err(|reason| at!(KeyFrameError::Cancelled(reason)))?;
         let frame = packed
