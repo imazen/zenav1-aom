@@ -652,10 +652,12 @@ impl SbEncodeEnv<'_> {
     /// tune (partition_search.c:596-659): `av1_set_ssim_rdmult`'s
     /// geometric-mean fold at `(mi_row, mi_col, bsize)` over the pre-ssim
     /// input, then the ALLINTRA `x->intra_sb_rdmult_modifier` tail. Without
-    /// a tune ([`ssim`](Self::ssim) `None`) `x->rdmult` is SB-constant and
-    /// this returns `self.rdmult`.
+    /// a tune or objective delta-q, `x->rdmult` is constant within an SB.
     pub fn node_rdmult(&self, bsize: usize, mi_row: i32, mi_col: i32) -> i32 {
         let Some(sc) = &self.ssim else {
+            if let Some(dq) = self.deltaq {
+                return dq.node_rdmult(bsize, mi_row, mi_col, self.rdmult);
+            }
             return self.rdmult;
         };
         let folded = crate::allintra_vis::ssim_fold_rdmult(
@@ -757,6 +759,10 @@ pub struct DeltaQFrameCtx<'a> {
     /// Mutually exclusive with [`perceptual_ai`](Self::perceptual_ai) (mode 3);
     /// when both are `None` the ctx is `--deltaq-mode=6` (Variance Boost).
     pub perceptual_wavelet: Option<bool>,
+    /// TPL dependency model for objective delta-q in GOOD video.
+    pub objective: Option<&'a crate::tpl_model::TplDeltaQFrame<'a>>,
+    /// Regularized SB dependency ratio and base RD multiplier for node search.
+    pub objective_sb_rdmult: Option<(f64, i32)>,
     /// `mi_size_wide[sb_size]` — the SB mi extent the mode-3 per-SB wiener
     /// window uses (unused when `perceptual_ai` is `None`).
     pub sb_mi: i32,
@@ -841,7 +847,9 @@ impl DeltaQFrameCtx<'_> {
                 raw,
             );
         }
-        if let Some(map) = self.perceptual_ai {
+        if let Some(model) = self.objective {
+            model.sb_qindex(mi_row, mi_col, running)
+        } else if let Some(map) = self.perceptual_ai {
             crate::allintra_vis::setup_delta_q_perceptual_ai(
                 map,
                 self.base_qindex,
@@ -879,6 +887,28 @@ impl DeltaQFrameCtx<'_> {
                 running,
             )
         }
+    }
+
+    pub(crate) fn with_sb_rdmult(mut self, row: i32, col: i32, rdmult: i32) -> Self {
+        self.objective_sb_rdmult = self
+            .objective
+            .map(|model| (model.sb_rd_weight(row, col), rdmult));
+        self
+    }
+
+    pub(crate) fn node_rdmult(&self, bsize: usize, row: i32, col: i32, fallback: i32) -> i32 {
+        let (Some(model), Some((weight, sb_rdmult))) = (self.objective, self.objective_sb_rdmult)
+        else {
+            return fallback;
+        };
+        model.block_rdmult(
+            row,
+            col,
+            MI_SIZE_HIGH_B[bsize] as i32,
+            MI_SIZE_WIDE_B[bsize] as i32,
+            weight,
+            sb_rdmult,
+        )
     }
 }
 

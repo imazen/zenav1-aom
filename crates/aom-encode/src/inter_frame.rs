@@ -434,6 +434,8 @@ pub fn encode_lowdelay_key_with_reference(
         true,
         false,
         false,
+        None,
+        None,
     )?;
     let (header, reference) = encoded.reference.ok_or(KeyFrameError::InternalInvariant(
         "missing key reconstruction",
@@ -526,6 +528,8 @@ pub fn pack_lowdelay_p(
         crate::rd::FrameUpdateType::Lf,
         None,
         false,
+        true,
+        None,
     )
     .map(|result| (result.tile, result.reference))
 }
@@ -580,16 +584,21 @@ pub(crate) fn pack_lowdelay_p_with_context(
     update_type: crate::rd::FrameUpdateType,
     frame_motion: Option<FrameMotionInput<'_>>,
     enable_obmc: bool,
+    enable_palette: bool,
+    lookahead: Option<(&crate::tpl_model::TplParams, i32, u8)>,
 ) -> Result<PackedLowDelayP, enough::StopReason> {
     use crate::encode_intra::TrellisOptType;
-    use crate::encode_sb::SbEncodeEnv;
+    use crate::encode_sb::{DeltaQFrameCtx, SbEncodeEnv};
     use crate::intra_uv_rd::UvLoopPolicy;
     use crate::lf_search::{
         LfSearchFrame, build_lf_mi_grid, pick_inter_filter_level, skip_inter_luma_filter,
     };
     use crate::pack::{LrPackParams, pack_tile_from_trees_lr, pack_tile_lr_stop};
     use crate::partition_pick::PickFrameCfg;
-    use crate::rd::{EncMode, FrameUpdateType, TuneMetric, av1_compute_rd_mult_based_on_qindex};
+    use crate::rd::{
+        EncMode, FrameUpdateType, LookaheadInterRdmult, TuneMetric,
+        av1_compute_rd_mult_based_on_qindex,
+    };
     use crate::real_costs::derive_real_costs;
     use crate::speed_features::SpeedFeatures;
     use aom_dsp::entropy::enc::OdEcEnc;
@@ -671,14 +680,36 @@ pub(crate) fn pack_lowdelay_p_with_context(
     let inter_init = || primary.map_or_else(InterFrameCdfs::defaults, |ctx| ctx.inter.clone());
     let mut kf_write = kf_init();
     let frame_real = derive_real_costs(&kf_write, enable_filter_intra, None);
-    let rdmult = av1_compute_rd_mult_based_on_qindex(
-        bd,
-        update_type,
-        qindex,
-        TuneMetric::Psnr,
-        EncMode::Good,
-    );
     let boosted = update_type == FrameUpdateType::Gf;
+    let lookahead_rd = lookahead.map(|(tpl, _, layer_depth)| LookaheadInterRdmult {
+        update_type,
+        layer_depth,
+        boost_index: tpl.low_delay_boost_index(),
+    });
+    let rdmult = lookahead_rd.map_or_else(
+        || {
+            av1_compute_rd_mult_based_on_qindex(
+                bd,
+                update_type,
+                qindex,
+                TuneMetric::Psnr,
+                EncMode::Good,
+            )
+        },
+        |rd| rd.at_qindex(qindex, bd),
+    );
+    let objective_deltaq = lookahead.filter(|_| boosted).and_then(|(tpl, index, _)| {
+        let mut model = tpl.objective_delta_q(index, bd, qindex, sb_mi)?;
+        model.inter_rdmult = lookahead_rd;
+        Some(model)
+    });
+    let delta_q_present = objective_deltaq.as_ref().is_some_and(|model| {
+        (0..n_sb_y)
+            .any(|r| (0..n_sb_x).any(|c| model.sb_qindex(r * sb_mi, c * sb_mi, qindex) != qindex))
+    });
+    let delta_q_res = crate::tpl_model::OBJECTIVE_DELTA_Q_RES;
+    header.delta_q.delta_q_present = delta_q_present;
+    header.delta_q.delta_q_res = if delta_q_present { delta_q_res } else { 1 };
 
     // Start from the primary reference context or the spec defaults. The
     // frame-init cost tables derive from these CDFs and adapt through the pack
@@ -757,7 +788,20 @@ pub(crate) fn pack_lowdelay_p_with_context(
         enable_optimize_b: TrellisOptType::NoEstimateYrdTrellisOpt,
         qm_levels: None,
         tune: Default::default(),
-        deltaq: None,
+        deltaq: objective_deltaq.as_ref().map(|model| DeltaQFrameCtx {
+            quants: &quants,
+            deq: &deq,
+            base_qindex: qindex,
+            delta_q_res,
+            deltaq_strength: 0,
+            perceptual_ai: None,
+            perceptual_wavelet: None,
+            objective: Some(model),
+            objective_sb_rdmult: None,
+            sb_mi,
+            delta_lf_present: false,
+            nonrd: false,
+        }),
         use_chroma_trellis_rd_mult: false,
         coeff_costs_y: &frame_real.coeff_costs_y,
         coeff_costs_uv: &frame_real.coeff_costs_uv,
@@ -838,9 +882,10 @@ pub(crate) fn pack_lowdelay_p_with_context(
         min_partition_size: 0,
         enable_1to4_partitions: true,
         enable_ab_partitions: true,
-        allow_screen_content_tools: false,
+        allow_screen_content_tools: header.allow_screen_content_tools,
         qm_levels: None,
-        palette_costs: None,
+        palette_costs: (header.allow_screen_content_tools && enable_palette)
+            .then_some(&frame_real.palette_costs),
         intrabc: None,
         search_allow_intrabc: false,
     };
@@ -850,9 +895,9 @@ pub(crate) fn pack_lowdelay_p_with_context(
         signal_gate: qindex > 0,
         allow_update_cdf: !header.prefix.disable_cdf_update,
         base_qindex: qindex,
-        delta_q_present: false,
-        delta_q_res: 0,
-        allow_screen_content_tools: false,
+        delta_q_present,
+        delta_q_res: if delta_q_present { delta_q_res } else { 0 },
+        allow_screen_content_tools: header.allow_screen_content_tools,
         allow_intrabc: false,
         search_allow_intrabc: false,
         // KB-42: `select_tx_mode` (rdopt_utils.h:390-400) reads the SEARCH-time

@@ -41,6 +41,12 @@
 
 use aom_dsp::quant::av1_dc_quant_qtx;
 
+mod analysis;
+mod delta_q;
+pub use analysis::{TplAnalysisConfig, analyze_single_reference_frame};
+pub(crate) use delta_q::OBJECTIVE_DELTA_Q_RES;
+pub use delta_q::TplDeltaQFrame;
+
 /// `TPL_EPSILON` (tpl_model.h:107).
 const TPL_EPSILON: f64 = 0.0000001;
 
@@ -464,6 +470,110 @@ impl TplParams {
             .is_some_and(|f| f.is_valid)
     }
 
+    /// Whether GOOD fast-decode level 1 can bypass reference-frame MVs.
+    ///
+    /// The caller must have enabled temporal MVs for this frame and selected
+    /// level 1. The decision needs the current frame's TPL motion search
+    /// results, frame-global models and projected 8×8 motion field. An absent
+    /// motion field contributes no temporal predictors.
+    #[must_use]
+    pub fn should_disable_reference_mvs(
+        &self,
+        gf_frame_index: i32,
+        field: Option<aom_dsp::entropy::dv_ref::TplField<'_>>,
+        global_motion: &[aom_dsp::inter::warp::WarpedMotionParams; INTER_REFS_PER_FRAME],
+        (qindex, speed): (i32, i32),
+        (allow_high_precision, force_integer): (bool, bool),
+    ) -> bool {
+        use aom_dsp::entropy::dv_ref::{get_mv_projection, lower_mv_precision};
+
+        if !(1..=3).contains(&speed) || !self.tpl_stats_ready(gf_frame_index) {
+            return false;
+        }
+        let frame = &self.frames[gf_frame_index as usize];
+        let shift = self.tpl_stats_block_mis_log2;
+        let step = 1i32 << shift;
+        // GOOD speed 3 runs TPL with quarter-pel precision.
+        let allow_hp = allow_high_precision && speed < 3;
+        let lower = |(mut row, mut col)| {
+            lower_mv_precision(&mut row, &mut col, allow_hp, force_integer);
+            (row, col)
+        };
+        let mv_pair = |mv: Mv| (i32::from(mv.row), i32::from(mv.col));
+        let stats = |row, col| &frame.stats[tpl_ptr_pos(row, col, frame.stride, shift) as usize];
+        let in_frame =
+            |row, col| (0..frame.mi_rows).contains(&row) && (0..frame.mi_cols).contains(&col);
+        let spatial = [
+            (-step, 0),
+            (0, -step),
+            (-step, step),
+            (-step, -step),
+            (-2 * step, 0),
+            (0, -2 * step),
+            (-3 * step, 0),
+            (0, -3 * step),
+        ];
+        let temporal = [(0, 0), (0, 2), (2, 0), (2, 2), (4, -2), (4, 4), (2, 4)];
+        let mut spatial_error = 0u64;
+        let mut best_error = 0u64;
+        for row in (0..frame.mi_rows).step_by(step as usize) {
+            for col in (0..frame.mi_cols).step_by(step as usize) {
+                let block = stats(row, col);
+                let Ok(reference) = usize::try_from(block.ref_frame_index[0]) else {
+                    continue;
+                };
+                let (mv_row, mv_col) = lower(mv_pair(block.mv[reference]));
+                let err = |(r, c): (i32, i32)| (mv_row - r).abs() + (mv_col - c).abs();
+                let model = &global_motion[reference];
+                let global_mv = if model.wmtype > crate::global_motion::TRANSLATION {
+                    const BLOCK_16X16: usize = 6;
+                    crate::global_motion::block_motion_vector(
+                        model,
+                        (row, col),
+                        BLOCK_16X16,
+                        allow_hp,
+                        force_integer,
+                    )
+                } else {
+                    (0, 0)
+                };
+                let mut best_spatial = err(global_mv);
+                for (dr, dc) in spatial {
+                    if in_frame(row + dr, col + dc) {
+                        let mv = stats(row + dr, col + dc).mv[reference];
+                        best_spatial = best_spatial.min(err(lower(mv_pair(mv))));
+                    }
+                }
+                let mut best = best_spatial;
+                if let Some(field) = field {
+                    for (dr, dc) in temporal {
+                        let (r, c) = (row + dr, col + dc);
+                        if in_frame(r, c) {
+                            let cell =
+                                field.cells[(r as usize >> 1) * field.stride + (c as usize >> 1)];
+                            if cell.valid {
+                                let mv = get_mv_projection(
+                                    i32::from(cell.row),
+                                    i32::from(cell.col),
+                                    field.cur_offset[reference + 1],
+                                    i32::from(cell.ref_frame_offset),
+                                );
+                                best = best.min(err(lower(mv)));
+                            }
+                        }
+                    }
+                }
+                spatial_error += best_spatial as u64;
+                best_error += best as u64;
+            }
+        }
+        let index = (speed - 1) as usize;
+        let min = [0.084f32, 0.087, 0.126][index];
+        let max = [0.140f32, 0.150, 0.182][index];
+        let threshold = min + (max - min) * (MAXQ - qindex) as f32 / MAXQ as f32;
+        (spatial_error - best_error) as f32 <= threshold * spatial_error as f32
+    }
+
     /// `get_frame_importance` (tpl_model.c:1942, static) — how much the rest
     /// of the GOP depends on this frame.
     ///
@@ -521,6 +631,16 @@ impl TplParams {
             row += step;
         }
         ((mc_dep_cost_base - intra_cost_base) / cbcmp_base).exp()
+    }
+
+    /// LAP projects the first frame's TPL ratio across this short shown GOP.
+    /// The first-pass blend uses the TPL boost alone for these one- or
+    /// two-frame groups.
+    pub(crate) fn low_delay_boost_index(&self) -> i32 {
+        let group_factor = (self.frames.len() as f64).sqrt();
+        let projection = 200.0 + 10.0 * group_factor;
+        let boost = (projection * self.get_frame_importance(0)).round_ties_even() as i32;
+        (boost / 100).min(15)
     }
 
     /// `av1_tpl_get_qstep_ratio` (tpl_model.c:2418) — the multiplier applied

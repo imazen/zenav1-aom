@@ -14,7 +14,7 @@ use crate::inter_me::{SingleMotionSearchParams, good_motion_mv, good_motion_sear
 use crate::inter_partition_weights as weights;
 use crate::intrabc_search::{
     DvCosts, FullMvLimits, MV_SUBPEL_HIGH, MV_SUBPEL_LOW, SiteCfg, fill_nmv_costs,
-    simple_motion_search_sse,
+    get_fullmv_from_mv, simple_motion_search_sse,
 };
 use crate::partition::PartRdStats;
 use crate::partition_pick::perpixel_variance_y;
@@ -145,6 +145,160 @@ impl InterPartitionModel {
             col_min,
             col_max,
         }
+    }
+
+    fn tpl_mv_limits(&self, (y, x): (usize, usize)) -> FullMvLimits {
+        const SIZE: i32 = 16;
+        const BORDER: i32 = 32;
+        let limits = |pos: usize, extent: usize| {
+            let pos = pos as i32;
+            let remaining = extent as i32 - pos;
+            let ext = INTERP_MARGIN as i32;
+            (
+                -(pos + BORDER - ext).min(pos + SIZE + ext),
+                (remaining - SIZE + BORDER - ext).min(remaining + ext),
+            )
+        };
+        let (row_min, row_max) = limits(y, self.height_mi_aligned);
+        let (col_min, col_max) = limits(x, self.width_mi_aligned);
+        FullMvLimits {
+            row_min,
+            row_max,
+            col_min,
+            col_max,
+        }
+    }
+
+    pub(crate) fn tpl_starting_sad(
+        &self,
+        src: &[u16],
+        src_stride: usize,
+        (y, x): (usize, usize),
+        (row, col): (i32, i32),
+    ) -> u32 {
+        let limits = self.tpl_mv_limits((y, x));
+        let row = (y + REF_MARGIN)
+            .saturating_add_signed(row.clamp(limits.row_min, limits.row_max) as isize);
+        let col = (x + REF_MARGIN)
+            .saturating_add_signed(col.clamp(limits.col_min, limits.col_max) as isize);
+        aom_dsp::dist::highbd_sad(
+            &src[y * src_stride + x..],
+            src_stride,
+            &self.reference[row * self.stride + col..],
+            self.stride,
+            16,
+            16,
+        )
+    }
+
+    /// TPL motion search uses a 32-pixel border and a separate speed preset.
+    pub(crate) fn tpl_mv(
+        &self,
+        src: &[u16],
+        src_stride: usize,
+        (y, x): (usize, usize),
+        center: (i32, i32),
+        config: &crate::tpl_model::TplAnalysisConfig,
+    ) -> crate::inter_me::SubpelResult {
+        const SIZE: usize = 16;
+        let p = SingleMotionSearchParams {
+            src,
+            src_off: y * src_stride + x,
+            src_stride,
+            refb: &self.reference,
+            ref_origin: (y + REF_MARGIN) * self.stride + x + REF_MARGIN,
+            ref_stride: self.stride,
+            w: SIZE,
+            h: SIZE,
+            ref_mv: center,
+            dv: &self.mv_costs,
+            error_per_bit: av1_set_error_per_bit(config.rdmult),
+            sad_per_bit: av1_set_sad_per_bit(config.qindex, config.bit_depth),
+            mv_limits: self.tpl_mv_limits((y, x)),
+            step_param: config.reduce_first_step_size,
+            allow_hp: config.allow_high_precision_mv,
+            force_integer_mv: false,
+            forced_stop: i32::from(self.speed >= 3),
+            iters_per_step: if self.speed <= 1 { 2 } else { 1 },
+        };
+        crate::inter_me::tpl_motion_search(
+            &p,
+            config.bit_depth,
+            config.skip_sad_rows,
+            config.search_method,
+            self.speed,
+            config.mesh_threshold,
+        )
+    }
+
+    pub(crate) fn temporal_filter_mv(
+        &self,
+        src: &[u16],
+        src_stride: usize,
+        (y, x): (usize, usize),
+        size: usize,
+        start: (i32, i32),
+        cfg: crate::temporal_filter::FilterMotionConfig,
+    ) -> crate::inter_me::SubpelResult {
+        let limits = |pos: usize, extent: usize, crop: usize| {
+            let pos = pos as i32;
+            let size = size as i32;
+            let interp = INTERP_MARGIN as i32;
+            let remaining = extent as i32 - pos;
+            let min = -(pos + cfg.border - interp).min(pos + size + interp);
+            let max = (remaining - size + cfg.border - interp).min(remaining + interp);
+            if cfg.sharpness == 3 {
+                let lower = -pos - 8;
+                let upper = (crop as i32 - pos - size + 8).max(lower);
+                (min.max(lower), max.min(upper))
+            } else {
+                (min, max)
+            }
+        };
+        let (row_min, row_max) = limits(y, self.height_mi_aligned, self.height);
+        let (col_min, col_max) = limits(x, self.width_mi_aligned, self.width);
+        let p = SingleMotionSearchParams {
+            src,
+            src_off: y * src_stride + x,
+            src_stride,
+            refb: &self.reference,
+            ref_origin: (y + REF_MARGIN) * self.stride + x + REF_MARGIN,
+            ref_stride: self.stride,
+            w: size,
+            h: size,
+            ref_mv: (0, 0),
+            dv: &self.mv_costs,
+            error_per_bit: 0,
+            sad_per_bit: 0,
+            mv_limits: FullMvLimits {
+                row_min,
+                row_max,
+                col_min,
+                col_max,
+            },
+            step_param: self.step_param,
+            allow_hp: true,
+            force_integer_mv: false,
+            forced_stop: 0,
+            iters_per_step: if self.speed == 1 { 2 } else { 1 },
+        };
+        let short_edge = self.width.min(self.height);
+        let (sad_lambda, sse_lambda) = match short_edge {
+            720.. => (8, 1),
+            480..=719 => (15, 0),
+            _ => (32, 2),
+        };
+        let full_start = (get_fullmv_from_mv(start.0), get_fullmv_from_mv(start.1));
+        let (mv, stats) = crate::intrabc_search::temporal_filter_fullpel_search(
+            &p,
+            full_start,
+            cfg.bit_depth,
+            short_edge >= 720,
+            self.speed,
+            (sad_lambda, sse_lambda),
+            (self.speed >= 3 && cfg.q_factor > 20).then_some(2),
+        );
+        crate::inter_me::temporal_filter_subpel_search(&p, mv, stats, cfg.bit_depth, self.speed)
     }
 
     /// The OBMC branch of `av1_single_motion_search` starts from the

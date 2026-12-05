@@ -606,6 +606,8 @@ fn run_tune_case(
             deltaq_strength: port.deltaq_strength,
             perceptual_ai: None, // Variance Boost (mode 6), not Perceptual-AI
             perceptual_wavelet: None, // nor Perceptual wavelet (mode 2)
+            objective: None,
+            objective_sb_rdmult: None,
             sb_mi: 0,
             delta_lf_present: false,
             nonrd: sf.use_nonrd_pick_mode,

@@ -1707,12 +1707,24 @@ pub fn derive_frame_header(
     sct: &ScreenContentDecision,
     tile_info: TileInfoHeader,
 ) -> FrameHeaderObu {
+    derive_frame_header_with_quantizer(cfg, seq, sct, tile_info, None)
+}
+
+fn derive_frame_header_with_quantizer(
+    cfg: &KeyFrameConfig,
+    seq: &SequenceHeaderObu,
+    sct: &ScreenContentDecision,
+    tile_info: TileInfoHeader,
+    qindex: Option<i32>,
+) -> FrameHeaderObu {
     let s = &seq.seq_header;
     let cc = &seq.color_config;
     let superres = cfg.superres_denom != 0;
     let coded_w = cfg.coded_width() as i32;
     let allintra = cfg.usage == 2;
-    let base_qindex = if !allintra && !seq.still_picture {
+    let base_qindex = if let Some(qindex) = qindex {
+        qindex
+    } else if !allintra && !seq.still_picture {
         use crate::ratectrl::{FrameQParams, SuperresMode};
 
         let frame = FrameQParams {
@@ -2627,6 +2639,8 @@ fn scm_trial_determine(inp: &ScmTrialInputs<'_>, sct: &mut ScreenContentDecision
             perceptual_ai: weber_map_trial.as_ref(),
             perceptual_wavelet: (quality.deltaq_mode == DeltaQMode::Perceptual)
                 .then_some(inp.is_screen_content_type),
+            objective: None,
+            objective_sb_rdmult: None,
             sb_mi: inp.sb_mi,
             delta_lf_present: quality.delta_lf,
             nonrd: false,
@@ -2967,8 +2981,17 @@ pub fn encode_key_frame_with(
     opts: &EncodeConfig<'_>,
 ) -> Result<Vec<u8>, KeyFrameError> {
     cfg.validate_configuration()?;
-    encode_key_frame_impl(planes, cfg, opts, derive_sequence_header(cfg), None, false)
-        .map(|frame| frame.unit)
+    encode_key_frame_impl(
+        planes,
+        cfg,
+        opts,
+        derive_sequence_header(cfg),
+        None,
+        false,
+        None,
+        None,
+    )
+    .map(|frame| frame.unit)
 }
 
 /// Encode the first temporal unit of the low-delay GOOD differential fixture.
@@ -2989,6 +3012,8 @@ pub fn encode_lowdelay_good_key_frame(
         false,
         false,
         false,
+        None,
+        None,
     )
     .map(|frame| frame.unit)
 }
@@ -3008,6 +3033,8 @@ pub(crate) fn encode_lowdelay_good_key_frame_impl(
     keep_reference: bool,
     enable_reference_mvs: bool,
     enable_warped_motion: bool,
+    tpl: Option<(&crate::tpl_model::TplParams, i32, i32)>,
+    unfiltered_luma: Option<&[u16]>,
 ) -> Result<EncodedKeyFrame, KeyFrameError> {
     if cfg.usage != 0 || !(0..=3).contains(&cfg.cpu_used) {
         return Err(KeyFrameError::Unsupported(
@@ -3046,6 +3073,8 @@ pub(crate) fn encode_lowdelay_good_key_frame_impl(
         seq,
         low_complexity_decode,
         keep_reference,
+        tpl,
+        unfiltered_luma,
     )
 }
 
@@ -3102,6 +3131,8 @@ fn encode_key_frame_impl(
     seq: SequenceHeaderObu,
     low_complexity_decode: Option<crate::low_complexity_decode::HdOverrides>,
     keep_reference: bool,
+    tpl: Option<(&crate::tpl_model::TplParams, i32, i32)>,
+    unfiltered_luma: Option<&[u16]>,
 ) -> Result<EncodedKeyFrame, KeyFrameError> {
     cfg.check_limits(&opts.limits)?;
     opts.check_alloc_budget(cfg.estimate().peak_memory_bytes)?;
@@ -3226,8 +3257,24 @@ fn encode_key_frame_impl(
     // downscale — so under superres it is fed the full-width source.
     let speed = cfg.cpu_used;
     let sf_probe = SpeedFeatures::set_allintra(speed, false, bd > 8);
+    let unfiltered_y = unfiltered_luma.map(|original| {
+        let mut buffer = vec![0; stride * buf_h];
+        for (row, src) in original.chunks_exact(w).enumerate() {
+            buffer[row * stride..row * stride + w].copy_from_slice(src);
+        }
+        extend_plane(&mut buffer, w, h);
+        buffer
+    });
     let mut sct = if sf_probe.use_nonrd_pick_mode && sf_probe.hybrid_intra_pickmode == 0 {
         ScreenContentDecision::detection_disabled()
+    } else if !allintra && !superres {
+        crate::screen_detect::estimate_screen_content_standard(
+            unfiltered_y.as_deref().unwrap_or(&src_y),
+            stride,
+            (w + 7) & !7,
+            (h + 7) & !7,
+            bd,
+        )
     } else if superres {
         let det_stride = w;
         crate::screen_detect::estimate_screen_content_antialiasing_aware(
@@ -3241,7 +3288,7 @@ fn encode_key_frame_impl(
         )
     } else {
         crate::screen_detect::estimate_screen_content_antialiasing_aware(
-            &src_y,
+            unfiltered_y.as_deref().unwrap_or(&src_y),
             0,
             stride,
             (w + 7) & !7,
@@ -3374,7 +3421,8 @@ fn encode_key_frame_impl(
             scm_trial_determine(&inp, &mut sct, crate::rc::base_qindex_from_cq(cfg.cq_level));
         }
     }
-    let mut p = derive_frame_header(cfg, &seq, &sct, tile_info);
+    let mut p =
+        derive_frame_header_with_quantizer(cfg, &seq, &sct, tile_info, tpl.map(|(_, _, q)| q));
     let qindex = p.quant.base_qindex;
     let coded_lossless = p.coded_lossless;
     // `av1_allow_palette` (blockd.h:1503) is `allow_screen_content_tools &&
@@ -3471,6 +3519,8 @@ fn encode_key_frame_impl(
     // (encodeframe.c:598), which never consults their maps (KB-46).
     let deltaq_live = quality.deltaq_mode != DeltaQMode::Off && qindex > 0;
     let nonrd_delta_q = sf.use_nonrd_pick_mode;
+    let objective_deltaq =
+        tpl.and_then(|(params, index, _)| params.objective_delta_q(index, bd, qindex, sb_mi));
     let weber_map = (deltaq_live && quality.deltaq_mode == DeltaQMode::PerceptualAi).then(|| {
         crate::allintra_vis::av1_set_mb_wiener_variance(
             &src_y,
@@ -3487,7 +3537,13 @@ fn encode_key_frame_impl(
             !tools.enable_intra_edge_filter,
         )
     });
-    let (sb_qindex, delta_q_present, delta_q_res) = if deltaq_live {
+    let (sb_qindex, delta_q_present, delta_q_res) = if let Some(model) = &objective_deltaq {
+        let (per_sb, used) =
+            replay_sb_qindex_tile_order(&tile_grid, n_sb_x, sb_mi, qindex, |row, col, previous| {
+                model.sb_qindex(row, col, previous)
+            });
+        (per_sb, used, crate::tpl_model::OBJECTIVE_DELTA_Q_RES)
+    } else if deltaq_live {
         let res = match quality.deltaq_mode {
             DeltaQMode::VarianceBoost => crate::allintra_vis::variance_boost_delta_q_res(qindex),
             _ => crate::allintra_vis::DELTA_Q_RES_PERCEPTUAL,
@@ -3665,19 +3721,23 @@ fn encode_key_frame_impl(
         tx_type_costs: &real.tx_type_costs_y,
         qm_levels,
         tune,
-        deltaq: delta_q_present.then_some(crate::encode_sb::DeltaQFrameCtx {
-            quants: &quants,
-            deq: &deq,
-            base_qindex: qindex,
-            delta_q_res,
-            deltaq_strength: quality.deltaq_strength,
-            perceptual_ai: weber_map.as_ref(),
-            perceptual_wavelet: (quality.deltaq_mode == DeltaQMode::Perceptual)
-                .then_some(sct.is_screen_content_type),
-            sb_mi,
-            delta_lf_present,
-            nonrd: nonrd_delta_q,
-        }),
+        deltaq: (delta_q_present || objective_deltaq.is_some()).then_some(
+            crate::encode_sb::DeltaQFrameCtx {
+                quants: &quants,
+                deq: &deq,
+                base_qindex: qindex,
+                delta_q_res,
+                deltaq_strength: quality.deltaq_strength,
+                perceptual_ai: weber_map.as_ref(),
+                perceptual_wavelet: (quality.deltaq_mode == DeltaQMode::Perceptual)
+                    .then_some(sct.is_screen_content_type),
+                objective: objective_deltaq.as_ref(),
+                objective_sb_rdmult: None,
+                sb_mi,
+                delta_lf_present,
+                nonrd: nonrd_delta_q,
+            },
+        ),
     };
     // `--disable-trellis-quant`: the search runs trellis iff
     // `is_trellis_used(opt, DRY_RUN_NORMAL)`; the CLI tx-type toggles override

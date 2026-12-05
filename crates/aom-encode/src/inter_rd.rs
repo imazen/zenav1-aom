@@ -1936,6 +1936,11 @@ fn evaluate_inter_prediction(
     } else if let Some(filter) = fixed_filter {
         let rate = a.interp_costs.0[a.interp_ctx][filter as usize];
         (usize::from(filter), rate, predict(filter))
+    } else if cpu_used >= 2 {
+        // GOOD enables adaptive search at speed 2. The one-pass encoder
+        // leaves interp_filter_search_mask zero, so only regular is tried.
+        let rate = a.interp_costs.0[a.interp_ctx][crate::interp_rd::EIGHTTAP_REGULAR];
+        (crate::interp_rd::EIGHTTAP_REGULAR, rate, predict(0))
     } else {
         let mut predicted = None;
         let (filter, rate) = crate::interp_rd::pick_interp_filter(

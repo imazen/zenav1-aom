@@ -10,28 +10,29 @@
 ## summary
 #
 #   pub modules                                83
-#   pub types (struct/enum/trait/alias)       302
+#   pub types (struct/enum/trait/alias)       304
 #   pub consts/statics                        641
-#   free functions                            638
-#   inherent methods                         1013
-#   struct fields                            2030
+#   free functions                            639
+#   inherent methods                         1021
+#   struct fields                            2032
 #   enum variants                             177
 #   re-exports                                  1
-#   trait roster entries (type × trait)      1180
-#   auto-trait-complete types                 279
+#   trait roster entries (type × trait)      1186
+#   auto-trait-complete types                 281
 #   auto-trait exceptions                      10
 #
 # per-module pub lines:
 #   (root)                           22
-#   aom_encode                     4855
+#   aom_encode                     4868
 #   u16                               4
 #   u8                                4
 
-## items (4849 lines)
+## items (4862 lines)
 
 #[non_exhaustive] pub enum aom_encode::low_complexity_decode::SplitPartitionPenalty
 #[non_exhaustive] pub struct aom_encode::low_complexity_decode::FrameOverrides
 #[non_exhaustive] pub struct aom_encode::low_complexity_decode::HdOverrides
+#[non_exhaustive] pub struct aom_encode::tpl_model::TplAnalysisConfig
 #[repr(C)] pub struct aom_encode::firstpass::FirstpassStats [also: aom_encode::pass2_model]
 #[repr(C)] pub struct aom_encode::firstpass::FrameStats
 #[repr(i32)] pub enum aom_encode::nonrd_inter::SubpelForceStop
@@ -193,6 +194,8 @@ pub aom_encode::encode_sb::DeltaQFrameCtx::delta_q_res: i32
 pub aom_encode::encode_sb::DeltaQFrameCtx::deltaq_strength: u32
 pub aom_encode::encode_sb::DeltaQFrameCtx::deq: &'a aom_dsp::quant::build_quantizer::Dequants
 pub aom_encode::encode_sb::DeltaQFrameCtx::nonrd: bool
+pub aom_encode::encode_sb::DeltaQFrameCtx::objective: core::option::Option<&'a aom_encode::tpl_model::TplDeltaQFrame<'a>>
+pub aom_encode::encode_sb::DeltaQFrameCtx::objective_sb_rdmult: core::option::Option<(f64, i32)>
 pub aom_encode::encode_sb::DeltaQFrameCtx::perceptual_ai: core::option::Option<&'a aom_encode::allintra_vis::WeberVarMap>
 pub aom_encode::encode_sb::DeltaQFrameCtx::perceptual_wavelet: core::option::Option<bool>
 pub aom_encode::encode_sb::DeltaQFrameCtx::quants: &'a aom_dsp::quant::build_quantizer::Quants
@@ -4235,6 +4238,12 @@ pub fn aom_encode::tpl_model::GopLengthVerdict::assert_fields_are_eq(&self)
 pub fn aom_encode::tpl_model::GopLengthVerdict::clone(&self) -> aom_encode::tpl_model::GopLengthVerdict
 pub fn aom_encode::tpl_model::GopLengthVerdict::eq(&self, &aom_encode::tpl_model::GopLengthVerdict) -> bool
 pub fn aom_encode::tpl_model::GopLengthVerdict::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub fn aom_encode::tpl_model::TplAnalysisConfig::clone(&self) -> aom_encode::tpl_model::TplAnalysisConfig
+pub fn aom_encode::tpl_model::TplAnalysisConfig::good((usize, usize), u8, i32, i32, (i32, i32), (bool, bool, bool), bool) -> Self
+pub fn aom_encode::tpl_model::TplDeltaQFrame<'_>::block_rdmult(&self, i32, i32, i32, i32, f64, i32) -> i32
+pub fn aom_encode::tpl_model::TplDeltaQFrame<'_>::sb_qindex(&self, i32, i32, i32) -> i32
+pub fn aom_encode::tpl_model::TplDeltaQFrame<'_>::sb_rd_weight(&self, i32, i32) -> f64
+pub fn aom_encode::tpl_model::TplDeltaQFrame<'a>::clone(&self) -> aom_encode::tpl_model::TplDeltaQFrame<'a>
 pub fn aom_encode::tpl_model::TplDepFrame::clone(&self) -> aom_encode::tpl_model::TplDepFrame
 pub fn aom_encode::tpl_model::TplDepFrame::default() -> aom_encode::tpl_model::TplDepFrame
 pub fn aom_encode::tpl_model::TplDepFrame::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
@@ -4249,7 +4258,9 @@ pub fn aom_encode::tpl_model::TplParams::default() -> aom_encode::tpl_model::Tpl
 pub fn aom_encode::tpl_model::TplParams::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn aom_encode::tpl_model::TplParams::init_tpl_stats(&mut self)
 pub fn aom_encode::tpl_model::TplParams::mc_flow_synthesizer(&mut self, usize, i32, i32)
+pub fn aom_encode::tpl_model::TplParams::objective_delta_q(&self, i32, u8, i32, i32) -> core::option::Option<aom_encode::tpl_model::TplDeltaQFrame<'_>>
 pub fn aom_encode::tpl_model::TplParams::set_tpl_stats_block_size(&mut self)
+pub fn aom_encode::tpl_model::TplParams::should_disable_reference_mvs(&self, i32, core::option::Option<aom_dsp::entropy::dv_ref::TplField<'_>>, &[aom_dsp::inter::warp::WarpedMotionParams; 7], (i32, i32), (bool, bool)) -> bool
 pub fn aom_encode::tpl_model::TplParams::tpl_compute_frame_mv_entropy(&aom_encode::tpl_model::TplDepFrame, u8) -> f64
 pub fn aom_encode::tpl_model::TplParams::tpl_get_q_index(&self, i32, i32, u8) -> i32
 pub fn aom_encode::tpl_model::TplParams::tpl_get_qstep_ratio(&self, i32) -> f64
@@ -4265,6 +4276,7 @@ pub fn aom_encode::tpl_model::TplTxfmStats::clone(&self) -> aom_encode::tpl_mode
 pub fn aom_encode::tpl_model::TplTxfmStats::default() -> Self
 pub fn aom_encode::tpl_model::TplTxfmStats::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn aom_encode::tpl_model::TplTxfmStats::init(&mut self)
+pub fn aom_encode::tpl_model::analyze_single_reference_frame(&aom_encode::inter_frame::RefFrame, [core::option::Option<(&aom_encode::inter_frame::RefFrame, &aom_encode::inter_frame::RefFrame)>; 7], &aom_encode::tpl_model::TplAnalysisConfig, core::option::Option<&dyn enough::Stop>) -> core::result::Result<(aom_encode::tpl_model::TplDepFrame, aom_encode::inter_frame::RefFrame), enough::reason::StopReason>
 pub fn aom_encode::tpl_model::coded_to_superres_mi(i32, i32) -> i32
 pub fn aom_encode::tpl_model::compare_sad(i32, i32) -> core::cmp::Ordering
 pub fn aom_encode::tpl_model::delta_rate_cost(i64, i64, i64, i32) -> i64
@@ -4831,6 +4843,7 @@ pub struct aom_encode::speed_features::SpeedFeatures
 pub struct aom_encode::temporal_filter::TfFilterParams
 pub struct aom_encode::temporal_filter::TfPlane<'a, P>
 pub struct aom_encode::temporal_filter::TfPlaneMut<'a, P>
+pub struct aom_encode::tpl_model::TplDeltaQFrame<'a>
 pub struct aom_encode::tpl_model::TplDepFrame
 pub struct aom_encode::tpl_model::TplDepStats
 pub struct aom_encode::tpl_model::TplParams
@@ -4879,7 +4892,7 @@ pub type aom_encode::tx_search::TxbWinners = smallvec::SmallVec<[aom_encode::tx_
 pub type aom_encode::var_part::Leaf8x8 = (u32, i32)
 pub use aom_encode::intrabc_search::DEFAULT_TXFM_PARTITION_CDF
 
-## trait impls (258 types)
+## trait impls (260 types)
 
 aom_encode::BlockContext<'a>: TrivialClone
 aom_encode::OptimizeInputs<'a>: TrivialClone
@@ -5106,6 +5119,8 @@ aom_encode::temporal_filter::TfFilterParams: Clone, Debug
 aom_encode::temporal_filter::TfPlane<'a, P>: Clone, Copy, Debug
 aom_encode::temporal_filter::TfPlaneMut<'a, P>: Debug
 aom_encode::tpl_model::GopLengthVerdict: Clone, Copy, Debug, Eq, PartialEq, TrivialClone
+aom_encode::tpl_model::TplAnalysisConfig: Clone, Copy, TrivialClone
+aom_encode::tpl_model::TplDeltaQFrame<'a>: Clone, Copy, TrivialClone
 aom_encode::tpl_model::TplDepFrame: Clone, Debug, Default
 aom_encode::tpl_model::TplDepStats: Clone, Copy, Debug, Default, Eq, PartialEq, TrivialClone
 aom_encode::tpl_model::TplParams: Clone, Debug, Default
@@ -5142,7 +5157,7 @@ u8: aom_encode::lf_search::LfTrialPixel, aom_encode::temporal_filter::TfPixel, a
 
 ## auto traits
 
-279 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+281 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 aom_encode::encode_sb::TileCtxState: !Freeze !RefUnwindSafe !Sync
 aom_encode::inter_pred_enc::PixelsMut<'a>: !UnwindSafe
 aom_encode::intra_uv_rd::CflPredict<'a>: !UnwindSafe

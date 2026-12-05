@@ -426,6 +426,139 @@ fn native_good_fast_decode_sharpness_three_is_disabled() {
 }
 
 #[test]
+fn native_good_fast_decode_lookahead_prunes_temporal_mvs() {
+    let mut frame = base("lookahead-temporal-mvs", 720, 720, false, 42);
+    frame.bd = 10;
+    frame.y.fill(66 << 2);
+    frame.u.fill(154 << 2);
+    frame.v.fill(105 << 2);
+    for speed in 1..=3 {
+        frame.speed = speed;
+        let mut clip = MultiFrameEncodeCell::translational(&frame, 0, 0);
+        clip.frames.resize(9, clip.frames[0].clone());
+        for fast_decode in [false, true] {
+            let units = assert_lowdelay_video_matches_libaom(
+                &clip,
+                false,
+                9,
+                LowDelayTestTools {
+                    temporal_mvs: true,
+                    lookahead: true,
+                    fast_decode,
+                    ..Default::default()
+                },
+            );
+            let parsed = parse_inter_2frame_reference(&units[..2].concat());
+            assert!(parsed.real_f1.might_allow_ref_frame_mvs);
+            assert_eq!(parsed.real_f1.allow_ref_frame_mvs, !fast_decode);
+        }
+    }
+}
+
+#[test]
+fn native_good_fast_decode_speed1_lookahead_tracks_translation() {
+    let mut frame = base("lookahead-speed1-translation", 720, 720, false, 42);
+    frame.bd = 10;
+    frame.speed = 1;
+    for plane in [&mut frame.y, &mut frame.u, &mut frame.v] {
+        for pixel in plane {
+            *pixel <<= 2;
+        }
+    }
+    let clip = MultiFrameEncodeCell::translational(&frame, 8, 0);
+    for keyframe_filter in [false, true] {
+        assert_lowdelay_video_matches_libaom(
+            &clip,
+            false,
+            2,
+            LowDelayTestTools {
+                temporal_mvs: true,
+                lookahead: true,
+                keyframe_filter,
+                ..Default::default()
+            },
+        );
+    }
+}
+
+#[test]
+fn native_good_fast_decode_carries_screen_tools_to_inter_frames() {
+    let mut frame = base("good-screen-tools", 128, 128, false, 42);
+    frame.bd = 10;
+    frame.speed = 2;
+    for (row, pixels) in frame.y.chunks_exact_mut(frame.w).enumerate() {
+        for (col, pixel) in pixels.iter_mut().enumerate() {
+            *pixel = if (row / 8 + col / 8) % 2 == 0 {
+                256
+            } else {
+                768
+            };
+        }
+    }
+    frame.u.fill(512);
+    frame.v.fill(512);
+    let clip = MultiFrameEncodeCell::translational(&frame, 0, 0);
+    let tools = LowDelayTestTools::default();
+    let oracle = libaom_lowdelay_fast_decode(&clip, false, 2, tools).concat();
+    let native = native_lowdelay_video(&clip, false, 2, tools).concat();
+    for stream in [&oracle, &native] {
+        let inter = parse_inter_2frame_reference(stream).real_f1;
+        assert!(inter.allow_screen_content_tools);
+        assert!(inter.cur_frame_force_integer_mv);
+        assert!(!inter.allow_high_precision_mv);
+    }
+    let decoded = aom_sys_ref::ref_decode_av1_stream_frame(&native, 1, frame.w, frame.h);
+    assert_eq!(decoded.y.len(), frame.y.len());
+}
+
+#[test]
+fn native_good_fast_decode_lookahead_key_deltaq_matches_libaom() {
+    use aom_dsp::entropy::header::read_uncompressed_header;
+    use aom_dsp::entropy::rb::ReadBitBuffer;
+
+    let mut config = base("lookahead-objective-deltaq", 720, 720, false, 42);
+    config.bd = 10;
+    config.speed = 3;
+    let mut clip = MultiFrameEncodeCell::translational(&config, 0, 0);
+    clip.frames.resize(5, clip.frames[0].clone());
+    for (order, frame) in clip.frames.iter_mut().enumerate() {
+        frame.u.fill(128 << 2);
+        frame.v.fill(128 << 2);
+        for (y, row) in frame.y.chunks_exact_mut(720).enumerate() {
+            for (x, pixel) in row.iter_mut().enumerate() {
+                let level = if y < 360 {
+                    128 + (y / 4 * 23 + (x.max(8 * order)) / 4 * 19) % 65
+                } else {
+                    128 + (y / 4 * 37 + x.saturating_sub(8 * order) / 4 * 13 + order * 53) % 96
+                };
+                *pixel = (level << 2) as u16;
+            }
+        }
+    }
+    let tools = LowDelayTestTools {
+        temporal_mvs: true,
+        lookahead: true,
+        ..Default::default()
+    };
+    let oracle = libaom_lowdelay_fast_decode(&clip, false, 5, tools);
+    let native = native_lowdelay_video(&clip, false, 5, tools);
+    assert!(
+        native[0] == oracle[0],
+        "objective delta-q key frame differs"
+    );
+    let stream = [native[0].as_slice(), native[2].as_slice()].concat();
+    let parsed = parse_inter_2frame_reference(&stream);
+    let key =
+        read_uncompressed_header(&mut ReadBitBuffer::new(&parsed.f0_payload), &parsed.seq_cfg);
+    for header in [key, parsed.real_f1] {
+        assert!(header.delta_q.delta_q_present);
+        assert_eq!(header.delta_q.delta_q_res, 4);
+    }
+    let golden = aom_sys_ref::ref_decode_av1_stream_frame(&native.concat(), 2, 720, 720);
+    assert_eq!(golden.y.len(), 720 * 720);
+}
+
+#[test]
 fn native_good_fast_decode_adaptive_luma_deblock_matches_libaom() {
     let mut frame = base("lowdelay-adaptive-luma-deblock", 608, 720, false, 24);
     frame.y.fill(128);
@@ -658,6 +791,8 @@ struct LowDelayTestTools {
     global_motion: bool,
     fast_decode: bool,
     sharpness: i32,
+    lookahead: bool,
+    keyframe_filter: bool,
 }
 
 impl Default for LowDelayTestTools {
@@ -669,6 +804,8 @@ impl Default for LowDelayTestTools {
             global_motion: false,
             fast_decode: true,
             sharpness: 0,
+            lookahead: false,
+            keyframe_filter: false,
         }
     }
 }
@@ -709,7 +846,7 @@ fn native_lowdelay_video(
     tools: LowDelayTestTools,
 ) -> Vec<Vec<u8>> {
     use aom_encode::key_frame::{EncodeConfig, KeyFrameConfig, KeyFramePlanes};
-    use aom_encode::video::LowDelayGoodEncoder;
+    use aom_encode::video::{LookaheadGoodEncoder, LowDelayGoodEncoder};
 
     let mut cfg = KeyFrameConfig::allintra_speed0(
         clip.w,
@@ -725,18 +862,33 @@ fn native_lowdelay_video(
     cfg.enable_cdef = postfilters;
     cfg.enable_restoration = postfilters;
     cfg.quality.sharpness = tools.sharpness;
-    let mut encoder = LowDelayGoodEncoder::new(
-        cfg,
-        30.0,
-        tools.fast_decode,
-        std::num::NonZeroU32::new(frame_limit),
-    )
-    .unwrap();
+    let limit = std::num::NonZeroU32::new(frame_limit);
+    let opts = EncodeConfig::new();
+    if tools.lookahead {
+        let mut encoder = LookaheadGoodEncoder::new(cfg, 30.0, tools.fast_decode, limit).unwrap();
+        encoder
+            .set_keyframe_temporal_filter(tools.keyframe_filter)
+            .unwrap();
+        encoder.set_reference_frame_mvs(tools.temporal_mvs).unwrap();
+        encoder.set_warped_motion(tools.warped_motion).unwrap();
+        encoder.set_obmc(tools.obmc).unwrap();
+        encoder.set_global_motion(tools.global_motion).unwrap();
+        let mut units = Vec::new();
+        for source in &clip.frames {
+            units.extend(
+                encoder
+                    .encode(KeyFramePlanes::new(&source.y, &source.u, &source.v), &opts)
+                    .expect("queue the next lookahead picture"),
+            );
+        }
+        units.extend(encoder.finish(&opts).expect("flush lookahead"));
+        return units;
+    }
+    let mut encoder = LowDelayGoodEncoder::new(cfg, 30.0, tools.fast_decode, limit).unwrap();
     encoder.set_reference_frame_mvs(tools.temporal_mvs).unwrap();
     encoder.set_warped_motion(tools.warped_motion).unwrap();
     encoder.set_obmc(tools.obmc).unwrap();
     encoder.set_global_motion(tools.global_motion).unwrap();
-    let opts = EncodeConfig::new();
     clip.frames
         .iter()
         .map(|source| {
@@ -1068,12 +1220,20 @@ fn libaom_lowdelay_fast_decode(
             pixels.flat_map(|&sample| sample.to_le_bytes()).collect()
         }
     });
+    let lookahead_args = [
+        "--lag-in-frames=2",
+        "--auto-alt-ref=0",
+        if tools.keyframe_filter {
+            "--arnr-maxframes=7"
+        } else {
+            "--arnr-maxframes=0"
+        },
+    ];
     let mut child = Command::new(env!("ZENAV1_AOMENC"))
         .args([
             "--quiet",
             "--good",
             "--passes=1",
-            "--lag-in-frames=0",
             "--end-usage=q",
             "--fps=30/1",
             "--timebase=1/30",
@@ -1085,6 +1245,11 @@ fn libaom_lowdelay_fast_decode(
             "--enable-diff-wtd-comp=0",
             "--enable-dual-filter=0",
         ])
+        .args(if tools.lookahead {
+            &lookahead_args[..]
+        } else {
+            &["--lag-in-frames=0"][..]
+        })
         .arg(format!("--limit={frame_limit}"))
         .arg(format!(
             "--enable-ref-frame-mvs={}",

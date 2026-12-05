@@ -137,6 +137,13 @@ inheritance and a golden-frame update. The encoder also lets callers enable
 temporal reference vectors, local warped prediction, OBMC and global motion
 before the first frame.
 
+`video::LookaheadGoodEncoder` queues one frame and uses TPL to select frame
+quantizers and prune temporal motion vectors in two-frame groups at GOOD
+speeds 1–3. Call `finish` to emit the last queued frame. The lookahead oracle
+covers nine-frame streams with fast-decode enabled and disabled. Use
+`set_keyframe_temporal_filter` to include the queued frame in key-frame
+filtering.
+
 | Feature | Encode | Decode |
 |---|:---:|:---:|
 | Zero-MV P frame, single superblock | ✅ byte-exact (`inter_e2e_search`) | ✅ |
@@ -148,7 +155,9 @@ before the first frame.
 | OBMC | Switchable syntax and overlap prediction | partial |
 | Global motion | Model selection and single-reference prediction | partial |
 | Compound prediction | ❌ | partial |
-| GOP structure, rate control beyond fixed-Q, TPL, temporal filtering | ❌ | n/a |
+| Two-frame GOP and TPL | Shown frames, GOOD speeds 1–3 | n/a |
+| Key-frame temporal filtering | One future frame | n/a |
+| Rate control beyond fixed-Q | ❌ | n/a |
 
 ## Status: early development
 

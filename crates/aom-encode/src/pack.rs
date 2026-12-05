@@ -349,6 +349,23 @@ pub fn kf_block_state(cfg: &PackCfg, env: &SbEncodeEnv, mib_size: i32) -> KfBloc
     }
 }
 
+fn write_inter_delta_q(
+    enc: &mut OdEcEnc,
+    kf: &mut KfFrameContext,
+    kfs: &mut KfBlockState,
+    (mi_row, mi_col): (i32, i32),
+    bsize: usize,
+    skip: i32,
+    qindex: i32,
+) {
+    let sb_mask = kfs.mib_size - 1;
+    if kfs.dq_present && (bsize != kfs.sb_size || skip == 0) && (mi_row | mi_col) & sb_mask == 0 {
+        let delta = (qindex - kfs.current_base_qindex) / kfs.dq_res;
+        aom_dsp::entropy::partition::write_delta_qindex(enc, &mut kf.delta_q, delta);
+        kfs.current_base_qindex = qindex;
+    }
+}
+
 /// Pack (`OUTPUT_ENABLED`) one `PARTITION_NONE`/rect leaf: mode-info, the
 /// luma tx-size symbol (if signaled), then every coded plane's coefficient
 /// bytes — libaom's exact `write_modes_b` order (`write_mbmi_b` -> [palette,
@@ -496,10 +513,7 @@ pub fn pack_leaf(
     //      skip → CDEF → inter prediction fields → coefficients. ----
     if winner.is_inter {
         let inter_cdfs = inter_cdfs.expect("an inter leaf needs the frame's inter CDF set");
-        assert!(
-            !kfs.dq_present && !kfs.dlf_present,
-            "inter pack: delta-q/delta-lf are off in the §3 envelope"
-        );
+        debug_assert!(!kfs.dlf_present);
         // Contexts derived from the search's fully-stamped DV grid — the same
         // reads `leaf_pick_sb_modes` used (above/left target already-coded
         // positions, whose stamps are final by pack time), so search and pack
@@ -568,6 +582,15 @@ pub fn pack_leaf(
                 cdef_strength,
             );
         }
+        write_inter_delta_q(
+            enc,
+            kf,
+            kfs,
+            (mi_row, mi_col),
+            bsize,
+            info.skip_txfm,
+            sb_current_qindex,
+        );
         crate::inter_pack::write_inter_leaf_prediction(
             enc,
             inter_cdfs,
@@ -758,7 +781,7 @@ pub fn pack_leaf(
     // A P-frame intra block codes the same coefficient and prediction tails
     // as KEY after its inter-frame mode prefix.
     if let Some(inter_cdfs) = inter_cdfs.as_deref_mut() {
-        debug_assert!(!kfs.dq_present && !kfs.dlf_present && !winner.use_intrabc);
+        debug_assert!(!kfs.dlf_present && !winner.use_intrabc);
         let above_inter = has_above && grid.dv_at(mi_row - 1, mi_col).ref_frame0 > 0;
         let left_inter = has_left && grid.dv_at(mi_row, mi_col - 1).ref_frame0 > 0;
         let skip_ctx = above_nbr.map_or(0, |m| m.skip_txfm) + left_nbr.map_or(0, |m| m.skip_txfm);
@@ -783,6 +806,15 @@ pub fn pack_leaf(
                 cdef_strength,
             );
         }
+        write_inter_delta_q(
+            enc,
+            kf,
+            kfs,
+            (mi_row, mi_col),
+            bsize,
+            info.skip,
+            sb_current_qindex,
+        );
         let ctx = aom_dsp::entropy::partition::get_intra_inter_context(
             has_above,
             above_inter,
@@ -1754,6 +1786,30 @@ pub fn pack_sb(
     );
 }
 
+fn delta_q_sb_rdmult(env: &SbEncodeEnv, pick_cfg: &PickFrameCfg, qindex: i32) -> i32 {
+    let Some(dq) = env.deltaq.filter(|dq| !dq.nonrd) else {
+        return env.rdmult;
+    };
+    if let Some(rd) = dq.objective.and_then(|model| model.inter_rdmult) {
+        return rd.at_qindex(qindex, env.bd);
+    }
+    crate::rd::av1_compute_rd_mult_based_on_qindex(
+        env.bd,
+        crate::rd::FrameUpdateType::Kf,
+        qindex,
+        if env.tune.iq_tuning {
+            crate::rd::TuneMetric::Iq
+        } else {
+            crate::rd::TuneMetric::Psnr
+        },
+        if pick_cfg.allintra {
+            crate::rd::EncMode::Allintra
+        } else {
+            crate::rd::EncMode::Good
+        },
+    )
+}
+
 /// Pack a whole tile: search ([`rd_pick_partition_real`]) then pack
 /// ([`pack_sb`]) each SB in raster order, threading two independently-
 /// progressing [`TileCtxState`]s (search's own save/restore keeps it
@@ -2076,35 +2132,7 @@ pub fn pack_tile_lr_stop(
             } else {
                 (pack_cfg.base_qindex, None)
             };
-            let sb_base_rdmult = if let Some(dq) = &env.deltaq {
-                if dq.nonrd {
-                    // `setup_block_rdmult`'s `av1_get_cb_rdmult` arm is gated
-                    // `!use_nonrd_pick_mode` (partition_search.c:621-624): on
-                    // the nonrd walk `x->rdmult` stays at frame `RDMULT` while
-                    // only the quantizer rows follow the SB qindex.
-                    env.rdmult
-                } else {
-                    // av1_compute_rd_mult at the SB's adjusted qindex
-                    // (qindex_rdmult = qindex + y_dc_delta_q, y_dc_delta_q == 0).
-                    crate::rd::av1_compute_rd_mult_based_on_qindex(
-                        env.bd,
-                        crate::rd::FrameUpdateType::Kf,
-                        sb_current_qindex,
-                        if env.tune.iq_tuning {
-                            crate::rd::TuneMetric::Iq
-                        } else {
-                            crate::rd::TuneMetric::Psnr
-                        },
-                        if pick_cfg.allintra {
-                            crate::rd::EncMode::Allintra
-                        } else {
-                            crate::rd::EncMode::Good
-                        },
-                    )
-                }
-            } else {
-                env.rdmult
-            };
+            let sb_base_rdmult = delta_q_sb_rdmult(env, pick_cfg, sb_current_qindex);
 
             // ALLINTRA SB-root rdmult modifier (setup_block_rdmult,
             // partition_search.c:652/5710-5722): computed ONCE per SB from
@@ -2143,6 +2171,9 @@ pub fn pack_tile_lr_stop(
             // mean of the 16x16 scaling factors under the whole SB, folded
             // BEFORE the ALLINTRA modifier — C's :628 -> :652 order. Then
             // every deeper node re-folds via `env.node_env` (KB-59).
+            let sb_deltaq = env
+                .deltaq
+                .map(|dq| dq.with_sb_rdmult(mi_row, mi_col, sb_base_rdmult));
             let sb_rdmult = {
                 let pre = match &env.ssim {
                     Some(sc) => crate::allintra_vis::ssim_fold_rdmult(
@@ -2155,7 +2186,9 @@ pub fn pack_tile_lr_stop(
                         mi_col,
                         sb_base_rdmult,
                     ),
-                    None => sb_base_rdmult,
+                    None => sb_deltaq.map_or(sb_base_rdmult, |dq| {
+                        dq.node_rdmult(sb_size, mi_row, mi_col, sb_base_rdmult)
+                    }),
                 };
                 crate::partition_pick::fold_intra_sb_rdmult(pre, intra_modifier)
             };
@@ -2236,6 +2269,7 @@ pub fn pack_tile_lr_stop(
                 SbEncodeEnv {
                     rdmult: sb_rdmult,
                     ssim: sb_ssim,
+                    deltaq: sb_deltaq,
                     coeff_costs_y: &sb_real.coeff_costs_y,
                     coeff_costs_uv: &sb_real.coeff_costs_uv,
                     tx_type_costs: &sb_real.tx_type_costs_y,
@@ -2249,6 +2283,7 @@ pub fn pack_tile_lr_stop(
                 SbEncodeEnv {
                     rdmult: sb_rdmult,
                     ssim: sb_ssim,
+                    deltaq: sb_deltaq,
                     rows_y: dq_rows.as_ref().map(|r| &r.0).unwrap_or(env.rows_y),
                     rows_u: dq_rows.as_ref().map(|r| &r.1).unwrap_or(env.rows_u),
                     rows_v: dq_rows.as_ref().map(|r| &r.2).unwrap_or(env.rows_v),
@@ -2317,6 +2352,9 @@ pub fn pack_tile_lr_stop(
                 },
             };
 
+            if let (Some(inter), Some(rows)) = (&mut sb_pick_cfg.inter, &dq_rows) {
+                inter.dequant_ac = i32::from(rows.0.dequant[1]);
+            }
             if let Some(inter) = sb_pick_cfg.inter
                 && let Some(model) = inter.max_partition_model
                 && let Some(max_partition) = model.predict(
@@ -2569,6 +2607,10 @@ pub fn pack_tile_lr_stop(
                 sb_current_qindex,
                 inter_cdfs.as_deref_mut(),
             );
+            // A skipped, unsplit inter superblock carries no delta-q symbol.
+            if env.deltaq.is_some_and(|dq| dq.objective.is_some()) && inter_cdfs.is_some() {
+                search_base_qindex = kfs.current_base_qindex;
+            }
             trees.push(tree);
         }
     }
@@ -2776,32 +2818,7 @@ pub fn pack_tile_from_trees_lr(
             } else {
                 (pack_cfg.base_qindex, None)
             };
-            let sb_base_rdmult = if let Some(dq) = &env.deltaq {
-                if dq.nonrd {
-                    // `av1_get_cb_rdmult` is gated `!use_nonrd_pick_mode`
-                    // (partition_search.c:621-624): the nonrd emit's trellis
-                    // rdmult stays at frame `RDMULT` here too.
-                    env.rdmult
-                } else {
-                    crate::rd::av1_compute_rd_mult_based_on_qindex(
-                        env.bd,
-                        crate::rd::FrameUpdateType::Kf,
-                        sb_current_qindex,
-                        if env.tune.iq_tuning {
-                            crate::rd::TuneMetric::Iq
-                        } else {
-                            crate::rd::TuneMetric::Psnr
-                        },
-                        if pick_cfg.allintra {
-                            crate::rd::EncMode::Allintra
-                        } else {
-                            crate::rd::EncMode::Good
-                        },
-                    )
-                }
-            } else {
-                env.rdmult
-            };
+            let sb_base_rdmult = delta_q_sb_rdmult(env, pick_cfg, sb_current_qindex);
 
             // Identical per-SB folds to pack_tile's (same inputs → same
             // values as phase 1 derived at this SB): the ALLINTRA rdmult
@@ -2837,6 +2854,9 @@ pub fn pack_tile_from_trees_lr(
             // phase 1 (same inputs → same value as the search derived for
             // this SB), then every leaf's `encode_b` re-folds via
             // `env.node_env` inside `encode_b_intra_dry` (KB-59).
+            let sb_deltaq = env
+                .deltaq
+                .map(|dq| dq.with_sb_rdmult(mi_row, mi_col, sb_base_rdmult));
             let sb_rdmult = {
                 let pre = match &env.ssim {
                     Some(sc) => crate::allintra_vis::ssim_fold_rdmult(
@@ -2849,7 +2869,9 @@ pub fn pack_tile_from_trees_lr(
                         mi_col,
                         sb_base_rdmult,
                     ),
-                    None => sb_base_rdmult,
+                    None => sb_deltaq.map_or(sb_base_rdmult, |dq| {
+                        dq.node_rdmult(sb_size, mi_row, mi_col, sb_base_rdmult)
+                    }),
                 };
                 crate::partition_pick::fold_intra_sb_rdmult(pre, intra_modifier)
             };
@@ -2894,6 +2916,7 @@ pub fn pack_tile_from_trees_lr(
                 SbEncodeEnv {
                     rdmult: sb_rdmult,
                     ssim: sb_ssim,
+                    deltaq: sb_deltaq,
                     coeff_costs_y: &sb_real.coeff_costs_y,
                     coeff_costs_uv: &sb_real.coeff_costs_uv,
                     tx_type_costs: &sb_real.tx_type_costs_y,
@@ -2907,6 +2930,7 @@ pub fn pack_tile_from_trees_lr(
                 SbEncodeEnv {
                     rdmult: sb_rdmult,
                     ssim: sb_ssim,
+                    deltaq: sb_deltaq,
                     rows_y: dq_rows.as_ref().map(|r| &r.0).unwrap_or(env.rows_y),
                     rows_u: dq_rows.as_ref().map(|r| &r.1).unwrap_or(env.rows_u),
                     rows_v: dq_rows.as_ref().map(|r| &r.2).unwrap_or(env.rows_v),
@@ -2968,6 +2992,9 @@ pub fn pack_tile_from_trees_lr(
                 sb_current_qindex,
                 inter_cdfs.as_deref_mut(),
             );
+            if env.deltaq.is_some_and(|dq| dq.objective.is_some()) && inter_cdfs.is_some() {
+                search_base_qindex = kfs.current_base_qindex;
+            }
         }
     }
     Ok(())

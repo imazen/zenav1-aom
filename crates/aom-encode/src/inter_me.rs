@@ -375,9 +375,13 @@ impl<'a> Search<'a> {
         diag_step
     }
 
-    /// `second_level_check_v2` (mcomp.c:2847), `subpel_search_type > USE_2_TAPS`
-    /// arm: refine in the winning quadrant.
-    fn second_level_check_v2(&mut self, this_mv: (i32, i32), mut diag_step: (i32, i32)) {
+    /// `second_level_check_v2` (mcomp.c:2847): refine in the winning quadrant.
+    fn second_level_check_v2(
+        &mut self,
+        this_mv: (i32, i32),
+        mut diag_step: (i32, i32),
+        check: fn(&mut Self, (i32, i32)) -> (u32, bool),
+    ) {
         if this_mv == self.best_mv {
             return;
         } else if this_mv.0 == self.best_mv.0 {
@@ -389,10 +393,10 @@ impl<'a> Search<'a> {
         let row_bias = (bm.0 + diag_step.0, bm.1);
         let col_bias = (bm.0, bm.1 + diag_step.1);
         let diag_bias = (bm.0 + diag_step.0, bm.1 + diag_step.1);
-        let (_, i1) = self.check_better(row_bias);
-        let (_, i2) = self.check_better(col_bias);
+        let (_, i1) = check(self, row_bias);
+        let (_, i2) = check(self, col_bias);
         if i1 || i2 {
-            self.check_better(diag_bias);
+            check(self, diag_bias);
         }
     }
 }
@@ -444,7 +448,7 @@ fn find_accurate_subpel(
         // check_repeated_mv_and_update with a NULL list is a no-op (returns 0).
         let diag = s.first_level_check(iter_center, hstep);
         if iter_center != s.best_mv && p.iters_per_step > 1 {
-            s.second_level_check_v2(iter_center, diag);
+            s.second_level_check_v2(iter_center, diag, Search::check_better);
         }
         hstep >>= 1;
     }
@@ -1056,6 +1060,7 @@ fn good_motion_mv_with_sse(
         skip_rows,
         method,
         speed,
+        1 << 26,
     );
     if p.force_integer_mv {
         return (start_mv, crate::rdopt_sse::NO_SINGLE_SSE);
@@ -1071,6 +1076,67 @@ fn good_motion_mv_with_sse(
         find_accurate_subpel(&p.subpel(start_mv), bit_depth, &SUB_PEL_FILTERS_4)
     };
     (result.best_mv, result.sse)
+}
+
+/// TPL starts with the entropy-priced full-pel search. Its fractional
+/// refinement uses two-tap variance and zero MV rate.
+pub(crate) fn tpl_motion_search(
+    p: &SingleMotionSearchParams<'_>,
+    bit_depth: u8,
+    skip_rows: bool,
+    method: crate::intrabc_search::SiteCfg,
+    speed: i32,
+    mesh_threshold: i64,
+) -> SubpelResult {
+    use crate::intrabc_search::get_fullmv_from_mv;
+
+    let fullpel_start = (
+        get_fullmv_from_mv(p.ref_mv.0),
+        get_fullmv_from_mv(p.ref_mv.1),
+    );
+    let (start_mv, stats) = crate::intrabc_search::good_fullpel_motion_search(
+        p,
+        fullpel_start,
+        bit_depth,
+        skip_rows,
+        method,
+        speed,
+        mesh_threshold,
+    );
+    let mut p = p.subpel(start_mv);
+    p.error_per_bit = 0;
+    if speed == 3 {
+        return find_best_sub_pixel_tree_pruned_with_depth(&p, None, bit_depth, Some(stats));
+    }
+    let mut search = Search::with_bit_depth(&p, bit_depth);
+    (search.distortion, search.sse, search.besterr) = (stats.0 as i32, stats.1, stats.0);
+    let rounds = (FULL_PEL - p.forced_stop).min(3 - i32::from(!p.allow_hp));
+    for round in 0..rounds {
+        let center = search.best_mv;
+        let diagonal = search.first_level_check_fast(center, INIT_SUBPEL_STEP_SIZE >> round);
+        if center != search.best_mv && p.iters_per_step > 1 {
+            search.second_level_check_v2(center, diagonal, Search::check_better_fast);
+        }
+    }
+    search.result()
+}
+
+pub(crate) fn temporal_filter_subpel_search(
+    p: &SingleMotionSearchParams<'_>,
+    start_mv: (i32, i32),
+    start_stats: (u32, u32),
+    bit_depth: u8,
+    speed: i32,
+) -> SubpelResult {
+    let mut p = p.subpel(start_mv);
+    p.error_per_bit = 0;
+    // Key filtering runs with the motion-search features carried over from
+    // the lookahead pass. PRUNED first applies at GOOD speed 3 here.
+    if speed >= 3 {
+        find_best_sub_pixel_tree_pruned_with_depth(&p, None, bit_depth, Some(start_stats))
+    } else {
+        find_accurate_subpel(&p, bit_depth, &SUB_PEL_FILTERS_8)
+    }
 }
 
 /// `av1_set_subpel_mv_search_range` (mcomp.h:341): intersect the block full-pel

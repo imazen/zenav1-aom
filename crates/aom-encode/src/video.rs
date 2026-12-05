@@ -26,8 +26,12 @@ use crate::ref_gop::{
     choose_primary_ref_frame, get_ref_frames, get_refresh_frame_flags, refresh_ref_frame_map,
 };
 
+mod lookahead;
+pub use lookahead::LookaheadGoodEncoder;
+
 const REFERENCE_SLOTS: usize = 8;
 const KEY_PYRAMID_LEVEL: u8 = 1;
+const REFERENCE_PRIORITY: [usize; 7] = [LAST_SLOT, 6, 4, 3, 5, 1, 2];
 
 struct ReferencePicture {
     map: RefFrameMapPair,
@@ -56,6 +60,7 @@ pub struct LowDelayGoodEncoder {
     frame_limit: Option<i32>,
     max_gf_interval: i32,
     key_header: Option<FrameHeaderObu>,
+    previous_screen_source: Option<Vec<u16>>,
     map: [Option<Arc<ReferencePicture>>; REFERENCE_SLOTS],
     previous_lf: LoopfilterHeader,
     context_slots: [i32; REFERENCE_SLOTS],
@@ -147,6 +152,7 @@ impl LowDelayGoodEncoder {
             frame_limit,
             max_gf_interval,
             key_header: None,
+            previous_screen_source: None,
             map: Default::default(),
             previous_lf: Default::default(),
             context_slots: [-1; REFERENCE_SLOTS],
@@ -224,6 +230,7 @@ impl LowDelayGoodEncoder {
         EncodeEstimate {
             peak_memory_bytes: self.cfg.estimate().peak_memory_bytes
                 + (REFERENCE_SLOTS as u64) * (reference_bytes + (1 << 20))
+                + 2 * w * h
                 + motion_bytes
                 + global_motion_bytes,
         }
@@ -234,6 +241,16 @@ impl LowDelayGoodEncoder {
         &mut self,
         planes: KeyFramePlanes<'_>,
         opts: &EncodeConfig<'_>,
+    ) -> Result<Vec<u8>, At<KeyFrameError>> {
+        self.encode_planned(planes, opts, None, None)
+    }
+
+    fn encode_planned(
+        &mut self,
+        planes: KeyFramePlanes<'_>,
+        opts: &EncodeConfig<'_>,
+        tpl: Option<(&crate::tpl_model::TplParams, i32)>,
+        unfiltered_luma: Option<&[u16]>,
     ) -> Result<Vec<u8>, At<KeyFrameError>> {
         if self
             .frame_limit
@@ -259,6 +276,15 @@ impl LowDelayGoodEncoder {
                 .map_err(|reason| at!(KeyFrameError::Cancelled(reason)))?;
         }
         let cfg = &self.cfg;
+        let planned_q =
+            tpl.filter(|(tpl, index)| tpl.tpl_stats_ready(*index))
+                .map(|(tpl, index)| {
+                    tpl.tpl_get_q_index(
+                        index,
+                        base_qindex_lowdelay_p_from_cq(cfg.cq_level),
+                        cfg.bit_depth,
+                    )
+                });
         if self.key_header.is_none() {
             let encoded = encode_lowdelay_good_key_frame_impl(
                 planes,
@@ -269,6 +295,9 @@ impl LowDelayGoodEncoder {
                 true,
                 self.enable_reference_mvs,
                 self.enable_warped_motion,
+                tpl.zip(planned_q)
+                    .map(|((params, index), q)| (params, index, q)),
+                unfiltered_luma,
             )
             .map_err(|err| at!(err))?;
             let (header, frame) = encoded.reference.ok_or_else(|| {
@@ -289,19 +318,44 @@ impl LowDelayGoodEncoder {
                 motion: Vec::new(),
             });
             self.map.fill(Some(picture));
+            self.previous_screen_source = header
+                .prefix
+                .allow_screen_content_tools
+                .then(|| unfiltered_luma.unwrap_or(planes.y).to_vec());
             self.previous_lf = header.loopfilter;
             self.key_header = Some(header);
             self.context_slots[0] = 0;
             self.next_display_order = 1;
             return Ok(encoded.unit);
         }
-        self.encode_leaf(planes, opts)
+        self.encode_leaf(planes, opts, tpl, planned_q)
+    }
+
+    fn reference_map_pairs(&self) -> [RefFrameMapPair; REFERENCE_SLOTS] {
+        std::array::from_fn(|i| {
+            let Some(picture) = &self.map[i] else {
+                return RefFrameMapPair::EMPTY;
+            };
+            // init_ref_map_pair treats the copies of a shown key frame as
+            // available for refresh, keeping its first occurrence active.
+            if self.map[..i]
+                .iter()
+                .flatten()
+                .any(|p| Arc::ptr_eq(picture, p))
+            {
+                RefFrameMapPair::EMPTY
+            } else {
+                picture.map
+            }
+        })
     }
 
     fn encode_leaf(
         &mut self,
         planes: KeyFramePlanes<'_>,
         opts: &EncodeConfig<'_>,
+        tpl: Option<(&crate::tpl_model::TplParams, i32)>,
+        planned_q: Option<i32>,
     ) -> Result<Vec<u8>, At<KeyFrameError>> {
         let cfg = &self.cfg;
         let key = self
@@ -335,27 +389,14 @@ impl LowDelayGoodEncoder {
         } else {
             (FrameUpdateType::Lf, crate::rd::FrameUpdateType::Lf)
         };
-        let qindex = if update_type == FrameUpdateType::Gf {
-            self.golden_qindex(order)
-        } else {
-            base_qindex_lowdelay_p_from_cq(cfg.cq_level)
-        };
-        let pairs = std::array::from_fn(|i| {
-            let Some(picture) = &self.map[i] else {
-                return RefFrameMapPair::EMPTY;
-            };
-            // init_ref_map_pair treats the copies of a shown key frame as
-            // available for refresh, keeping its first occurrence active.
-            if self.map[..i]
-                .iter()
-                .flatten()
-                .any(|p| Arc::ptr_eq(picture, p))
-            {
-                RefFrameMapPair::EMPTY
+        let qindex = planned_q.unwrap_or_else(|| {
+            if update_type == FrameUpdateType::Gf {
+                self.golden_qindex(order)
             } else {
-                picture.map
+                base_qindex_lowdelay_p_from_cq(cfg.cq_level)
             }
         });
+        let pairs = self.reference_map_pairs();
         let refs = get_ref_frames(&pairs, order, None);
         let refs: [i32; 7] = std::array::from_fn(|r| refs[r]);
         let flags = get_refresh_frame_flags(
@@ -382,7 +423,7 @@ impl LowDelayGoodEncoder {
         let mut prediction_refs = [None; 7];
         // get_ref_frame_flags keeps the highest-priority name for each buffer.
         let mut used = 0u8;
-        for index in [LAST_SLOT, 6, 4, 3, 5, 1, 2] {
+        for index in REFERENCE_PRIORITY {
             let bit = 1 << refs[index];
             if used & bit == 0 {
                 prediction_refs[index] = Some(&picture(index)?.frame);
@@ -418,9 +459,18 @@ impl LowDelayGoodEncoder {
             },
         );
         header.prefix.primary_ref_frame = primary_index;
+        header.prefix.allow_screen_content_tools = key.prefix.allow_screen_content_tools;
+        header.allow_screen_content_tools = header.prefix.allow_screen_content_tools;
+        // av1_is_integer_mv has an early return for identical co-located
+        // blocks. Its other success thresholds cannot be reached since
+        // matching and smooth blocks are disjoint subsets of all blocks.
+        let integer_mv = self.previous_screen_source.as_deref() == Some(planes.y);
+        header.prefix.cur_frame_force_integer_mv = integer_mv;
+        header.cur_frame_force_integer_mv = integer_mv;
+        header.allow_high_precision_mv &= !integer_mv;
         header.might_allow_warped_motion = self.enable_warped_motion;
-        header.allow_warped_motion = self.enable_warped_motion;
-        header.switchable_motion_mode = self.enable_warped_motion || self.enable_obmc;
+        header.allow_warped_motion = self.enable_warped_motion && !integer_mv;
+        header.switchable_motion_mode = header.allow_warped_motion || self.enable_obmc;
         let mode = self.fast_decode.map(|mode| {
             mode.for_frame(
                 cfg.width,
@@ -518,17 +568,46 @@ impl LowDelayGoodEncoder {
         let temporal_cells = header
             .allow_ref_frame_mvs
             .then(|| setup_motion_field(bits, order_hint, mi_rows, mi_cols, &bound));
+        let mut temporal = temporal_cells.as_ref().map(|cells| TplField {
+            cells,
+            stride: ((mi_cols + 1) >> 1) as usize,
+            cur_offset: offsets,
+        });
+        if header.allow_ref_frame_mvs
+            && mode
+                .and_then(|mode| mode.hd)
+                .is_some_and(|hd| hd.reference_frame_mvs_level == 1)
+            && let Some((tpl, index)) = tpl
+        {
+            let models =
+                header
+                    .global_motion
+                    .map(|model| aom_dsp::inter::warp::WarpedMotionParams {
+                        wmtype: model.wmtype,
+                        wmmat: model.wmmat,
+                        ..Default::default()
+                    });
+            if tpl.should_disable_reference_mvs(
+                index,
+                temporal,
+                &models,
+                (qindex, cfg.cpu_used),
+                (
+                    header.allow_high_precision_mv,
+                    header.cur_frame_force_integer_mv,
+                ),
+            ) {
+                header.allow_ref_frame_mvs = false;
+                temporal = None;
+            }
+        }
         let frame_motion = self.enable_reference_mvs.then(|| FrameMotionInput {
             side: offsets.map(|offset| match offset.cmp(&0) {
                 std::cmp::Ordering::Less => 1,
                 std::cmp::Ordering::Equal => -1,
                 std::cmp::Ordering::Greater => 0,
             }),
-            temporal: temporal_cells.as_ref().map(|cells| TplField {
-                cells,
-                stride: ((mi_cols + 1) >> 1) as usize,
-                cur_offset: offsets,
-            }),
+            temporal,
         });
         let min_reference_luma = refs
             .into_iter()
@@ -561,6 +640,8 @@ impl LowDelayGoodEncoder {
             rd_update,
             frame_motion,
             self.enable_obmc,
+            cfg.enable_palette,
+            tpl.map(|(params, index)| (params, index, depth)),
         )
         .map_err(|reason| at!(KeyFrameError::Cancelled(reason)))?;
         let frame = packed
@@ -595,6 +676,9 @@ impl LowDelayGoodEncoder {
             self.context_slots[context_type] = slot as i32;
         }
         self.previous_lf = packed.loopfilter_seed;
+        if let Some(previous) = &mut self.previous_screen_source {
+            previous.copy_from_slice(planes.y);
+        }
         self.next_display_order = next_order;
         if update_type == FrameUpdateType::Lf {
             self.avg_inter_qindex = (3 * self.avg_inter_qindex + qindex + 2) >> 2;

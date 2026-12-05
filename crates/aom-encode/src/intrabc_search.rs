@@ -1116,6 +1116,7 @@ mod tests {
             full_ref_col: 0,
             error_per_bit: 1,
             sad_per_bit: 1,
+            linear_mv_cost: None,
             skip_rows: false,
         };
         // start at (0,0); the exact match is at fullmv (row=-16, col=0).
@@ -1558,6 +1559,8 @@ struct FullPelSearch<'a> {
     full_ref_col: i32,
     error_per_bit: i32,
     sad_per_bit: i32,
+    /// Temporal filtering prices motion by distance from the zero vector.
+    linear_mv_cost: Option<(u32, u32)>,
     /// `use_downsampled_sad == 2` (mcomp.c:127): the search SADs (`sdf` /
     /// `sdx4df`) are the skip-row kind — `2 * SAD(even rows)`.
     skip_rows: bool,
@@ -1631,6 +1634,9 @@ impl FullPelSearch<'_> {
     /// `mvsad_err_cost_` — the SAD-metric MV cost (`sad_per_bit`).
     #[inline]
     fn sad_mv_cost(&self, r: i32, c: i32) -> u32 {
+        if let Some((sad_lambda, _)) = self.linear_mv_cost {
+            return sad_lambda * (r.unsigned_abs() + c.unsigned_abs());
+        }
         mvsad_err_cost(
             r - self.full_ref_row,
             c - self.full_ref_col,
@@ -1642,13 +1648,17 @@ impl FullPelSearch<'_> {
     /// (`error_per_bit`). The subpel diff is `fullmv*8 - dv_ref_subpel`.
     #[inline]
     fn var_cost(&self, r: i32, c: i32) -> i64 {
-        i64::from(self.var_and_sse(r, c).0)
-            + i64::from(mv_err_cost(
+        let cost = if let Some((_, sse_lambda)) = self.linear_mv_cost {
+            i64::from(sse_lambda * (r.unsigned_abs() + c.unsigned_abs()))
+        } else {
+            i64::from(mv_err_cost(
                 r * 8 - self.ref_row_sub,
                 c * 8 - self.ref_col_sub,
                 self.dv,
                 self.error_per_bit,
             ))
+        };
+        i64::from(self.var_and_sse(r, c).0) + cost
     }
 }
 
@@ -1984,6 +1994,7 @@ pub fn full_pixel_search_inter(
         full_ref_col,
         error_per_bit,
         sad_per_bit,
+        linear_mv_cost: None,
         skip_rows: false,
     };
     full_pixel_diamond(&s, full_ref_row, full_ref_col, step_param, SiteCfg::Nstep)
@@ -2026,6 +2037,7 @@ pub(crate) fn simple_motion_search_sse(
         full_ref_col: 0,
         error_per_bit,
         sad_per_bit,
+        linear_mv_cost: None,
         skip_rows,
     };
     let (_, row, col) = full_pixel_search_with_mesh(
@@ -2060,6 +2072,7 @@ pub(crate) fn good_fullpel_motion_search(
     skip_rows: bool,
     method: SiteCfg,
     speed: i32,
+    mesh_threshold: i64,
 ) -> ((i32, i32), (u32, u32)) {
     let (row, col) = p.ref_mv;
     let mut limits = p.mv_limits;
@@ -2084,6 +2097,7 @@ pub(crate) fn good_fullpel_motion_search(
         full_ref_col,
         error_per_bit: p.error_per_bit,
         sad_per_bit: p.sad_per_bit,
+        linear_mv_cost: None,
         skip_rows,
     };
     let (_, y, x) = full_pixel_search_with_mesh(
@@ -2094,9 +2108,68 @@ pub(crate) fn good_fullpel_motion_search(
         method,
         p.w / 4,
         p.h / 4,
-        1 << 26,
+        mesh_threshold,
         &good_quality_mesh_pattern(speed),
     );
+    ((y * 8, x * 8), search.var_and_sse(y, x))
+}
+
+pub(crate) fn temporal_filter_fullpel_search(
+    p: &crate::inter_me::SingleMotionSearchParams<'_>,
+    start: (i32, i32),
+    bit_depth: u8,
+    skip_rows: bool,
+    speed: i32,
+    linear_mv_cost: (u32, u32),
+    mesh_prune_threshold: Option<i32>,
+) -> ((i32, i32), (u32, u32)) {
+    let mut limits = p.mv_limits;
+    set_mv_search_range(&mut limits, 0, 0);
+    let mut search = FullPelSearch {
+        src: p.src,
+        src_off: p.src_off,
+        refb: p.refb,
+        ref_off: p.ref_origin,
+        src_stride: p.src_stride,
+        ref_stride: p.ref_stride,
+        w: p.w,
+        h: p.h,
+        bit_depth,
+        limits,
+        dv: p.dv,
+        ref_row_sub: 0,
+        ref_col_sub: 0,
+        full_ref_row: 0,
+        full_ref_col: 0,
+        error_per_bit: 0,
+        sad_per_bit: 0,
+        linear_mv_cost: Some(linear_mv_cost),
+        skip_rows,
+    };
+    let run = |search: &FullPelSearch| {
+        full_pixel_diamond(search, start.0, start.1, p.step_param, SiteCfg::Nstep)
+    };
+    let (mut cost, mut y, mut x) = run(&search);
+    if skip_rows {
+        let sad = i64::from(search.sad_full(y, x));
+        let skip_sad = i64::from(search.sad(y, x));
+        if sad > (p.w * p.h / 16) as i64 && (skip_sad - sad).abs() * 10 >= sad.max(1) * 9 {
+            search.skip_rows = false;
+            (cost, y, x) = run(&search);
+        }
+    }
+    let mv_change = (y - start.0).abs().max((x - start.1).abs());
+    if mesh_prune_threshold.is_none_or(|threshold| mv_change > threshold) {
+        let patterns = if speed == 3 {
+            [(64, 16), (24, 8), (12, 4), (7, 1)]
+        } else {
+            good_quality_mesh_pattern(speed)
+        };
+        let (mesh_cost, my, mx) = full_pixel_exhaustive(&search, y, x, &patterns);
+        if mesh_cost < cost {
+            (y, x) = (my, mx);
+        }
+    }
     ((y * 8, x * 8), search.var_and_sse(y, x))
 }
 
@@ -2637,6 +2710,7 @@ pub fn rd_pick_intrabc_mode_sb(
                 full_ref_col: ref_c >> 3,
                 error_per_bit: a.error_per_bit,
                 sad_per_bit: a.sad_per_bit,
+                linear_mv_cost: None,
                 // `use_downsampled_sad == 2 && block_size_high[bsize] >= 16`
                 // (mcomp.c:127).
                 skip_rows: a.mv_sf.use_downsampled_sad == 2 && bh >= 16,

@@ -259,6 +259,30 @@ pub fn av1_compute_rd_mult(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct LookaheadInterRdmult {
+    pub(crate) update_type: FrameUpdateType,
+    pub(crate) layer_depth: u8,
+    pub(crate) boost_index: i32,
+}
+
+impl LookaheadInterRdmult {
+    pub(crate) fn at_qindex(self, qindex: i32, bit_depth: u8) -> i32 {
+        av1_compute_rd_mult(
+            qindex,
+            bit_depth,
+            self.update_type,
+            i32::from(self.layer_depth),
+            self.boost_index,
+            FrameType::NonKey,
+            false,
+            true,
+            TuneMetric::Psnr,
+            EncMode::Good,
+        )
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Per-bit search multipliers + plane-quantizer setup
 // (av1/encoder/rd.{c,h} + av1/encoder/av1_quantize.c av1_init_plane_quantizers)
