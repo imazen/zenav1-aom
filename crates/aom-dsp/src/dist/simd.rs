@@ -29,8 +29,9 @@ pub fn sad_simd(a: &[u8], a_stride: usize, b: &[u8], b_stride: usize, w: usize, 
     sum
 }
 
-/// `aom_highbd_sad<W>x<H>` shape via `#[autoversion]` — SAD over this port's
-/// u16-at-any-depth planes (samples < 4096 in every reachable bit depth).
+/// `aom_highbd_sad<W>x<H>` — SAD over this port's u16-at-any-depth planes.
+/// On AVX2, complete eight-pixel vectors accumulate across the block and
+/// reduce once. Other shapes and tiers use the auto-vectorized row walk.
 /// The IntraBC full-pel DV search (`FullPelSearch::sad` -> `sad_wxh`) calls
 /// this per diamond-search site and per hash candidate — measured 11.7 % flat
 /// of a 1080p screen-content encode at `--cpu-used 6` (2026-09-13) when it was
@@ -39,9 +40,8 @@ pub fn sad_simd(a: &[u8], a_stride: usize, b: &[u8], b_stride: usize, w: usize, 
 /// # Bit-exactness
 ///
 /// Identical to the scalar form: `u32` lane sums cannot overflow (|diff| <=
-/// 4095 over at most 128*128 elements is under 2^24), and reassociation of an
+/// 4095 over at most 128*128 elements is under 2^26), and reassociation of an
 /// unsigned sum is exact.
-#[autoversion]
 pub fn sad_u16_simd(
     a: &[u16],
     a_stride: usize,
@@ -50,6 +50,60 @@ pub fn sad_u16_simd(
     w: usize,
     h: usize,
 ) -> u32 {
+    let _ = crate::dispatch::scalar_forced();
+    if (8..=128).contains(&w) && w.is_multiple_of(8) && h <= 128 {
+        return archmage::incant!(
+            sad_u16_full_vectors(a, a_stride, b, b_stride, w, h),
+            [v3, scalar]
+        );
+    }
+    sad_u16_auto(a, a_stride, b, b_stride, w, h)
+}
+
+fn sad_u16_full_vectors_scalar(
+    _token: archmage::ScalarToken,
+    a: &[u16],
+    a_stride: usize,
+    b: &[u16],
+    b_stride: usize,
+    w: usize,
+    h: usize,
+) -> u32 {
+    sad_u16_auto(a, a_stride, b, b_stride, w, h)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[archmage::arcane]
+fn sad_u16_full_vectors_v3(
+    _token: archmage::X64V3Token,
+    a: &[u16],
+    a_stride: usize,
+    b: &[u16],
+    b_stride: usize,
+    w: usize,
+    h: usize,
+) -> u32 {
+    use archmage::intrinsics::x86_64::*;
+
+    let mut sum = _mm256_setzero_si256();
+    for y in 0..h {
+        let arow = a[y * a_stride..y * a_stride + w].as_chunks::<8>().0;
+        let brow = b[y * b_stride..y * b_stride + w].as_chunks::<8>().0;
+        for (a, b) in arow.iter().zip(brow) {
+            let a = _mm_loadu_si128(a);
+            let b = _mm_loadu_si128(b);
+            let diff = _mm_sub_epi16(_mm_max_epu16(a, b), _mm_min_epu16(a, b));
+            sum = _mm256_add_epi32(sum, _mm256_cvtepu16_epi32(diff));
+        }
+    }
+    // Even at the full u16 range a 128×128 block sums to less than 2^30.
+    let mut lanes = [0i32; 8];
+    _mm256_storeu_si256(&mut lanes, sum);
+    lanes.into_iter().sum::<i32>() as u32
+}
+
+#[autoversion]
+fn sad_u16_auto(a: &[u16], a_stride: usize, b: &[u16], b_stride: usize, w: usize, h: usize) -> u32 {
     let mut sum = 0u32;
     for y in 0..h {
         let arow = &a[y * a_stride..y * a_stride + w];
