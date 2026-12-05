@@ -48,6 +48,13 @@
 //! `av1_estimate_noise_from_single_plane_c`,
 //! `av1_highbd_estimate_noise_from_single_plane_c` and `av1_estimate_noise_level`.
 
+mod driver;
+#[cfg(test)]
+pub(crate) use driver::tests::frame as test_translation;
+pub(crate) use driver::{
+    FilterMotionConfig, MAX_KEYFRAME_FUTURE, filter_alt_ref, filter_keyframe, luma_noise,
+};
+
 /// `SQRT_PI_BY_2` (`temporal_filter.h:42`) — `sqrt(pi / 2)`, as C spells it.
 pub const SQRT_PI_BY_2: f64 = 1.253_314_137_32;
 /// `NOISE_ESTIMATION_EDGE_THRESHOLD` (`temporal_filter.h:87`).

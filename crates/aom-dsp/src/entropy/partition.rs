@@ -6781,6 +6781,59 @@ pub fn write_mb_modes_kf_fc(
     }
     let (ac, lc) = get_y_mode_ctx(above.map(|m| m.y_mode), left.map(|m| m.y_mode));
     write_intra_y_mode_kf(enc, &mut f.kf_y[ac][lc], info.y_mode);
+    write_intra_mode_info_tail(
+        enc,
+        info,
+        f,
+        s,
+        enable_filter_intra,
+        above.is_some(),
+        left.is_some(),
+        above_palette,
+        left_palette,
+    );
+}
+
+/// Write intra prediction modes inside an inter frame after the intra/inter flag.
+#[allow(clippy::too_many_arguments)]
+pub fn write_intra_block_mode_info_fc(
+    enc: &mut OdEcEnc,
+    info: &MbModeInfoKf,
+    f: &mut KfFrameContext,
+    s: &KfBlockState,
+    y_mode_cdf: &mut [u16],
+    enable_filter_intra: bool,
+    above_present: bool,
+    left_present: bool,
+    above_palette: Option<PaletteNbrKf>,
+    left_palette: Option<PaletteNbrKf>,
+) {
+    write_symbol(enc, info.y_mode, y_mode_cdf, INTRA_MODES);
+    write_intra_mode_info_tail(
+        enc,
+        info,
+        f,
+        s,
+        enable_filter_intra,
+        above_present,
+        left_present,
+        above_palette,
+        left_palette,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_intra_mode_info_tail(
+    enc: &mut OdEcEnc,
+    info: &MbModeInfoKf,
+    f: &mut KfFrameContext,
+    s: &KfBlockState,
+    enable_filter_intra: bool,
+    above_present: bool,
+    left_present: bool,
+    above_palette: Option<PaletteNbrKf>,
+    left_palette: Option<PaletteNbrKf>,
+) {
     if use_angle_delta(s.bsize) && is_directional_mode(info.y_mode) {
         write_angle_delta(
             enc,
@@ -6820,9 +6873,9 @@ pub fn write_mb_modes_kf_fc(
         let bsize_ctx = palette_bsize_ctx(s.bsize) as usize;
         if info.y_mode == DC_PRED {
             let mode_ctx = palette_mode_ctx(
-                above.is_some(),
+                above_present,
                 above_palette.map_or(0, |p| p.size[0]),
-                left.is_some(),
+                left_present,
                 left_palette.map_or(0, |p| p.size[0]),
             ) as usize;
             let n = info.palette_size[0];
@@ -6847,10 +6900,10 @@ pub fn write_mb_modes_kf_fc(
                     s.bit_depth,
                     1,
                     s.mb_to_top_edge,
-                    above.is_some(),
+                    above_present,
                     &above_palette.map_or([0u16; 3 * PALETTE_MAX_SIZE], |p| p.colors),
                     above_palette.map_or(0, |p| p.size[0]),
-                    left.is_some(),
+                    left_present,
                     &left_palette.map_or([0u16; 3 * PALETTE_MAX_SIZE], |p| p.colors),
                     left_palette.map_or(0, |p| p.size[0]),
                 );
@@ -6878,10 +6931,10 @@ pub fn write_mb_modes_kf_fc(
                     s.bit_depth,
                     0,
                     s.mb_to_top_edge,
-                    above.is_some(),
+                    above_present,
                     &above_palette.map_or([0u16; 3 * PALETTE_MAX_SIZE], |p| p.colors),
                     above_palette.map_or(0, |p| p.size[1]),
-                    left.is_some(),
+                    left_present,
                     &left_palette.map_or([0u16; 3 * PALETTE_MAX_SIZE], |p| p.colors),
                     left_palette.map_or(0, |p| p.size[1]),
                 );

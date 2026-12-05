@@ -9,26 +9,31 @@
 
 ## summary
 #
-#   pub modules                                81
-#   pub types (struct/enum/trait/alias)       290
-#   pub consts/statics                        640
-#   free functions                            632
-#   inherent methods                          986
-#   struct fields                            1970
-#   enum variants                             174
+#   pub modules                                83
+#   pub types (struct/enum/trait/alias)       306
+#   pub consts/statics                        641
+#   free functions                            639
+#   inherent methods                         1024
+#   struct fields                            2045
+#   enum variants                             179
 #   re-exports                                  1
-#   trait roster entries (type × trait)      1147
-#   auto-trait-complete types                 268
+#   trait roster entries (type × trait)      1194
+#   auto-trait-complete types                 283
 #   auto-trait exceptions                      10
 #
 # per-module pub lines:
 #   (root)                           22
-#   aom_encode                     4744
+#   aom_encode                     4888
 #   u16                               4
 #   u8                                4
 
-## items (4738 lines)
+## items (4882 lines)
 
+#[non_exhaustive] pub enum aom_encode::low_complexity_decode::SplitPartitionPenalty
+#[non_exhaustive] pub enum aom_encode::partition_pick::PartitionModeCache
+#[non_exhaustive] pub struct aom_encode::low_complexity_decode::FrameOverrides
+#[non_exhaustive] pub struct aom_encode::low_complexity_decode::HdOverrides
+#[non_exhaustive] pub struct aom_encode::tpl_model::TplAnalysisConfig
 #[repr(C)] pub struct aom_encode::firstpass::FirstpassStats [also: aom_encode::pass2_model]
 #[repr(C)] pub struct aom_encode::firstpass::FrameStats
 #[repr(i32)] pub enum aom_encode::nonrd_inter::SubpelForceStop
@@ -135,6 +140,7 @@ pub aom_encode::encode_intra::EncodeIntraYEnv::dry_run_output_enabled: bool
 pub aom_encode::encode_intra::EncodeIntraYEnv::enable_optimize_b: aom_encode::encode_intra::TrellisOptType
 pub aom_encode::encode_intra::EncodeIntraYEnv::filter_intra_mode: usize
 pub aom_encode::encode_intra::EncodeIntraYEnv::filter_type: i32
+pub aom_encode::encode_intra::EncodeIntraYEnv::frame_edge: core::option::Option<aom_encode::border_pad::FrameEdge>
 pub aom_encode::encode_intra::EncodeIntraYEnv::left_available: bool
 pub aom_encode::encode_intra::EncodeIntraYEnv::left_ctx: &'a [i8]
 pub aom_encode::encode_intra::EncodeIntraYEnv::lossless: bool
@@ -190,6 +196,8 @@ pub aom_encode::encode_sb::DeltaQFrameCtx::delta_q_res: i32
 pub aom_encode::encode_sb::DeltaQFrameCtx::deltaq_strength: u32
 pub aom_encode::encode_sb::DeltaQFrameCtx::deq: &'a aom_dsp::quant::build_quantizer::Dequants
 pub aom_encode::encode_sb::DeltaQFrameCtx::nonrd: bool
+pub aom_encode::encode_sb::DeltaQFrameCtx::objective: core::option::Option<&'a aom_encode::tpl_model::TplDeltaQFrame<'a>>
+pub aom_encode::encode_sb::DeltaQFrameCtx::objective_sb_rdmult: core::option::Option<(f64, i32)>
 pub aom_encode::encode_sb::DeltaQFrameCtx::perceptual_ai: core::option::Option<&'a aom_encode::allintra_vis::WeberVarMap>
 pub aom_encode::encode_sb::DeltaQFrameCtx::perceptual_wavelet: core::option::Option<bool>
 pub aom_encode::encode_sb::DeltaQFrameCtx::quants: &'a aom_dsp::quant::build_quantizer::Quants
@@ -219,6 +227,8 @@ pub aom_encode::encode_sb::LeafWinner::interp_filter: u8
 pub aom_encode::encode_sb::LeafWinner::is_inter: bool
 pub aom_encode::encode_sb::LeafWinner::luma_edge_filter_type: i32
 pub aom_encode::encode_sb::LeafWinner::mode: usize
+pub aom_encode::encode_sb::LeafWinner::motion: core::option::Option<aom_encode::inter_pack::InterMotionSyntax>
+pub aom_encode::encode_sb::LeafWinner::motion_mode: aom_encode::inter_rd::BlockMotionMode
 pub aom_encode::encode_sb::LeafWinner::mv_col: i32
 pub aom_encode::encode_sb::LeafWinner::mv_row: i32
 pub aom_encode::encode_sb::LeafWinner::palette_uv: core::option::Option<aom_encode::palette_search::PaletteUvInfo>
@@ -227,7 +237,10 @@ pub aom_encode::encode_sb::LeafWinner::raw_rdstats: aom_encode::partition::PartR
 pub aom_encode::encode_sb::LeafWinner::ref_frame0: i8
 pub aom_encode::encode_sb::LeafWinner::ref_frame1: i8
 pub aom_encode::encode_sb::LeafWinner::replay: core::option::Option<alloc::boxed::Box<aom_encode::encode_sb::RetainedLeaf>>
+pub aom_encode::encode_sb::LeafWinner::skip_mode_second_mv: core::option::Option<(i32, i32)>
 pub aom_encode::encode_sb::LeafWinner::skip_txfm: bool
+pub aom_encode::encode_sb::LeafWinner::skippable: bool
+pub aom_encode::encode_sb::LeafWinner::sub8x8_chroma_motion: core::option::Option<aom_encode::inter_pred_enc::Sub8x8ChromaMotion>
 pub aom_encode::encode_sb::LeafWinner::tx_size: usize
 pub aom_encode::encode_sb::LeafWinner::tx_type_map: alloc::vec::Vec<u8>
 pub aom_encode::encode_sb::LeafWinner::use_filter_intra: bool
@@ -253,6 +266,7 @@ pub aom_encode::encode_sb::SbEncodeEnv::coeff_costs_uv: &'a aom_dsp::txb::fill::
 pub aom_encode::encode_sb::SbEncodeEnv::coeff_costs_y: &'a aom_dsp::txb::fill::CoeffCostSet
 pub aom_encode::encode_sb::SbEncodeEnv::deltaq: core::option::Option<aom_encode::encode_sb::DeltaQFrameCtx<'a>>
 pub aom_encode::encode_sb::SbEncodeEnv::disable_edge_filter: bool
+pub aom_encode::encode_sb::SbEncodeEnv::do_border_pad: bool
 pub aom_encode::encode_sb::SbEncodeEnv::enable_optimize_b: aom_encode::encode_intra::TrellisOptType
 pub aom_encode::encode_sb::SbEncodeEnv::filter_type: i32
 pub aom_encode::encode_sb::SbEncodeEnv::frame_height: i32
@@ -264,7 +278,7 @@ pub aom_encode::encode_sb::SbEncodeEnv::monochrome: bool
 pub aom_encode::encode_sb::SbEncodeEnv::qm_levels: core::option::Option<[usize; 3]>
 pub aom_encode::encode_sb::SbEncodeEnv::rdmult: i32
 pub aom_encode::encode_sb::SbEncodeEnv::reduced_tx_set_used: bool
-pub aom_encode::encode_sb::SbEncodeEnv::ref_frame: core::option::Option<&'a aom_encode::inter_frame::RefFrame>
+pub aom_encode::encode_sb::SbEncodeEnv::ref_frame: core::option::Option<&'a aom_encode::inter_frame::PredictionReferences<'a>>
 pub aom_encode::encode_sb::SbEncodeEnv::rows_u: &'a aom_dsp::quant::build_quantizer::PlaneQuantRows<'a>
 pub aom_encode::encode_sb::SbEncodeEnv::rows_v: &'a aom_dsp::quant::build_quantizer::PlaneQuantRows<'a>
 pub aom_encode::encode_sb::SbEncodeEnv::rows_y: &'a aom_dsp::quant::build_quantizer::PlaneQuantRows<'a>
@@ -399,14 +413,19 @@ pub aom_encode::hog::HogGradCache::y: aom_encode::hog::HogGradSlot
 pub aom_encode::inter_costs::InterFrameCdfs::drl: [[u16; 3]; 3]
 pub aom_encode::inter_costs::InterFrameCdfs::intra_inter: [[u16; 3]; 4]
 pub aom_encode::inter_costs::InterFrameCdfs::newmv: [[u16; 3]; 6]
+pub aom_encode::inter_costs::InterFrameCdfs::nmv_components: [[u16; 69]; 2]
+pub aom_encode::inter_costs::InterFrameCdfs::nmv_joints: [u16; 5]
 pub aom_encode::inter_costs::InterFrameCdfs::refmv: [[u16; 3]; 6]
 pub aom_encode::inter_costs::InterFrameCdfs::single_ref: [[[u16; 3]; 6]; 3]
 pub aom_encode::inter_costs::InterFrameCdfs::zeromv: [[u16; 3]; 2]
 pub aom_encode::inter_costs::InterModeCosts::drl_mode_cost0: [[i32; 2]; 3]
 pub aom_encode::inter_costs::InterModeCosts::intra_inter_cost: [[i32; 2]; 4]
+pub aom_encode::inter_costs::InterModeCosts::motion_mode: core::option::Option<aom_encode::inter_costs::MotionModeCosts>
 pub aom_encode::inter_costs::InterModeCosts::newmv_mode_cost: [[i32; 2]; 6]
 pub aom_encode::inter_costs::InterModeCosts::refmv_mode_cost: [[i32; 2]; 6]
+pub aom_encode::inter_costs::InterModeCosts::single_comp_mode_cost: core::option::Option<[i32; 5]>
 pub aom_encode::inter_costs::InterModeCosts::single_ref_cost: [[[i32; 2]; 6]; 3]
+pub aom_encode::inter_costs::InterModeCosts::skip_mode_cost: [[i32; 2]; 3]
 pub aom_encode::inter_costs::InterModeCosts::zeromv_mode_cost: [[i32; 2]; 2]
 pub aom_encode::inter_costs::SingleRefCtx::p1: i32
 pub aom_encode::inter_costs::SingleRefCtx::p2: i32
@@ -433,6 +452,7 @@ pub aom_encode::inter_frame::RefFrame::v: alloc::vec::Vec<u16>
 pub aom_encode::inter_frame::RefFrame::width: usize
 pub aom_encode::inter_frame::RefFrame::width_uv: usize
 pub aom_encode::inter_frame::RefFrame::y: alloc::vec::Vec<u16>
+pub aom_encode::inter_fullpel::ObmcFullPelParams::bit_depth: u8
 pub aom_encode::inter_fullpel::ObmcFullPelParams::dv: &'a aom_encode::intrabc_search::DvCosts
 pub aom_encode::inter_fullpel::ObmcFullPelParams::error_per_bit: i32
 pub aom_encode::inter_fullpel::ObmcFullPelParams::full_ref_mv: (i32, i32)
@@ -446,8 +466,10 @@ pub aom_encode::inter_fullpel::ObmcFullPelParams::sad_per_bit: i32
 pub aom_encode::inter_fullpel::ObmcFullPelParams::w: usize
 pub aom_encode::inter_fullpel::ObmcFullPelParams::wsrc: &'a [i32]
 pub aom_encode::inter_fullpel::ObmcSubpelParams::allow_hp: bool
+pub aom_encode::inter_fullpel::ObmcSubpelParams::bit_depth: u8
 pub aom_encode::inter_fullpel::ObmcSubpelParams::dv: &'a aom_encode::intrabc_search::DvCosts
 pub aom_encode::inter_fullpel::ObmcSubpelParams::error_per_bit: i32
+pub aom_encode::inter_fullpel::ObmcSubpelParams::filters: &'a [[i16; 8]; 16]
 pub aom_encode::inter_fullpel::ObmcSubpelParams::forced_stop: i32
 pub aom_encode::inter_fullpel::ObmcSubpelParams::h: usize
 pub aom_encode::inter_fullpel::ObmcSubpelParams::iters_per_step: i32
@@ -534,6 +556,7 @@ pub aom_encode::inter_pack::InterLeafCtx::skip_ctx: usize
 pub aom_encode::inter_pack::InterLeafSyntax::inter_mode: i32
 pub aom_encode::inter_pack::InterLeafSyntax::is_inter: i32
 pub aom_encode::inter_pack::InterLeafSyntax::mode_context: i32
+pub aom_encode::inter_pack::InterLeafSyntax::motion: core::option::Option<aom_encode::inter_pack::InterMotionSyntax>
 pub aom_encode::inter_pack::InterLeafSyntax::ref_frame0: i8
 pub aom_encode::inter_pack::InterLeafSyntax::skip_txfm: i32
 pub aom_encode::inter_pred_enc::InterBlockParams::left: i32
@@ -558,16 +581,21 @@ pub aom_encode::inter_rd::InterBest::dist: i64
 pub aom_encode::inter_rd::InterBest::interp_filter: u8
 pub aom_encode::inter_rd::InterBest::mode: i32
 pub aom_encode::inter_rd::InterBest::mode_context: i32
+pub aom_encode::inter_rd::InterBest::motion: core::option::Option<aom_encode::inter_pack::InterMotionSyntax>
+pub aom_encode::inter_rd::InterBest::motion_mode: aom_encode::inter_rd::BlockMotionMode
 pub aom_encode::inter_rd::InterBest::mv_col: i32
 pub aom_encode::inter_rd::InterBest::mv_row: i32
 pub aom_encode::inter_rd::InterBest::rate: i32
 pub aom_encode::inter_rd::InterBest::rdcost: i64
 pub aom_encode::inter_rd::InterBest::ref_frame0: i8
 pub aom_encode::inter_rd::InterBest::skip_txfm: bool
+pub aom_encode::inter_rd::InterBest::skippable: bool
+pub aom_encode::inter_rd::InterBest::tx_type_map: alloc::vec::Vec<u8>
 pub aom_encode::inter_rd::InterLeafArgs::bd: u8
 pub aom_encode::inter_rd::InterLeafArgs::bsize: usize
 pub aom_encode::inter_rd::InterLeafArgs::costs: &'a aom_encode::inter_costs::InterModeCosts
 pub aom_encode::inter_rd::InterLeafArgs::dequant_ac: i32
+pub aom_encode::inter_rd::InterLeafArgs::enable_global_motion: bool
 pub aom_encode::inter_rd::InterLeafArgs::global_mv: (i32, i32)
 pub aom_encode::inter_rd::InterLeafArgs::interp_costs: &'a aom_encode::interp_rd::SwitchableInterpCosts
 pub aom_encode::inter_rd::InterLeafArgs::interp_ctx: usize
@@ -579,6 +607,7 @@ pub aom_encode::inter_rd::InterLeafArgs::mi_row: i32
 pub aom_encode::inter_rd::InterLeafArgs::mi_rows: i32
 pub aom_encode::inter_rd::InterLeafArgs::mode_context: i32
 pub aom_encode::inter_rd::InterLeafArgs::monochrome: bool
+pub aom_encode::inter_rd::InterLeafArgs::motion_search: core::option::Option<aom_encode::inter_rd::InterMotionSearch<'a>>
 pub aom_encode::inter_rd::InterLeafArgs::near_mv: (i32, i32)
 pub aom_encode::inter_rd::InterLeafArgs::nearest_mv: (i32, i32)
 pub aom_encode::inter_rd::InterLeafArgs::off_uv: usize
@@ -587,7 +616,9 @@ pub aom_encode::inter_rd::InterLeafArgs::qindex: i32
 pub aom_encode::inter_rd::InterLeafArgs::rdmult: i32
 pub aom_encode::inter_rd::InterLeafArgs::reduced_tx_set_used: bool
 pub aom_encode::inter_rd::InterLeafArgs::ref_frame: &'a aom_encode::inter_frame::RefFrame
+pub aom_encode::inter_rd::InterLeafArgs::ref_frame_id: i8
 pub aom_encode::inter_rd::InterLeafArgs::ref_mv_count: i32
+pub aom_encode::inter_rd::InterLeafArgs::single_comp_mode_rate: i32
 pub aom_encode::inter_rd::InterLeafArgs::single_ref_ctx: aom_encode::inter_costs::SingleRefCtx
 pub aom_encode::inter_rd::InterLeafArgs::skip_costs: &'a [[i32; 2]; 3]
 pub aom_encode::inter_rd::InterLeafArgs::skip_ctx: usize
@@ -598,7 +629,9 @@ pub aom_encode::inter_rd::InterLeafArgs::src_y: &'a [u16]
 pub aom_encode::inter_rd::InterLeafArgs::ss_x: usize
 pub aom_encode::inter_rd::InterLeafArgs::ss_y: usize
 pub aom_encode::inter_rd::InterLeafArgs::stride: usize
+pub aom_encode::inter_rd::InterLeafArgs::transform_search: core::option::Option<aom_encode::inter_rd::InterTransformSearch<'a>>
 pub aom_encode::inter_rd::InterLeafArgs::use_more_sharp_interp: bool
+pub aom_encode::inter_rd::InterLeafArgs::weighted_chroma_distortion: bool
 pub aom_encode::intra_rd::Block4x4VarInfo::log_var: f64
 pub aom_encode::intra_rd::Block4x4VarInfo::var: i32
 pub aom_encode::intra_rd::IntraCandidate::angle_delta: i32
@@ -767,6 +800,7 @@ pub aom_encode::intra_uv_rd::UvRdEnv::chroma_up_available: bool
 pub aom_encode::intra_uv_rd::UvRdEnv::coeff_costs: &'a aom_dsp::txb::cost::CoeffCostTables<'a>
 pub aom_encode::intra_uv_rd::UvRdEnv::disable_edge_filter: bool
 pub aom_encode::intra_uv_rd::UvRdEnv::filter_type: i32
+pub aom_encode::intra_uv_rd::UvRdEnv::frame_edge: core::option::Option<aom_encode::border_pad::FrameEdge>
 pub aom_encode::intra_uv_rd::UvRdEnv::left_ctx: [&'a [i8]; 2]
 pub aom_encode::intra_uv_rd::UvRdEnv::lossless: bool
 pub aom_encode::intra_uv_rd::UvRdEnv::luma_fi_mode: usize
@@ -828,6 +862,7 @@ pub aom_encode::intrabc_search::IntrabcHashTable::crc: aom_encode::intrabc_searc
 pub aom_encode::intrabc_search::IntrabcLeafArgs::above_ctx: [&'a [i8]; 3]
 pub aom_encode::intrabc_search::IntrabcLeafArgs::bd: u8
 pub aom_encode::intrabc_search::IntrabcLeafArgs::bsize: usize
+pub aom_encode::intrabc_search::IntrabcLeafArgs::chroma_pixels_to_frame_edge: core::option::Option<(usize, usize)>
 pub aom_encode::intrabc_search::IntrabcLeafArgs::coeff_costs_uv: &'a aom_dsp::txb::fill::CoeffCostSet
 pub aom_encode::intrabc_search::IntrabcLeafArgs::coeff_costs_y: &'a aom_dsp::txb::fill::CoeffCostSet
 pub aom_encode::intrabc_search::IntrabcLeafArgs::dv_costs: &'a aom_encode::intrabc_search::DvCosts
@@ -839,6 +874,7 @@ pub aom_encode::intrabc_search::IntrabcLeafArgs::intrabc_cost: &'a [i32; 2]
 pub aom_encode::intrabc_search::IntrabcLeafArgs::is_chroma_ref: bool
 pub aom_encode::intrabc_search::IntrabcLeafArgs::left_available: bool
 pub aom_encode::intrabc_search::IntrabcLeafArgs::left_ctx: [&'a [i8]; 3]
+pub aom_encode::intrabc_search::IntrabcLeafArgs::luma_pixels_to_frame_edge: core::option::Option<(usize, usize)>
 pub aom_encode::intrabc_search::IntrabcLeafArgs::mi_col: i32
 pub aom_encode::intrabc_search::IntrabcLeafArgs::mi_cols: i32
 pub aom_encode::intrabc_search::IntrabcLeafArgs::mi_row: i32
@@ -874,6 +910,7 @@ pub aom_encode::intrabc_search::IntrabcLeafArgs::tx_left: &'a [u8]
 pub aom_encode::intrabc_search::IntrabcLeafArgs::tx_type_costs: &'a aom_dsp::txb::ext_tx::TxTypeCosts
 pub aom_encode::intrabc_search::IntrabcLeafArgs::txfm_partition_costs: &'a [[i32; 2]; 21]
 pub aom_encode::intrabc_search::IntrabcLeafArgs::up_available: bool
+pub aom_encode::intrabc_search::IntrabcLeafArgs::use_chroma_trellis_rd_mult: bool
 pub aom_encode::intrabc_search::IntrabcLeafArgs::vartx: aom_encode::intrabc_search::IntrabcVarTxKnobs
 pub aom_encode::intrabc_search::IntrabcVarTxKnobs::adaptive_txb_search_level: i32
 pub aom_encode::intrabc_search::IntrabcVarTxKnobs::coeff_opt_dist_threshold: u32
@@ -920,6 +957,23 @@ pub aom_encode::lf_search::LoopFilterLevels::filter_level: [i32; 2]
 pub aom_encode::lf_search::LoopFilterLevels::filter_level_u: i32
 pub aom_encode::lf_search::LoopFilterLevels::filter_level_v: i32
 pub aom_encode::lf_search::LoopFilterLevels::sharpness: i32
+pub aom_encode::low_complexity_decode::FrameOverrides::adaptive_luma_filter_skip: bool
+pub aom_encode::low_complexity_decode::FrameOverrides::hd: core::option::Option<aom_encode::low_complexity_decode::HdOverrides>
+pub aom_encode::low_complexity_decode::FrameOverrides::use_more_sharp_interp: bool
+pub aom_encode::low_complexity_decode::FrameOverrides::weighted_chroma_distortion: bool
+pub aom_encode::low_complexity_decode::HdOverrides::adaptive_cdef_mode: i32
+pub aom_encode::low_complexity_decode::HdOverrides::disable_global_motion_search: bool
+pub aom_encode::low_complexity_decode::HdOverrides::dual_sgr_penalty_level: i32
+pub aom_encode::low_complexity_decode::HdOverrides::global_motion_error_advantage_level: i32
+pub aom_encode::low_complexity_decode::HdOverrides::motion_mode_bias_pct: [f32; 3]
+pub aom_encode::low_complexity_decode::HdOverrides::reference_frame_mvs_level: i32
+pub aom_encode::low_complexity_decode::HdOverrides::restoration_unit_size: core::option::Option<i32>
+pub aom_encode::low_complexity_decode::HdOverrides::skip_loop_filter_using_error: bool
+pub aom_encode::low_complexity_decode::HdOverrides::split_partition_penalty_level: aom_encode::low_complexity_decode::SplitPartitionPenalty
+pub aom_encode::low_complexity_decode::HdOverrides::switchable_restoration_bias_level: core::option::Option<i32>
+pub aom_encode::low_complexity_decode::SplitPartitionPenalty::Mild = 1
+pub aom_encode::low_complexity_decode::SplitPartitionPenalty::Off = 0
+pub aom_encode::low_complexity_decode::SplitPartitionPenalty::Strong = 2
 pub aom_encode::mode_costs::IntraModeCosts::angle_delta_cost: [[i32; 7]; 8]
 pub aom_encode::mode_costs::IntraModeCosts::filter_intra_cost: [[i32; 2]; 22]
 pub aom_encode::mode_costs::IntraModeCosts::filter_intra_mode_cost: [i32; 5]
@@ -1069,14 +1123,27 @@ pub aom_encode::partition_pick::FrameSizeSf::is_4k_or_larger: bool
 pub aom_encode::partition_pick::FrameSizeSf::vbp: aom_encode::var_part::VbpSf
 pub aom_encode::partition_pick::InterSearchCfg::allow_high_precision_mv: bool
 pub aom_encode::partition_pick::InterSearchCfg::allow_ref_frame_mvs: bool
+pub aom_encode::partition_pick::InterSearchCfg::allow_warped_motion: bool
 pub aom_encode::partition_pick::InterSearchCfg::costs: &'a aom_encode::inter_costs::InterModeCosts
+pub aom_encode::partition_pick::InterSearchCfg::cpu_used: i32
 pub aom_encode::partition_pick::InterSearchCfg::dequant_ac: i32
-pub aom_encode::partition_pick::InterSearchCfg::global_mv: (i32, i32)
-pub aom_encode::partition_pick::InterSearchCfg::gm_wmtype: i32
+pub aom_encode::partition_pick::InterSearchCfg::enable_global_motion: bool
+pub aom_encode::partition_pick::InterSearchCfg::global_motion: [aom_dsp::inter::warp::WarpedMotionParams; 7]
 pub aom_encode::partition_pick::InterSearchCfg::interp_costs: &'a aom_encode::interp_rd::SwitchableInterpCosts
 pub aom_encode::partition_pick::InterSearchCfg::is_integer_mv: bool
+pub aom_encode::partition_pick::InterSearchCfg::low_complexity_decode: core::option::Option<&'a aom_encode::low_complexity_decode::FrameOverrides>
+pub aom_encode::partition_pick::InterSearchCfg::max_partition_model: core::option::Option<&'a aom_encode::inter_partition::InterPartitionModel>
+pub aom_encode::partition_pick::InterSearchCfg::motion_models: &'a [core::option::Option<aom_encode::inter_partition::InterPartitionModel>; 7]
+pub aom_encode::partition_pick::InterSearchCfg::mv_costs: core::option::Option<&'a aom_encode::intrabc_search::DvCosts>
+pub aom_encode::partition_pick::InterSearchCfg::partition_breakout: (i64, i32)
+pub aom_encode::partition_pick::InterSearchCfg::search_obmc: bool
+pub aom_encode::partition_pick::InterSearchCfg::search_warped_motion: bool
 pub aom_encode::partition_pick::InterSearchCfg::sign_bias: [i8; 8]
+pub aom_encode::partition_pick::InterSearchCfg::skip_mode_refs: core::option::Option<[i8; 2]>
+pub aom_encode::partition_pick::InterSearchCfg::switchable_motion_mode: bool
+pub aom_encode::partition_pick::InterSearchCfg::temporal_mvs: core::option::Option<aom_dsp::entropy::dv_ref::TplField<'a>>
 pub aom_encode::partition_pick::InterSearchCfg::use_more_sharp_interp: bool
+pub aom_encode::partition_pick::InterSearchCfg::winner_motion_modes: bool
 pub aom_encode::partition_pick::IntraToolCfg::enable_angle_delta: bool
 pub aom_encode::partition_pick::IntraToolCfg::enable_diagonal_intra: bool
 pub aom_encode::partition_pick::IntraToolCfg::enable_directional_intra: bool
@@ -1087,7 +1154,6 @@ pub aom_encode::partition_pick::IntrabcFrameCfg::error_per_bit: i32
 pub aom_encode::partition_pick::IntrabcFrameCfg::hash: &'a aom_encode::intrabc_search::IntrabcHashTable
 pub aom_encode::partition_pick::IntrabcFrameCfg::mv_sf: aom_encode::speed_features::MvSpeedFeatures
 pub aom_encode::partition_pick::IntrabcFrameCfg::mv_step_param: usize
-pub aom_encode::partition_pick::IntrabcFrameCfg::sad_per_bit: i32
 pub aom_encode::partition_pick::IntrabcFrameCfg::txfm_partition_costs: [[i32; 2]; 21]
 pub aom_encode::partition_pick::LeafVisit::bsize: usize
 pub aom_encode::partition_pick::LeafVisit::budget: i64
@@ -1103,6 +1169,10 @@ pub aom_encode::partition_pick::ModeGrid::pal_colors: alloc::vec::Vec<[u16; 24]>
 pub aom_encode::partition_pick::ModeGrid::pal_sizes: alloc::vec::Vec<[u8; 2]>
 pub aom_encode::partition_pick::ModeGrid::stride: usize
 pub aom_encode::partition_pick::ModeGrid::uv_modes: alloc::vec::Vec<u8>
+pub aom_encode::partition_pick::PartitionModeCache::Inter
+pub aom_encode::partition_pick::PartitionModeCache::Inter::mode: i32
+pub aom_encode::partition_pick::PartitionModeCache::Inter::refs: [i8; 2]
+pub aom_encode::partition_pick::PartitionModeCache::Intra((usize, bool, usize))
 pub aom_encode::partition_pick::PickFrameCfg::allintra: bool
 pub aom_encode::partition_pick::PickFrameCfg::allow_screen_content_tools: bool
 pub aom_encode::partition_pick::PickFrameCfg::cfl_costs: &'a aom_encode::mode_costs::CflCosts
@@ -1458,6 +1528,8 @@ pub aom_encode::rd_pick::RdPickIntraBest::inter_mode_context: i32
 pub aom_encode::rd_pick::RdPickIntraBest::inter_tx_size: [usize; 16]
 pub aom_encode::rd_pick::RdPickIntraBest::interp_filter: u8
 pub aom_encode::rd_pick::RdPickIntraBest::is_inter: bool
+pub aom_encode::rd_pick::RdPickIntraBest::motion: core::option::Option<aom_encode::inter_pack::InterMotionSyntax>
+pub aom_encode::rd_pick::RdPickIntraBest::motion_mode: aom_encode::inter_rd::BlockMotionMode
 pub aom_encode::rd_pick::RdPickIntraBest::mv_col: i32
 pub aom_encode::rd_pick::RdPickIntraBest::mv_row: i32
 pub aom_encode::rd_pick::RdPickIntraBest::rate: i32
@@ -1465,6 +1537,7 @@ pub aom_encode::rd_pick::RdPickIntraBest::rdcost: i64
 pub aom_encode::rd_pick::RdPickIntraBest::reencode: core::option::Option<aom_encode::encode_intra::EncodeIntraPlaneOutcome>
 pub aom_encode::rd_pick::RdPickIntraBest::ref_frame0: i8
 pub aom_encode::rd_pick::RdPickIntraBest::skip_txfm: bool
+pub aom_encode::rd_pick::RdPickIntraBest::skippable: bool
 pub aom_encode::rd_pick::RdPickIntraBest::store_y: bool
 pub aom_encode::rd_pick::RdPickIntraBest::tx_type_map: alloc::vec::Vec<u8>
 pub aom_encode::rd_pick::RdPickIntraBest::use_intrabc: bool
@@ -1953,6 +2026,8 @@ pub aom_encode::tx_search::TxfmYrdEnv::coeff_costs: &'a aom_dsp::txb::fill::Coef
 pub aom_encode::tx_search::TxfmYrdEnv::disable_edge_filter: bool
 pub aom_encode::tx_search::TxfmYrdEnv::filter_intra_mode: usize
 pub aom_encode::tx_search::TxfmYrdEnv::filter_type: i32
+pub aom_encode::tx_search::TxfmYrdEnv::frame_edge: core::option::Option<aom_encode::border_pad::FrameEdge>
+pub aom_encode::tx_search::TxfmYrdEnv::frame_tx_type_probs: core::option::Option<(aom_encode::rd::FrameUpdateType, &'a [[i32; 16]; 19])>
 pub aom_encode::tx_search::TxfmYrdEnv::left_available: bool
 pub aom_encode::tx_search::TxfmYrdEnv::left_ctx: &'a [i8]
 pub aom_encode::tx_search::TxfmYrdEnv::lossless: bool
@@ -2038,6 +2113,7 @@ pub aom_encode::var_part::ZeromvSkip::force_zeromv_skip_for_sb: i32
 pub aom_encode::var_tx::InterLeafInputs::bctx: &'a aom_encode::BlockContext<'a>
 pub aom_encode::var_tx::InterLeafInputs::bd: u8
 pub aom_encode::var_tx::InterLeafInputs::coeff_costs: &'a aom_dsp::txb::cost::CoeffCostTables<'a>
+pub aom_encode::var_tx::InterLeafInputs::do_border_pad: bool
 pub aom_encode::var_tx::InterLeafInputs::enable_flip_idtx: bool
 pub aom_encode::var_tx::InterLeafInputs::forced_uv_tx_type: core::option::Option<usize>
 pub aom_encode::var_tx::InterLeafInputs::lossless: bool
@@ -2060,6 +2136,9 @@ pub aom_encode::var_tx::InterLeafInputs::src_stride: usize
 pub aom_encode::var_tx::InterLeafInputs::tx_domain_dist_threshold: u32
 pub aom_encode::var_tx::InterLeafInputs::tx_size: usize
 pub aom_encode::var_tx::InterLeafInputs::tx_type_costs: &'a aom_dsp::txb::ext_tx::TxTypeCosts
+pub aom_encode::var_tx::InterLeafInputs::tx_type_probs: core::option::Option<&'a [i32; 16]>
+pub aom_encode::var_tx::InterLeafInputs::update_type: aom_encode::rd::FrameUpdateType
+pub aom_encode::var_tx::InterLeafInputs::use_chroma_trellis_rd_mult: bool
 pub aom_encode::var_tx::InterLeafInputs::use_inter_dct_only: bool
 pub aom_encode::var_tx::InterLeafInputs::use_transform_domain_distortion: u8
 pub aom_encode::var_tx::InterLeafInputs::visible_cols: usize
@@ -2087,6 +2166,7 @@ pub aom_encode::var_tx::InterUvEnv::left_ctx: [&'a [i8]; 2]
 pub aom_encode::var_tx::InterUvEnv::lossless: bool
 pub aom_encode::var_tx::InterUvEnv::max_blocks_high: usize
 pub aom_encode::var_tx::InterUvEnv::max_blocks_wide: usize
+pub aom_encode::var_tx::InterUvEnv::pixels_to_frame_edge: core::option::Option<(usize, usize)>
 pub aom_encode::var_tx::InterUvEnv::plane_bsize: usize
 pub aom_encode::var_tx::InterUvEnv::pred: [&'a [u16]; 2]
 pub aom_encode::var_tx::InterUvEnv::pred_stride: usize
@@ -2097,6 +2177,7 @@ pub aom_encode::var_tx::InterUvEnv::prune_tx_type_using_stats: u8
 pub aom_encode::var_tx::InterUvEnv::qm_level: [core::option::Option<usize>; 2]
 pub aom_encode::var_tx::InterUvEnv::rdmult: i32
 pub aom_encode::var_tx::InterUvEnv::reduced_tx_set_used: bool
+pub aom_encode::var_tx::InterUvEnv::refine_plane_budget: bool
 pub aom_encode::var_tx::InterUvEnv::rows: [&'a aom_dsp::quant::build_quantizer::PlaneQuantRows<'a>; 2]
 pub aom_encode::var_tx::InterUvEnv::sharpness: i32
 pub aom_encode::var_tx::InterUvEnv::skip_tx_search: bool
@@ -2109,6 +2190,7 @@ pub aom_encode::var_tx::InterUvEnv::tx_domain_dist_threshold: u32
 pub aom_encode::var_tx::InterUvEnv::tx_type_costs: &'a aom_dsp::txb::ext_tx::TxTypeCosts
 pub aom_encode::var_tx::InterUvEnv::tx_type_map: &'a [u8]
 pub aom_encode::var_tx::InterUvEnv::tx_type_map_stride: usize
+pub aom_encode::var_tx::InterUvEnv::use_chroma_trellis_rd_mult: bool
 pub aom_encode::var_tx::InterUvEnv::use_inter_dct_only: bool
 pub aom_encode::var_tx::InterUvEnv::use_transform_domain_distortion: u8
 pub aom_encode::var_tx::InterUvEnv::uv_tx_size: usize
@@ -2140,6 +2222,7 @@ pub aom_encode::var_tx::VarTxEnv::lossless: bool
 pub aom_encode::var_tx::VarTxEnv::max_blocks_high: usize
 pub aom_encode::var_tx::VarTxEnv::max_blocks_wide: usize
 pub aom_encode::var_tx::VarTxEnv::ml_tx_split_thresh: i32
+pub aom_encode::var_tx::VarTxEnv::pixels_to_frame_edge: core::option::Option<(usize, usize)>
 pub aom_encode::var_tx::VarTxEnv::pred: &'a [u16]
 pub aom_encode::var_tx::VarTxEnv::pred_stride: usize
 pub aom_encode::var_tx::VarTxEnv::predict_dc_level: u32
@@ -2163,8 +2246,10 @@ pub aom_encode::var_tx::VarTxEnv::tx_above: &'a [u8]
 pub aom_encode::var_tx::VarTxEnv::tx_domain_dist_threshold: u32
 pub aom_encode::var_tx::VarTxEnv::tx_left: &'a [u8]
 pub aom_encode::var_tx::VarTxEnv::tx_type_costs: &'a aom_dsp::txb::ext_tx::TxTypeCosts
+pub aom_encode::var_tx::VarTxEnv::tx_type_probs: core::option::Option<&'a [[i32; 16]; 19]>
 pub aom_encode::var_tx::VarTxEnv::txb_split_cap: bool
 pub aom_encode::var_tx::VarTxEnv::txfm_partition_cost: &'a [[i32; 2]; 21]
+pub aom_encode::var_tx::VarTxEnv::update_type: aom_encode::rd::FrameUpdateType
 pub aom_encode::var_tx::VarTxEnv::use_inter_dct_only: bool
 pub aom_encode::var_tx::VarTxEnv::use_transform_domain_distortion: u8
 pub aom_encode::var_tx::VarTxLeaf::blk_col: usize
@@ -2619,6 +2704,7 @@ pub const aom_encode::seq_level::SEQ_LEVEL_6_2: i32
 pub const aom_encode::seq_level::SEQ_LEVEL_MAX: i32
 pub const aom_encode::seq_level::STILL_PICTURE_FPS: f64
 pub const aom_encode::speed_features::CDEF_FAST_SEARCH_LVL1: i32
+pub const aom_encode::speed_features::CDEF_FAST_SEARCH_LVL2: i32
 pub const aom_encode::speed_features::CDEF_FAST_SEARCH_LVL3: i32
 pub const aom_encode::speed_features::CDEF_FAST_SEARCH_LVL4: i32
 pub const aom_encode::speed_features::CDEF_FULL_SEARCH: i32
@@ -2756,6 +2842,8 @@ pub fn aom_encode::allintra_vis::ssim_rdmult_scaling_factors(&[u16], usize, i32,
 pub fn aom_encode::allintra_vis::variance_boost_block_variance(&[u16], usize, usize, u8) -> u32
 pub fn aom_encode::allintra_vis::variance_boost_delta_q_res(i32) -> i32
 pub fn aom_encode::allintra_vis::variance_boost_raw_qindex(&[u16], usize, usize, u8, i32, u32) -> i32
+pub fn aom_encode::border_pad::FrameEdge::clone(&self) -> aom_encode::border_pad::FrameEdge
+pub fn aom_encode::border_pad::FrameEdge::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn aom_encode::border_pad::fill_residue_outside_frame(&mut [i16], usize, usize, usize, usize, usize, usize)
 pub fn aom_encode::border_pad::get_visible_dimensions(i32, i32, u32, u32, usize, usize, usize, usize, usize, usize, bool) -> (usize, usize, bool)
 pub fn aom_encode::border_pad::set_pixels_to_frame_edge(i32, i32, i32, i32, i32, i32, i32, i32, bool) -> (i32, i32)
@@ -3083,6 +3171,10 @@ pub fn aom_encode::inter_costs::InterModeCosts::assert_fields_are_eq(&self)
 pub fn aom_encode::inter_costs::InterModeCosts::clone(&self) -> aom_encode::inter_costs::InterModeCosts
 pub fn aom_encode::inter_costs::InterModeCosts::eq(&self, &aom_encode::inter_costs::InterModeCosts) -> bool
 pub fn aom_encode::inter_costs::InterModeCosts::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub fn aom_encode::inter_costs::MotionModeCosts::assert_fields_are_eq(&self)
+pub fn aom_encode::inter_costs::MotionModeCosts::clone(&self) -> aom_encode::inter_costs::MotionModeCosts
+pub fn aom_encode::inter_costs::MotionModeCosts::eq(&self, &aom_encode::inter_costs::MotionModeCosts) -> bool
+pub fn aom_encode::inter_costs::MotionModeCosts::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn aom_encode::inter_costs::SingleRefCtx::assert_fields_are_eq(&self)
 pub fn aom_encode::inter_costs::SingleRefCtx::clone(&self) -> aom_encode::inter_costs::SingleRefCtx
 pub fn aom_encode::inter_costs::SingleRefCtx::default() -> aom_encode::inter_costs::SingleRefCtx
@@ -3099,6 +3191,10 @@ pub fn aom_encode::inter_frame::RefFrame::clone(&self) -> aom_encode::inter_fram
 pub fn aom_encode::inter_frame::RefFrame::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn aom_encode::inter_frame::RefFrame::new(alloc::vec::Vec<u16>, alloc::vec::Vec<u16>, alloc::vec::Vec<u16>, usize, usize, usize, usize, usize, usize, i32) -> Self
 pub fn aom_encode::inter_frame::derive_lowdelay_p_frame_header(&aom_dsp::entropy::header::FrameHeaderObu, &aom_encode::inter_frame::LowDelayPHeaderParams) -> aom_dsp::entropy::header::FrameHeaderObu
+pub fn aom_encode::inter_frame::derive_lowdelay_video_sequence_header(&aom_encode::key_frame::KeyFrameConfig, f64) -> aom_dsp::entropy::header::SequenceHeaderObu
+pub fn aom_encode::inter_frame::encode_lowdelay_key_with_reference(aom_encode::key_frame::KeyFramePlanes<'_>, &aom_encode::key_frame::KeyFrameConfig, &aom_encode::key_frame::EncodeConfig<'_>, f64, bool) -> core::result::Result<(alloc::vec::Vec<u8>, aom_dsp::entropy::header::FrameHeaderObu, aom_encode::inter_frame::RefFrame), aom_encode::key_frame::KeyFrameError>
+pub fn aom_encode::inter_frame::pack_lowdelay_p(aom_encode::key_frame::KeyFramePlanes<'_>, (usize, usize), (usize, usize), u8, &aom_encode::inter_frame::RefFrame, &mut aom_dsp::entropy::header::FrameHeaderObu, bool, bool, &aom_dsp::entropy::header::LoopfilterHeader, i32, bool, bool, core::option::Option<&aom_encode::low_complexity_decode::FrameOverrides>, bool, core::option::Option<&dyn enough::Stop>) -> core::result::Result<(alloc::vec::Vec<u8>, core::option::Option<aom_encode::inter_frame::RefFrame>), enough::reason::StopReason>
+pub fn aom_encode::inter_frame::pack_lowdelay_p_tile(aom_encode::key_frame::KeyFramePlanes<'_>, (usize, usize), (usize, usize), u8, &aom_encode::inter_frame::RefFrame, &mut aom_dsp::entropy::header::FrameHeaderObu, bool, bool, &aom_dsp::entropy::header::LoopfilterHeader, i32, bool, bool, core::option::Option<&aom_encode::low_complexity_decode::FrameOverrides>) -> alloc::vec::Vec<u8>
 pub fn aom_encode::inter_fullpel::ObmcSubpelResult::assert_fields_are_eq(&self)
 pub fn aom_encode::inter_fullpel::ObmcSubpelResult::clone(&self) -> aom_encode::inter_fullpel::ObmcSubpelResult
 pub fn aom_encode::inter_fullpel::ObmcSubpelResult::eq(&self, &aom_encode::inter_fullpel::ObmcSubpelResult) -> bool
@@ -3140,9 +3236,15 @@ pub fn aom_encode::inter_pack::InterLeafCtx::default() -> aom_encode::inter_pack
 pub fn aom_encode::inter_pack::InterLeafCtx::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn aom_encode::inter_pack::InterLeafSyntax::clone(&self) -> aom_encode::inter_pack::InterLeafSyntax
 pub fn aom_encode::inter_pack::InterLeafSyntax::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub fn aom_encode::inter_pack::InterMotionSyntax::assert_fields_are_eq(&self)
+pub fn aom_encode::inter_pack::InterMotionSyntax::clone(&self) -> aom_encode::inter_pack::InterMotionSyntax
+pub fn aom_encode::inter_pack::InterMotionSyntax::eq(&self, &aom_encode::inter_pack::InterMotionSyntax) -> bool
+pub fn aom_encode::inter_pack::InterMotionSyntax::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn aom_encode::inter_pack::write_inter_leaf_mode_info(&mut aom_dsp::entropy::enc::OdEcEnc, &mut aom_encode::inter_costs::InterFrameCdfs, &mut [u16], &aom_encode::inter_pack::InterLeafCtx, &aom_encode::inter_pack::InterLeafSyntax)
 pub fn aom_encode::inter_pred_enc::InterBlockParams::clone(&self) -> aom_encode::inter_pred_enc::InterBlockParams
 pub fn aom_encode::inter_pred_enc::InterBlockParams::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub fn aom_encode::inter_pred_enc::Sub8x8ChromaMotion::clone(&self) -> aom_encode::inter_pred_enc::Sub8x8ChromaMotion
+pub fn aom_encode::inter_pred_enc::Sub8x8ChromaMotion::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn aom_encode::inter_pred_enc::SubpelParams::assert_fields_are_eq(&self)
 pub fn aom_encode::inter_pred_enc::SubpelParams::clone(&self) -> aom_encode::inter_pred_enc::SubpelParams
 pub fn aom_encode::inter_pred_enc::SubpelParams::eq(&self, &aom_encode::inter_pred_enc::SubpelParams) -> bool
@@ -3163,6 +3265,11 @@ pub fn aom_encode::inter_pred_enc::highbd_comp_mask_pred(&[u16], &[u16], usize, 
 pub fn aom_encode::inter_pred_enc::highbd_comp_mask_upsampled_pred(&[u16], &[u16], usize, usize, &[u8], usize, bool, usize, usize, usize, usize, u32) -> alloc::vec::Vec<u16>
 pub fn aom_encode::inter_pred_enc::highbd_upsampled_pred(&[u16], usize, usize, usize, usize, usize, usize, u32) -> alloc::vec::Vec<u16>
 pub fn aom_encode::inter_pred_enc::init_subpel_params((i16, i16), &aom_encode::inter_pred_enc::InterBlockParams, &aom_dsp::inter::scale::ScaleFactors, i32, i32) -> aom_encode::inter_pred_enc::SubpelParams
+pub fn aom_encode::inter_rd::BlockMotionMode::assert_fields_are_eq(&self)
+pub fn aom_encode::inter_rd::BlockMotionMode::clone(&self) -> aom_encode::inter_rd::BlockMotionMode
+pub fn aom_encode::inter_rd::BlockMotionMode::default() -> aom_encode::inter_rd::BlockMotionMode
+pub fn aom_encode::inter_rd::BlockMotionMode::eq(&self, &aom_encode::inter_rd::BlockMotionMode) -> bool
+pub fn aom_encode::inter_rd::BlockMotionMode::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn aom_encode::inter_rd::InterBest::assert_fields_are_eq(&self)
 pub fn aom_encode::inter_rd::InterBest::clone(&self) -> aom_encode::inter_rd::InterBest
 pub fn aom_encode::inter_rd::InterBest::eq(&self, &aom_encode::inter_rd::InterBest) -> bool
@@ -3211,7 +3318,7 @@ pub fn aom_encode::intra_rd::model_intra_yrd_and_prune(&aom_encode::tx_search::T
 pub fn aom_encode::intra_rd::pick_intra_mode_rd(&aom_encode::intra_rd::IntraRdEnv<'_>, &aom_encode::intra_rd::IntraRdRates<'_>, &[aom_encode::intra_rd::IntraCandidate], usize, aom_encode::QuantKind, &aom_encode::QuantParams<'_>, &aom_encode::BlockContext<'_>, &aom_encode::OptimizeInputs<'_>) -> (usize, alloc::vec::Vec<aom_encode::intra_rd::IntraModeRd>)
 pub fn aom_encode::intra_rd::prune_intra_y_mode(i64, &mut i64, &mut [i64], usize, usize) -> bool
 pub fn aom_encode::intra_rd::prune_luma_odd_delta_angles_using_rd_cost(usize, i32, &[i64; 9], i64, bool) -> bool
-pub fn aom_encode::intra_rd::rd_pick_filter_intra_sby_y(&mut aom_encode::tx_search::TxfmYrdEnv<'_>, &mut [u16], &aom_encode::intra_rd::IntraSbySearchCfg<'_>, &mut [aom_encode::intra_rd::Block4x4VarInfo], i32, usize, &mut i64, &mut i64, &aom_encode::tx_search::TxTypeSearchPolicy, usize, &mut alloc::vec::Vec<aom_encode::intra_rd::WinnerModeEntry>, &mut aom_encode::tx_search::IntraTxScratch) -> core::option::Option<aom_encode::intra_rd::IntraSbyBest>
+pub fn aom_encode::intra_rd::rd_pick_filter_intra_sby_y(&mut aom_encode::tx_search::TxfmYrdEnv<'_>, &mut [u16], &aom_encode::intra_rd::IntraSbySearchCfg<'_>, &mut [aom_encode::intra_rd::Block4x4VarInfo], i32, core::option::Option<i32>, usize, &mut i64, &mut i64, &aom_encode::tx_search::TxTypeSearchPolicy, usize, &mut alloc::vec::Vec<aom_encode::intra_rd::WinnerModeEntry>, &mut aom_encode::tx_search::IntraTxScratch) -> core::option::Option<aom_encode::intra_rd::IntraSbyBest>
 pub fn aom_encode::intra_rd::rd_pick_intra_sby_mode_y(&mut aom_encode::tx_search::TxfmYrdEnv<'_>, &mut [u16], &aom_encode::intra_rd::IntraSbySearchCfg<'_>, &mut [aom_encode::intra_rd::Block4x4VarInfo], i64) -> aom_encode::intra_rd::IntraSbyOutcome
 pub fn aom_encode::intra_rd::set_y_mode_and_delta_angle(usize, bool) -> (usize, i32)
 pub fn aom_encode::intra_rd::store_winner_mode_stats(&mut alloc::vec::Vec<aom_encode::intra_rd::WinnerModeEntry>, usize, aom_encode::intra_rd::WinnerModeEntry)
@@ -3312,6 +3419,7 @@ pub fn aom_encode::key_frame::KeyFrameMode::assert_fields_are_eq(&self)
 pub fn aom_encode::key_frame::QualityTools::assert_fields_are_eq(&self)
 pub fn aom_encode::key_frame::TrellisMode::assert_fields_are_eq(&self)
 pub fn aom_encode::key_frame::Tune::assert_fields_are_eq(&self)
+pub fn aom_encode::key_frame::encode_lowdelay_good_key_frame(aom_encode::key_frame::KeyFramePlanes<'_>, &aom_encode::key_frame::KeyFrameConfig, &aom_encode::key_frame::EncodeConfig<'_>, f64, bool) -> core::result::Result<alloc::vec::Vec<u8>, aom_encode::key_frame::KeyFrameError>
 pub fn aom_encode::lf_search::LfSearchFrame<'_, u16>::as_lowbd<'b>(&'b self, &'b aom_encode::lf_search::LfSearchFrameU8Bufs) -> aom_encode::lf_search::LfSearchFrame<'b, u8>
 pub fn aom_encode::lf_search::LfSearchFrame<'_, u16>::stage_lowbd(&self) -> aom_encode::lf_search::LfSearchFrameU8Bufs
 pub fn aom_encode::lf_search::LfSearchFrame<'a, P>::clone(&self) -> aom_encode::lf_search::LfSearchFrame<'a, P>
@@ -3328,6 +3436,17 @@ pub fn aom_encode::lf_search::pick_filter_level_from_q(i32, u8, bool, i32) -> ao
 pub fn aom_encode::lf_search::pick_filter_level_mt<P: aom_encode::lf_search::LfTrialPixel>(&aom_encode::lf_search::LfSearchFrame<'_, P>, bool, i32, bool, usize) -> aom_encode::lf_search::LoopFilterLevels
 pub fn aom_encode::lf_search::sse_plane(&[u16], usize, &[u16], usize, usize, usize) -> i64
 pub fn aom_encode::lf_search::stamp_lf_delta_lf(&mut [aom_dsp::loopfilter::frame::LfMi], &[i32], i32, i32, i32, i32)
+pub fn aom_encode::low_complexity_decode::FrameOverrides::clone(&self) -> aom_encode::low_complexity_decode::FrameOverrides
+pub fn aom_encode::low_complexity_decode::FrameOverrides::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub fn aom_encode::low_complexity_decode::HdOverrides::clone(&self) -> aom_encode::low_complexity_decode::HdOverrides
+pub fn aom_encode::low_complexity_decode::HdOverrides::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub fn aom_encode::low_complexity_decode::LowComplexityDecode::clone(&self) -> aom_encode::low_complexity_decode::LowComplexityDecode
+pub fn aom_encode::low_complexity_decode::LowComplexityDecode::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub fn aom_encode::low_complexity_decode::LowComplexityDecode::for_encoder(bool, aom_encode::rd::EncMode, i32, usize, usize, u8) -> core::option::Option<Self>
+pub fn aom_encode::low_complexity_decode::LowComplexityDecode::for_frame(self, usize, usize, aom_encode::ref_gop::FrameType, aom_encode::rd::FrameUpdateType, u8) -> aom_encode::low_complexity_decode::FrameOverrides
+pub fn aom_encode::low_complexity_decode::SplitPartitionPenalty::clone(&self) -> aom_encode::low_complexity_decode::SplitPartitionPenalty
+pub fn aom_encode::low_complexity_decode::SplitPartitionPenalty::comparison_cost(self, usize, i64) -> i64
+pub fn aom_encode::low_complexity_decode::SplitPartitionPenalty::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn aom_encode::mode_costs::CflCosts::assert_fields_are_eq(&self)
 pub fn aom_encode::mode_costs::CflCosts::clone(&self) -> aom_encode::mode_costs::CflCosts
 pub fn aom_encode::mode_costs::CflCosts::eq(&self, &aom_encode::mode_costs::CflCosts) -> bool
@@ -3488,9 +3607,9 @@ pub fn aom_encode::pack::pack_leaf(&mut aom_dsp::entropy::enc::OdEcEnc, &aom_enc
 pub fn aom_encode::pack::pack_sb(&mut aom_dsp::entropy::enc::OdEcEnc, &aom_encode::encode_sb::SbEncodeEnv<'_>, &aom_encode::pack::PackCfg, &mut aom_dsp::entropy::partition::KfFrameContext, &mut aom_dsp::entropy::partition::KfBlockState, &mut aom_encode::encode_sb::TileCtxState, &mut aom_encode::pack::MiNbrGrid, &aom_encode::partition_pick::ModeGrid, &mut [u16], &mut [u16], &mut [u16], &mut aom_dsp::intra::cfl::CflCtx, &mut aom_encode::encode_sb::SbTree, i32, i32, usize, i32, core::option::Option<&mut aom_encode::inter_costs::InterFrameCdfs>)
 pub fn aom_encode::pack::pack_tile(&mut aom_dsp::entropy::enc::OdEcEnc, &aom_encode::encode_sb::SbEncodeEnv<'_>, &aom_encode::partition_pick::PickFrameCfg<'_>, &aom_encode::pack::PackCfg, &mut aom_dsp::entropy::partition::KfFrameContext, &mut [u16], &mut [u16], &mut [u16], i32, i32, i32, i32, i32, usize) -> alloc::vec::Vec<aom_encode::encode_sb::SbTree>
 pub fn aom_encode::pack::pack_tile_from_trees(&mut aom_dsp::entropy::enc::OdEcEnc, &aom_encode::encode_sb::SbEncodeEnv<'_>, &aom_encode::partition_pick::PickFrameCfg<'_>, &aom_encode::pack::PackCfg, &mut aom_dsp::entropy::partition::KfFrameContext, &mut [u16], &mut [u16], &mut [u16], &mut [aom_encode::encode_sb::SbTree], i32, i32, i32, i32, i32, usize, core::option::Option<aom_encode::pack::CdefPackState>)
-pub fn aom_encode::pack::pack_tile_from_trees_lr(&mut aom_dsp::entropy::enc::OdEcEnc, &aom_encode::encode_sb::SbEncodeEnv<'_>, &aom_encode::partition_pick::PickFrameCfg<'_>, &aom_encode::pack::PackCfg, &mut aom_dsp::entropy::partition::KfFrameContext, &mut [u16], &mut [u16], &mut [u16], &mut [aom_encode::encode_sb::SbTree], i32, i32, i32, i32, i32, usize, core::option::Option<aom_encode::pack::CdefPackState>, core::option::Option<&aom_encode::pack::LrPackParams<'_>>, core::option::Option<&dyn enough::Stop>) -> core::result::Result<(), enough::reason::StopReason>
+pub fn aom_encode::pack::pack_tile_from_trees_lr(&mut aom_dsp::entropy::enc::OdEcEnc, &aom_encode::encode_sb::SbEncodeEnv<'_>, &aom_encode::partition_pick::PickFrameCfg<'_>, &aom_encode::pack::PackCfg, &mut aom_dsp::entropy::partition::KfFrameContext, &mut [u16], &mut [u16], &mut [u16], &mut [aom_encode::encode_sb::SbTree], i32, i32, i32, i32, i32, usize, core::option::Option<aom_encode::pack::CdefPackState>, core::option::Option<&aom_encode::pack::LrPackParams<'_>>, core::option::Option<&mut aom_encode::inter_costs::InterFrameCdfs>, core::option::Option<&dyn enough::Stop>) -> core::result::Result<(), enough::reason::StopReason>
 pub fn aom_encode::pack::pack_tile_lr(&mut aom_dsp::entropy::enc::OdEcEnc, &aom_encode::encode_sb::SbEncodeEnv<'_>, &aom_encode::partition_pick::PickFrameCfg<'_>, &aom_encode::pack::PackCfg, &mut aom_dsp::entropy::partition::KfFrameContext, &mut [u16], &mut [u16], &mut [u16], i32, i32, i32, i32, i32, usize, core::option::Option<&aom_encode::pack::LrPackParams<'_>>, core::option::Option<&mut aom_encode::inter_costs::InterFrameCdfs>) -> alloc::vec::Vec<aom_encode::encode_sb::SbTree>
-pub fn aom_encode::pack::pack_tile_lr_stop(&mut aom_dsp::entropy::enc::OdEcEnc, &aom_encode::encode_sb::SbEncodeEnv<'_>, &aom_encode::partition_pick::PickFrameCfg<'_>, &aom_encode::pack::PackCfg, &mut aom_dsp::entropy::partition::KfFrameContext, &mut [u16], &mut [u16], &mut [u16], i32, i32, i32, i32, i32, usize, core::option::Option<&aom_encode::pack::LrPackParams<'_>>, core::option::Option<&mut aom_encode::inter_costs::InterFrameCdfs>, core::option::Option<&dyn enough::Stop>) -> core::result::Result<alloc::vec::Vec<aom_encode::encode_sb::SbTree>, enough::reason::StopReason>
+pub fn aom_encode::pack::pack_tile_lr_stop(&mut aom_dsp::entropy::enc::OdEcEnc, &aom_encode::encode_sb::SbEncodeEnv<'_>, &aom_encode::partition_pick::PickFrameCfg<'_>, &aom_encode::pack::PackCfg, &mut aom_dsp::entropy::partition::KfFrameContext, &mut [u16], &mut [u16], &mut [u16], i32, i32, i32, i32, i32, usize, core::option::Option<&aom_encode::pack::LrPackParams<'_>>, core::option::Option<&mut aom_encode::inter_costs::InterFrameCdfs>, core::option::Option<&dyn enough::Stop>, core::option::Option<([i8; 8], &mut alloc::vec::Vec<aom_dsp::entropy::motion_field::MvRefCell>)>) -> core::result::Result<alloc::vec::Vec<aom_encode::encode_sb::SbTree>, enough::reason::StopReason>
 pub fn aom_encode::pack::pack_tile_stop(&mut aom_dsp::entropy::enc::OdEcEnc, &aom_encode::encode_sb::SbEncodeEnv<'_>, &aom_encode::partition_pick::PickFrameCfg<'_>, &aom_encode::pack::PackCfg, &mut aom_dsp::entropy::partition::KfFrameContext, &mut [u16], &mut [u16], &mut [u16], i32, i32, i32, i32, i32, usize, core::option::Option<&dyn enough::Stop>) -> core::result::Result<alloc::vec::Vec<aom_encode::encode_sb::SbTree>, enough::reason::StopReason>
 pub fn aom_encode::palette_search::PaletteUvInfo::assert_fields_are_eq(&self)
 pub fn aom_encode::palette_search::PaletteUvInfo::clone(&self) -> aom_encode::palette_search::PaletteUvInfo
@@ -3552,13 +3671,14 @@ pub fn aom_encode::partition_pick::LeafVisit::fmt(&self, &mut core::fmt::Formatt
 pub fn aom_encode::partition_pick::ModeGrid::dc(usize, usize) -> Self
 pub fn aom_encode::partition_pick::ModeGrid::dc_screen(usize, usize, bool, bool) -> Self
 pub fn aom_encode::partition_pick::ModeGrid::dc_with_palette(usize, usize) -> Self
+pub fn aom_encode::partition_pick::PartitionModeCache::clone(&self) -> aom_encode::partition_pick::PartitionModeCache
 pub fn aom_encode::partition_pick::fold_intra_sb_rdmult(i32, i32) -> i32
 pub fn aom_encode::partition_pick::intra_sb_rdmult_modifier(f64, f64) -> i32
 pub fn aom_encode::partition_pick::log_sub_block_var(&[u16], usize, usize, usize, i32, i32, u8) -> (f64, f64)
 pub fn aom_encode::partition_pick::nonrd_leaf_arms() -> [u64; 2]
 pub fn aom_encode::partition_pick::nonrd_use_partition_real(&aom_encode::encode_sb::SbEncodeEnv<'_>, &aom_encode::partition_pick::PickFrameCfg<'_>, &mut aom_encode::encode_sb::TileCtxState, &mut aom_encode::partition_pick::ModeGrid, &mut [u16], &mut [u16], &mut [u16], &mut aom_dsp::intra::cfl::CflCtx, &[u8], i32, i32, usize, &mut alloc::vec::Vec<aom_encode::partition_pick::LeafVisit>, &mut u32, &mut i32) -> aom_encode::encode_sb::SbTree
 pub fn aom_encode::partition_pick::perpixel_variance_y(&[u16], usize, usize, usize, u8) -> u32
-pub fn aom_encode::partition_pick::rd_pick_partition_real(&aom_encode::encode_sb::SbEncodeEnv<'_>, &aom_encode::partition_pick::PickFrameCfg<'_>, &mut aom_encode::encode_sb::TileCtxState, &mut aom_encode::partition_pick::ModeGrid, &mut [u16], &mut [u16], &mut [u16], &mut aom_dsp::intra::cfl::CflCtx, i32, i32, usize, aom_encode::partition::PartRdStats, usize, i32, &mut aom_encode::cnn_partition::decision::PartitionSearchInfo, &mut core::option::Option<(usize, bool, usize)>, core::option::Option<&mut i64>, core::option::Option<&mut [bool; 2]>, &mut alloc::vec::Vec<aom_encode::partition_pick::LeafVisit>, &mut u32) -> (core::option::Option<aom_encode::encode_sb::SbTree>, aom_encode::partition::PartRdStats, bool)
+pub fn aom_encode::partition_pick::rd_pick_partition_real(&aom_encode::encode_sb::SbEncodeEnv<'_>, &aom_encode::partition_pick::PickFrameCfg<'_>, &mut aom_encode::encode_sb::TileCtxState, &mut aom_encode::partition_pick::ModeGrid, &mut [u16], &mut [u16], &mut [u16], &mut aom_dsp::intra::cfl::CflCtx, i32, i32, usize, aom_encode::partition::PartRdStats, usize, i32, &mut aom_encode::cnn_partition::decision::PartitionSearchInfo, &mut core::option::Option<aom_encode::partition_pick::PartitionModeCache>, core::option::Option<&mut i64>, core::option::Option<&mut [bool; 2]>, &mut alloc::vec::Vec<aom_encode::partition_pick::LeafVisit>, &mut u32) -> (core::option::Option<aom_encode::encode_sb::SbTree>, aom_encode::partition::PartRdStats, bool)
 pub fn aom_encode::partition_pick::rd_use_partition_real(&aom_encode::encode_sb::SbEncodeEnv<'_>, &aom_encode::partition_pick::PickFrameCfg<'_>, &mut aom_encode::encode_sb::TileCtxState, &mut aom_encode::partition_pick::ModeGrid, &mut [u16], &mut [u16], &mut [u16], &mut aom_dsp::intra::cfl::CflCtx, &[u8], i32, i32, usize, bool, &mut alloc::vec::Vec<aom_encode::partition_pick::LeafVisit>, &mut u32) -> (aom_encode::encode_sb::SbTree, aom_encode::partition::PartRdStats)
 pub fn aom_encode::partition_pick::reset_nonrd_leaf_arms()
 pub fn aom_encode::partition_pick::should_do_dry_run_encode(usize, usize, usize, usize) -> bool
@@ -3813,7 +3933,7 @@ pub fn aom_encode::rd_pick::RdPickUvOutcome::eq(&self, &aom_encode::rd_pick::RdP
 pub fn aom_encode::rd_pick::RdPickUvOutcome::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn aom_encode::rd_pick::RdPickUvOutcome::rate(&self) -> i32
 pub fn aom_encode::rd_pick::ReencodeParams::clone(&self) -> aom_encode::rd_pick::ReencodeParams
-pub fn aom_encode::rd_pick::rd_pick_intra_mode_sb(&mut aom_encode::tx_search::TxfmYrdEnv<'_>, &mut [u16], &aom_encode::intra_rd::IntraSbySearchCfg<'_>, &mut [aom_encode::intra_rd::Block4x4VarInfo], i64, &aom_dsp::txb::fill::CoeffCostSet, aom_encode::rd_pick::ReencodeParams, core::option::Option<aom_encode::rd_pick::RdPickUvArgs<'_, '_>>, core::option::Option<&aom_encode::intrabc_search::IntrabcLeafArgs<'_>>, core::option::Option<&aom_encode::inter_rd::InterLeafArgs<'_>>) -> aom_encode::rd_pick::RdPickIntraOutcome
+pub fn aom_encode::rd_pick::rd_pick_intra_mode_sb(&mut aom_encode::tx_search::TxfmYrdEnv<'_>, &mut [u16], &aom_encode::intra_rd::IntraSbySearchCfg<'_>, &mut [aom_encode::intra_rd::Block4x4VarInfo], i64, &aom_dsp::txb::fill::CoeffCostSet, aom_encode::rd_pick::ReencodeParams, core::option::Option<aom_encode::rd_pick::RdPickUvArgs<'_, '_>>, core::option::Option<&aom_encode::intrabc_search::IntrabcLeafArgs<'_>>, core::option::Option<&[aom_encode::inter_rd::InterLeafArgs<'_>]>) -> aom_encode::rd_pick::RdPickIntraOutcome
 pub fn aom_encode::rd_pick::winner_tx_type_map(usize, i32, i32, i32, i32, &aom_encode::intra_rd::IntraSbyBest) -> alloc::vec::Vec<u8>
 pub fn aom_encode::rd_thresh::set_rd_speed_thresholds() -> [i32; 169]
 pub fn aom_encode::rd_thresh::update_rd_thresh_fact(usize, &mut [[i32; 169]], i32, usize, usize, usize, usize, usize, usize)
@@ -4087,6 +4207,7 @@ pub fn aom_encode::speed_features::MvSpeedFeatures::eq(&self, &aom_encode::speed
 pub fn aom_encode::speed_features::MvSpeedFeatures::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn aom_encode::speed_features::SpeedFeatures::apply_allintra_framesize_dependent(&mut self, usize, usize, i32)
 pub fn aom_encode::speed_features::SpeedFeatures::apply_allintra_qindex_dependent(&mut self, usize, usize, i32, i32)
+pub fn aom_encode::speed_features::SpeedFeatures::apply_good_key_frame_overrides(&mut self, i32, usize, i32)
 pub fn aom_encode::speed_features::SpeedFeatures::assert_fields_are_eq(&self)
 pub fn aom_encode::speed_features::SpeedFeatures::clone(&self) -> aom_encode::speed_features::SpeedFeatures
 pub fn aom_encode::speed_features::SpeedFeatures::eq(&self, &aom_encode::speed_features::SpeedFeatures) -> bool
@@ -4097,6 +4218,7 @@ pub fn aom_encode::speed_features::SpeedFeatures::tx_type_search_policy(&self, b
 pub fn aom_encode::speed_features::SpeedFeatures::tx_type_search_policy_for_stage(&self, usize, bool, i32) -> aom_encode::tx_search::TxTypeSearchPolicy
 pub fn aom_encode::speed_features::SpeedFeatures::winner_mode_count_allowed(&self) -> usize
 pub fn aom_encode::speed_features::lr_search_sf_allintra(i32, i32, usize, usize, bool) -> aom_dsp::restore::pick::LrSearchSf
+pub fn aom_encode::speed_features::lr_search_sf_good(i32, i32, usize, usize, bool) -> aom_dsp::restore::pick::LrSearchSf
 pub fn aom_encode::superres_select::SuperresAutoSearchType::assert_fields_are_eq(&self)
 pub fn aom_encode::superres_select::SuperresAutoSearchType::clone(&self) -> aom_encode::superres_select::SuperresAutoSearchType
 pub fn aom_encode::superres_select::SuperresAutoSearchType::eq(&self, &aom_encode::superres_select::SuperresAutoSearchType) -> bool
@@ -4135,6 +4257,12 @@ pub fn aom_encode::tpl_model::GopLengthVerdict::assert_fields_are_eq(&self)
 pub fn aom_encode::tpl_model::GopLengthVerdict::clone(&self) -> aom_encode::tpl_model::GopLengthVerdict
 pub fn aom_encode::tpl_model::GopLengthVerdict::eq(&self, &aom_encode::tpl_model::GopLengthVerdict) -> bool
 pub fn aom_encode::tpl_model::GopLengthVerdict::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub fn aom_encode::tpl_model::TplAnalysisConfig::clone(&self) -> aom_encode::tpl_model::TplAnalysisConfig
+pub fn aom_encode::tpl_model::TplAnalysisConfig::good((usize, usize), u8, i32, i32, (i32, i32), (bool, bool, bool), bool) -> Self
+pub fn aom_encode::tpl_model::TplDeltaQFrame<'_>::block_rdmult(&self, i32, i32, i32, i32, f64, i32) -> i32
+pub fn aom_encode::tpl_model::TplDeltaQFrame<'_>::sb_qindex(&self, i32, i32, i32) -> i32
+pub fn aom_encode::tpl_model::TplDeltaQFrame<'_>::sb_rd_weight(&self, i32, i32) -> f64
+pub fn aom_encode::tpl_model::TplDeltaQFrame<'a>::clone(&self) -> aom_encode::tpl_model::TplDeltaQFrame<'a>
 pub fn aom_encode::tpl_model::TplDepFrame::clone(&self) -> aom_encode::tpl_model::TplDepFrame
 pub fn aom_encode::tpl_model::TplDepFrame::default() -> aom_encode::tpl_model::TplDepFrame
 pub fn aom_encode::tpl_model::TplDepFrame::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
@@ -4149,7 +4277,9 @@ pub fn aom_encode::tpl_model::TplParams::default() -> aom_encode::tpl_model::Tpl
 pub fn aom_encode::tpl_model::TplParams::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn aom_encode::tpl_model::TplParams::init_tpl_stats(&mut self)
 pub fn aom_encode::tpl_model::TplParams::mc_flow_synthesizer(&mut self, usize, i32, i32)
+pub fn aom_encode::tpl_model::TplParams::objective_delta_q(&self, i32, u8, i32, i32) -> core::option::Option<aom_encode::tpl_model::TplDeltaQFrame<'_>>
 pub fn aom_encode::tpl_model::TplParams::set_tpl_stats_block_size(&mut self)
+pub fn aom_encode::tpl_model::TplParams::should_disable_reference_mvs(&self, i32, core::option::Option<aom_dsp::entropy::dv_ref::TplField<'_>>, &[aom_dsp::inter::warp::WarpedMotionParams; 7], (i32, i32), (bool, bool)) -> bool
 pub fn aom_encode::tpl_model::TplParams::tpl_compute_frame_mv_entropy(&aom_encode::tpl_model::TplDepFrame, u8) -> f64
 pub fn aom_encode::tpl_model::TplParams::tpl_get_q_index(&self, i32, i32, u8) -> i32
 pub fn aom_encode::tpl_model::TplParams::tpl_get_qstep_ratio(&self, i32) -> f64
@@ -4165,6 +4295,7 @@ pub fn aom_encode::tpl_model::TplTxfmStats::clone(&self) -> aom_encode::tpl_mode
 pub fn aom_encode::tpl_model::TplTxfmStats::default() -> Self
 pub fn aom_encode::tpl_model::TplTxfmStats::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn aom_encode::tpl_model::TplTxfmStats::init(&mut self)
+pub fn aom_encode::tpl_model::analyze_single_reference_frame(&aom_encode::inter_frame::RefFrame, [core::option::Option<(&aom_encode::inter_frame::RefFrame, &aom_encode::inter_frame::RefFrame)>; 7], &aom_encode::tpl_model::TplAnalysisConfig, core::option::Option<&dyn enough::Stop>) -> core::result::Result<(aom_encode::tpl_model::TplDepFrame, aom_encode::inter_frame::RefFrame), enough::reason::StopReason>
 pub fn aom_encode::tpl_model::coded_to_superres_mi(i32, i32) -> i32
 pub fn aom_encode::tpl_model::compare_sad(i32, i32) -> core::cmp::Ordering
 pub fn aom_encode::tpl_model::delta_rate_cost(i64, i64, i64, i32) -> i64
@@ -4333,7 +4464,7 @@ pub fn aom_encode::var_tx::get_txb_size_index(usize, usize, usize) -> usize
 pub fn aom_encode::var_tx::ml_predict_tx_split(&[i16], usize, usize, usize, usize) -> i32
 pub fn aom_encode::var_tx::pick_recursive_tx_size_type_yrd(&aom_encode::var_tx::VarTxEnv<'_>, i64) -> aom_encode::var_tx::VarTxResult
 pub fn aom_encode::var_tx::search_tx_type_inter(&aom_encode::var_tx::InterLeafInputs<'_>, i32, bool, u32, i32, i64) -> core::option::Option<aom_encode::var_tx::InterLeafResult>
-pub fn aom_encode::var_tx::trellis_rdmult_inter_uv(i32, i32, u8, bool) -> i64
+pub fn aom_encode::var_tx::trellis_rdmult_inter_uv(i32, i32, u8, bool, bool) -> i64
 pub fn aom_encode::var_tx::trellis_rdmult_inter_y(i32, i32, u8, bool) -> i64
 pub fn aom_encode::var_tx::txfm_uvrd_inter(&aom_encode::var_tx::InterUvEnv<'_>, i64) -> core::option::Option<aom_encode::var_tx::InterUvResult>
 pub fn aom_encode::var_tx::uv_tx_type_inter(usize, bool, bool, &[u8], usize, usize, usize, usize, usize) -> usize
@@ -4366,6 +4497,7 @@ pub mod aom_encode::inter_frame
 pub mod aom_encode::inter_fullpel
 pub mod aom_encode::inter_me
 pub mod aom_encode::inter_pack
+pub mod aom_encode::inter_partition
 pub mod aom_encode::inter_pred_enc
 pub mod aom_encode::inter_rd
 pub mod aom_encode::interp_rd
@@ -4374,6 +4506,7 @@ pub mod aom_encode::intra_tx_nn_weights
 pub mod aom_encode::intra_uv_rd
 pub mod aom_encode::intrabc_search
 pub mod aom_encode::lf_search
+pub mod aom_encode::low_complexity_decode
 pub mod aom_encode::mode_costs
 pub mod aom_encode::noise_fft
 pub mod aom_encode::noise_model
@@ -4526,6 +4659,7 @@ pub static aom_encode::prune_tx_2d_nn_weights::PRUNE_TX_2D_VER: [core::option::O
 pub static aom_encode::tx_split_nn_weights::TX_SPLIT_NN: [core::option::Option<aom_encode::tx_split_nn_weights::TxSplitNn>; 19]
 pub struct aom_encode::allintra_vis::WeberStats
 pub struct aom_encode::allintra_vis::WeberVarMap
+pub struct aom_encode::border_pad::FrameEdge
 pub struct aom_encode::cnn_partition::decision::CnnPruneDecision
 pub struct aom_encode::cnn_partition::decision::PartitionSearchInfo
 pub struct aom_encode::compound_type::BestCompTypeStats
@@ -4568,6 +4702,7 @@ pub struct aom_encode::hog::HogGradPx
 pub struct aom_encode::hog::HogGradSlot
 pub struct aom_encode::inter_costs::InterFrameCdfs
 pub struct aom_encode::inter_costs::InterModeCosts
+pub struct aom_encode::inter_costs::MotionModeCosts
 pub struct aom_encode::inter_costs::SingleRefCtx
 pub struct aom_encode::inter_frame::LowDelayPHeaderParams
 pub struct aom_encode::inter_frame::RefFrame
@@ -4583,11 +4718,17 @@ pub struct aom_encode::inter_me::SubpelResult
 pub struct aom_encode::inter_me::SubpelSearchParams<'a>
 pub struct aom_encode::inter_pack::InterLeafCtx
 pub struct aom_encode::inter_pack::InterLeafSyntax
+pub struct aom_encode::inter_pack::InterMotionSyntax
+pub struct aom_encode::inter_partition::InterPartitionModel
 pub struct aom_encode::inter_pred_enc::InterBlockParams
+pub struct aom_encode::inter_pred_enc::Sub8x8ChromaMotion
 pub struct aom_encode::inter_pred_enc::SubpelParams
 pub struct aom_encode::inter_pred_enc::WedgeFromBufCtx
+pub struct aom_encode::inter_rd::BlockMotionMode
 pub struct aom_encode::inter_rd::InterBest
 pub struct aom_encode::inter_rd::InterLeafArgs<'a>
+pub struct aom_encode::inter_rd::InterMotionSearch<'a>
+pub struct aom_encode::inter_rd::InterTransformSearch<'a>
 pub struct aom_encode::interp_rd::SwitchableInterpCosts(pub [[i32; 3]; 16])
 pub struct aom_encode::intra_rd::Block4x4VarInfo
 pub struct aom_encode::intra_rd::IntraCandidate
@@ -4622,6 +4763,7 @@ pub struct aom_encode::intrabc_search::IntrabcVarTxKnobs
 pub struct aom_encode::lf_search::LfSearchFrame<'a, P: aom_encode::lf_search::LfTrialPixel>
 pub struct aom_encode::lf_search::LfSearchFrameU8Bufs
 pub struct aom_encode::lf_search::LoopFilterLevels
+pub struct aom_encode::low_complexity_decode::LowComplexityDecode
 pub struct aom_encode::mode_costs::CflCosts(pub [[[i32; 16]; 2]; 8])
 pub struct aom_encode::mode_costs::IntraModeCosts
 pub struct aom_encode::mode_costs::PaletteCosts
@@ -4721,6 +4863,7 @@ pub struct aom_encode::speed_features::SpeedFeatures
 pub struct aom_encode::temporal_filter::TfFilterParams
 pub struct aom_encode::temporal_filter::TfPlane<'a, P>
 pub struct aom_encode::temporal_filter::TfPlaneMut<'a, P>
+pub struct aom_encode::tpl_model::TplDeltaQFrame<'a>
 pub struct aom_encode::tpl_model::TplDepFrame
 pub struct aom_encode::tpl_model::TplDepStats
 pub struct aom_encode::tpl_model::TplParams
@@ -4761,6 +4904,7 @@ pub trait aom_encode::lf_search::LfTrialPixel: core::marker::Copy + core::marker
 pub trait aom_encode::temporal_filter::TfPixel: core::marker::Copy
 pub trait aom_encode::temporal_filter::TfPixelMut: core::marker::Copy
 pub type aom_encode::encode_intra::TxbsVec::Target = alloc::vec::Vec<aom_encode::encode_intra::TxbEncode>
+pub type aom_encode::inter_frame::PredictionReferences<'a> = [core::option::Option<&'a aom_encode::inter_frame::RefFrame>; 7]
 pub type aom_encode::partition::LeafEval<'a> = (dyn core::ops::function::FnMut(i32, i32, usize, &aom_encode::partition::PartRdStats) -> aom_encode::partition::PartRdStats + 'a)
 pub type aom_encode::partition::NodeParamsFn<'a> = (dyn core::ops::function::FnMut(i32, i32, usize) -> (alloc::vec::Vec<i32>, bool, bool) + 'a)
 pub type aom_encode::rdopt_single_state::CollectMv = aom_encode::rdopt_mv::Mv
@@ -4768,7 +4912,7 @@ pub type aom_encode::tx_search::TxbWinners = smallvec::SmallVec<[aom_encode::tx_
 pub type aom_encode::var_part::Leaf8x8 = (u32, i32)
 pub use aom_encode::intrabc_search::DEFAULT_TXFM_PARTITION_CDF
 
-## trait impls (250 types)
+## trait impls (263 types)
 
 aom_encode::BlockContext<'a>: TrivialClone
 aom_encode::OptimizeInputs<'a>: TrivialClone
@@ -4780,6 +4924,7 @@ aom_encode::TxTypeContext: TrivialClone
 aom_encode::XformQuantOptSummary: TrivialClone
 aom_encode::XformQuantSummary: TrivialClone
 aom_encode::allintra_vis::WeberStats: Clone, Copy, Debug, Default, PartialEq, TrivialClone
+aom_encode::border_pad::FrameEdge: Clone, Copy, Debug, TrivialClone
 aom_encode::cnn_partition::decision::CnnPruneDecision: Clone, Copy, Debug, Default, Eq, PartialEq, TrivialClone
 aom_encode::cnn_partition::decision::PartitionSearchInfo: Clone, Default
 aom_encode::compound_type::BestCompTypeStats: Clone, Copy, Debug, Default, Eq, PartialEq, TrivialClone
@@ -4829,6 +4974,7 @@ aom_encode::hog::HogGradPx: Clone, Copy, Debug, Default, Eq, PartialEq, TrivialC
 aom_encode::hog::HogGradSlot: Clone, Debug, Default, Eq, PartialEq
 aom_encode::inter_costs::InterFrameCdfs: Clone, Debug, Default, Eq, PartialEq
 aom_encode::inter_costs::InterModeCosts: Clone, Debug, Eq, PartialEq
+aom_encode::inter_costs::MotionModeCosts: Clone, Debug, Eq, PartialEq
 aom_encode::inter_costs::SingleRefCtx: Clone, Copy, Debug, Default, Eq, PartialEq, TrivialClone
 aom_encode::inter_frame::LowDelayPHeaderParams: Clone, Debug
 aom_encode::inter_frame::RefFrame: Clone, Debug
@@ -4840,10 +4986,13 @@ aom_encode::inter_me::SubpelMvLimits: Clone, Copy, Debug, TrivialClone
 aom_encode::inter_me::SubpelResult: Clone, Copy, Debug, Eq, PartialEq, TrivialClone
 aom_encode::inter_pack::InterLeafCtx: Clone, Copy, Debug, Default, TrivialClone
 aom_encode::inter_pack::InterLeafSyntax: Clone, Copy, Debug, TrivialClone
+aom_encode::inter_pack::InterMotionSyntax: Clone, Copy, Debug, Eq, PartialEq, TrivialClone
 aom_encode::inter_pred_enc::InterBlockParams: Clone, Copy, Debug, TrivialClone
+aom_encode::inter_pred_enc::Sub8x8ChromaMotion: Clone, Copy, Debug, TrivialClone
 aom_encode::inter_pred_enc::SubpelParams: Clone, Copy, Debug, Eq, PartialEq, TrivialClone
 aom_encode::inter_pred_enc::WedgeFromBufCtx: Clone, Copy, Debug, TrivialClone
-aom_encode::inter_rd::InterBest: Clone, Copy, Debug, Eq, PartialEq, TrivialClone
+aom_encode::inter_rd::BlockMotionMode: Clone, Debug, Default, Eq, PartialEq
+aom_encode::inter_rd::InterBest: Clone, Debug, Eq, PartialEq
 aom_encode::interp_rd::SwitchableInterpCosts: Clone, Debug, Eq, PartialEq
 aom_encode::intra_rd::Block4x4VarInfo: Clone, Copy, Debug, PartialEq, TrivialClone
 aom_encode::intra_rd::IntraCandidate: Clone, Copy, Debug, TrivialClone
@@ -4879,6 +5028,10 @@ aom_encode::key_frame::TrellisMode: TrivialClone
 aom_encode::key_frame::Tune: TrivialClone
 aom_encode::lf_search::LfSearchFrame<'a, P>: Clone, Copy
 aom_encode::lf_search::LoopFilterLevels: Clone, Copy, Debug, Eq, PartialEq, TrivialClone
+aom_encode::low_complexity_decode::FrameOverrides: Clone, Copy, Debug, TrivialClone
+aom_encode::low_complexity_decode::HdOverrides: Clone, Copy, Debug, TrivialClone
+aom_encode::low_complexity_decode::LowComplexityDecode: Clone, Copy, Debug, TrivialClone
+aom_encode::low_complexity_decode::SplitPartitionPenalty: Clone, Copy, Debug, TrivialClone
 aom_encode::mode_costs::CflCosts: Clone, Debug, Eq, PartialEq
 aom_encode::mode_costs::PaletteCosts: Clone, Debug, Eq, PartialEq
 aom_encode::mode_costs::TxSizeCosts: Clone, Debug, Eq, PartialEq
@@ -4906,6 +5059,7 @@ aom_encode::partition_pick::InterSearchCfg<'a>: Clone, Copy, TrivialClone
 aom_encode::partition_pick::IntraToolCfg: Clone, Copy, Debug, Default, Eq, PartialEq, TrivialClone
 aom_encode::partition_pick::IntrabcFrameCfg<'a>: Clone, Copy, TrivialClone
 aom_encode::partition_pick::LeafVisit: Clone, Debug, Eq, PartialEq
+aom_encode::partition_pick::PartitionModeCache: Clone, Copy, TrivialClone
 aom_encode::pass2_model::FirstpassStats: Clone, Copy, Debug, Default, PartialEq, TrivialClone
 aom_encode::pass2_model::FrameInfo: Clone, Copy, Debug, TrivialClone
 aom_encode::pass2_model::GfGroupStats: Clone, Copy, Debug, PartialEq, TrivialClone
@@ -4987,6 +5141,8 @@ aom_encode::temporal_filter::TfFilterParams: Clone, Debug
 aom_encode::temporal_filter::TfPlane<'a, P>: Clone, Copy, Debug
 aom_encode::temporal_filter::TfPlaneMut<'a, P>: Debug
 aom_encode::tpl_model::GopLengthVerdict: Clone, Copy, Debug, Eq, PartialEq, TrivialClone
+aom_encode::tpl_model::TplAnalysisConfig: Clone, Copy, TrivialClone
+aom_encode::tpl_model::TplDeltaQFrame<'a>: Clone, Copy, TrivialClone
 aom_encode::tpl_model::TplDepFrame: Clone, Debug, Default
 aom_encode::tpl_model::TplDepStats: Clone, Copy, Debug, Default, Eq, PartialEq, TrivialClone
 aom_encode::tpl_model::TplParams: Clone, Debug, Default
@@ -5018,12 +5174,13 @@ aom_encode::var_part::ZeromvSkip: Clone, Copy, Debug, Eq, PartialEq, TrivialClon
 aom_encode::var_tx::InterLeafResult: Clone, Debug, Eq, PartialEq
 aom_encode::var_tx::InterUvLeaf: Clone, Debug
 aom_encode::var_tx::VarTxLeaf: Clone, Debug
+aom_encode::video::GoodVideoConfig: TrivialClone
 u16: aom_encode::lf_search::LfTrialPixel, aom_encode::temporal_filter::TfPixel, aom_encode::temporal_filter::TfPixelMut
 u8: aom_encode::lf_search::LfTrialPixel, aom_encode::temporal_filter::TfPixel, aom_encode::temporal_filter::TfPixelMut
 
 ## auto traits
 
-268 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+283 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 aom_encode::encode_sb::TileCtxState: !Freeze !RefUnwindSafe !Sync
 aom_encode::inter_pred_enc::PixelsMut<'a>: !UnwindSafe
 aom_encode::intra_uv_rd::CflPredict<'a>: !UnwindSafe

@@ -1,7 +1,6 @@
 //! Loop-filter-level RD search — port of `av1/encoder/picklpf.c`'s
-//! `av1_pick_filter_level`, for the envelope this port targets: a single
-//! shown KEY frame (`frame_is_intra_only`), ALLINTRA (usage=2) or GOOD
-//! (usage=0) one-pass encode, `method == LPF_PICK_FROM_FULL_IMAGE` (the
+//! `av1_pick_filter_level`, for one-pass ALLINTRA (usage=2) and GOOD
+//! (usage=0) frames. The main method is `LPF_PICK_FROM_FULL_IMAGE` (the
 //! speed-0 default for BOTH usages — `av1/encoder/speed_features.c`'s
 //! `init_lpf_sf` sets this; `set_allintra_speed_feature_framesize_independent`
 //! only overrides `lpf_pick` at `speed >= 4` (`NON_DUAL`) / `speed >= 6`
@@ -16,18 +15,12 @@
 //! # Envelope simplifications (each individually verified against the C, not
 //! assumed)
 //!
-//! - **`last_frame_filter_level` is always `[0,0,0,0]`.** `av1_pick_filter_level`
-//!   only populates it `if !frame_is_intra_only(cm)` — always false for our
-//!   single-KEY-frame envelope — so every [`search_filter_level`] search
-//!   starts at `filt_mid = 0`, hence `filter_step = 4` (`0 < 16`) always.
+//! - **Intra-only search starts at level 0.** GOOD inter search starts from
+//!   the previous frame's levels and can enable the coarser search at speed 3.
 //! - **`max_filter_level` is always [`MAX_LOOP_FILTER`] (63).**
 //!   `get_max_filter_level` only shrinks it `if
 //!   is_stat_consumption_stage_twopass(cpi)` — never true for a one-pass
 //!   `--cq-level` encode.
-//! - **`use_coarse_filter_level_search` is always `0`** (`init_lpf_sf`
-//!   default; neither the allintra nor good speed-feature setter touches it
-//!   below `speed >= 5`), so `min_filter_step_thesh = 0` — the search always
-//!   runs to `filter_step == 0`, never stopping early at `2`.
 //! - **`skip_loop_filter_using_filt_error` / `adaptive_luma_loop_filter_skip`
 //!   are always `0`** (dead) at speed 0, both usages — grepped every
 //!   assignment site in speed_features.c; the only non-zero writes are in
@@ -73,8 +66,9 @@
 
 use crate::encode_sb::{LeafWinner, SbTree};
 use crate::tx_search::{MI_SIZE_HIGH_B, MI_SIZE_WIDE_B};
+use aom_dsp::entropy::header::LoopfilterHeader;
 use aom_dsp::loopfilter::frame::{
-    LfFrameBuf, LfFrameBufU8, LfMi, LfMiGrid, LfParams, MAX_LOOP_FILTER,
+    LfFrameBuf, LfFrameBufU8, LfMi, LfMiGrid, LfParams, MAX_LOOP_FILTER, MODE_LF_LUT,
     loop_filter_frame_opt, loop_filter_frame_u8_opt,
 };
 
@@ -203,6 +197,20 @@ pub struct LfSearchFrameU8Bufs {
 }
 
 impl LfSearchFrame<'_, u16> {
+    pub(crate) fn unfiltered_sse(&self) -> [i64; 3] {
+        let (w, h) = (self.crop_width as usize, self.crop_height as usize);
+        let y = sse_plane(self.recon_y, self.stride, self.src_y, self.stride, w, h);
+        if self.monochrome {
+            return [y, 0, 0];
+        }
+        let (cw, ch) = ((w + self.ss_x) >> self.ss_x, (h + self.ss_y) >> self.ss_y);
+        [
+            y,
+            sse_plane(self.recon_u, self.stride, self.src_u, self.stride, cw, ch),
+            sse_plane(self.recon_v, self.stride, self.src_v, self.stride, cw, ch),
+        ]
+    }
+
     /// Stage the six planes u8 (bd8 narrow; `min(255)` inside
     /// [`aom_dsp::lowbd::narrow_u16_to_u8`] is a safety net, bd8 samples are
     /// already `< 256`). Callers hold the buffers, then [`Self::as_lowbd`].
@@ -319,9 +327,21 @@ impl LfTrialPixel for u16 {
         scratch.clear();
         scratch.extend_from_slice(recon);
         let (y, u, v) = match plane {
-            0 => (scratch.as_mut_slice(), dummy_a.as_mut_slice(), dummy_b.as_mut_slice()),
-            1 => (dummy_a.as_mut_slice(), scratch.as_mut_slice(), dummy_b.as_mut_slice()),
-            _ => (dummy_a.as_mut_slice(), dummy_b.as_mut_slice(), scratch.as_mut_slice()),
+            0 => (
+                scratch.as_mut_slice(),
+                dummy_a.as_mut_slice(),
+                dummy_b.as_mut_slice(),
+            ),
+            1 => (
+                dummy_a.as_mut_slice(),
+                scratch.as_mut_slice(),
+                dummy_b.as_mut_slice(),
+            ),
+            _ => (
+                dummy_a.as_mut_slice(),
+                dummy_b.as_mut_slice(),
+                scratch.as_mut_slice(),
+            ),
         };
         let mut buf = LfFrameBuf {
             y,
@@ -370,9 +390,21 @@ impl LfTrialPixel for u8 {
         scratch.clear();
         scratch.extend_from_slice(recon);
         let (y, u, v) = match plane {
-            0 => (scratch.as_mut_slice(), dummy_a.as_mut_slice(), dummy_b.as_mut_slice()),
-            1 => (dummy_a.as_mut_slice(), scratch.as_mut_slice(), dummy_b.as_mut_slice()),
-            _ => (dummy_a.as_mut_slice(), dummy_b.as_mut_slice(), scratch.as_mut_slice()),
+            0 => (
+                scratch.as_mut_slice(),
+                dummy_a.as_mut_slice(),
+                dummy_b.as_mut_slice(),
+            ),
+            1 => (
+                dummy_a.as_mut_slice(),
+                scratch.as_mut_slice(),
+                dummy_b.as_mut_slice(),
+            ),
+            _ => (
+                dummy_a.as_mut_slice(),
+                dummy_b.as_mut_slice(),
+                scratch.as_mut_slice(),
+            ),
         };
         let mut buf = LfFrameBufU8 {
             y,
@@ -421,13 +453,28 @@ fn filt_pair(
     }
 }
 
-/// `search_filter_level` (picklpf.c) for this envelope: `last_frame_filter_level`
-/// is always 0 (KEY / intra-only — module docs), so `filt_mid` always starts
-/// at 0, `filter_step` always starts at 4, and the search always runs to
-/// `filter_step == 0` (`min_filter_step_thesh == 0`, `use_coarse_filter_level_search
-/// == 0` default). `dir` per [`filt_pair`]'s doc; `held_vert`/`held_horiz`
-/// are the ALREADY-COMMITTED other-axis levels from a prior stage of
-/// [`pick_filter_level`] (only one is read per `dir`).
+#[derive(Clone, Copy, Default)]
+struct LfSearchStart {
+    previous: [i32; 4],
+    coarse: bool,
+}
+
+impl LfSearchStart {
+    fn level(self, plane: usize, dir: usize) -> i32 {
+        let level = match (plane, dir) {
+            (0, 2) => (self.previous[0] + self.previous[1] + 1) / 2,
+            (0, _) => self.previous[dir],
+            _ => self.previous[plane + 1],
+        };
+        level.clamp(0, MAX_LOOP_FILTER)
+    }
+}
+
+/// The step search itself is sequential (each iteration's direction/step
+/// depends on the last), but the `filt_low`/`filt_high` TRIALS inside one
+/// iteration are independent — `par` runs that pair on a scoped worker with
+/// its own trial scratch. Results are per-level deterministic, so the
+/// parallel pre-fill is bit-identical to the serial `trial()` calls.
 #[allow(clippy::too_many_arguments)]
 fn search_filter_level<P: LfTrialPixel>(
     f: &LfSearchFrame<P>,
@@ -437,30 +484,14 @@ fn search_filter_level<P: LfTrialPixel>(
     held_horiz: i32,
     sharpness: i32,
     scratch: &mut Vec<P>,
-) -> i32 {
-    search_filter_level_impl(f, plane, dir, held_vert, held_horiz, sharpness, scratch, false)
-}
-
-/// The step search itself is sequential (each iteration's direction/step
-/// depends on the last), but the `filt_low`/`filt_high` TRIALS inside one
-/// iteration are independent — `par` runs that pair on a scoped worker with
-/// its own trial scratch. Results are per-level deterministic, so the
-/// parallel pre-fill is bit-identical to the serial `trial()` calls.
-#[allow(clippy::too_many_arguments)]
-fn search_filter_level_impl<P: LfTrialPixel>(
-    f: &LfSearchFrame<P>,
-    plane: usize,
-    dir: usize,
-    held_vert: i32,
-    held_horiz: i32,
-    sharpness: i32,
-    scratch: &mut Vec<P>,
+    start: LfSearchStart,
     par: bool,
-) -> i32 {
+) -> (i32, i64) {
     const MIN_FILTER_LEVEL: i32 = 0;
     let max_filter_level = MAX_LOOP_FILTER; // one-pass envelope: always 63 (module docs)
-    let mut filt_mid = 0i32; // last_frame_filter_level always 0 in this envelope
+    let mut filt_mid = start.level(plane, dir);
     let mut filter_step = if filt_mid < 16 { 4 } else { filt_mid / 4 };
+    let min_filter_step = if start.coarse { 2 } else { 0 };
     let mut filt_direction = 0i32;
     let mut ss_err = [-1i64; (MAX_LOOP_FILTER + 1) as usize];
 
@@ -470,8 +501,7 @@ fn search_filter_level_impl<P: LfTrialPixel>(
      -> i64 {
         if ss_err[level as usize] < 0 {
             let (fl, flu, flv) = filt_pair(plane, dir, level, held_vert, held_horiz);
-            ss_err[level as usize] =
-                f.try_filter_plane(plane, fl, flu, flv, sharpness, scratch);
+            ss_err[level as usize] = f.try_filter_plane(plane, fl, flu, flv, sharpness, scratch);
         }
         ss_err[level as usize]
     };
@@ -479,7 +509,7 @@ fn search_filter_level_impl<P: LfTrialPixel>(
     let mut best_err = trial(filt_mid, &mut ss_err, scratch);
     let mut filt_best = filt_mid;
 
-    while filter_step > 0 {
+    while filter_step > min_filter_step {
         let filt_high = (filt_mid + filter_step).min(max_filter_level);
         let filt_low = (filt_mid - filter_step).max(MIN_FILTER_LEVEL);
 
@@ -535,7 +565,7 @@ fn search_filter_level_impl<P: LfTrialPixel>(
             filt_mid = filt_best;
         }
     }
-    filt_best
+    (filt_best, ss_err[filt_best as usize])
 }
 
 /// `av1_pick_filter_level` (picklpf.c) for this port's envelope — see the
@@ -587,7 +617,81 @@ pub fn pick_filter_level<P: LfTrialPixel>(
     non_dual: bool,
 ) -> LoopFilterLevels {
     let sharpness = if allintra { sharpness_cfg } else { 0 };
+    pick_filter_level_serial(f, sharpness, non_dual, LfSearchStart::default()).0
+}
 
+#[derive(Clone, Copy)]
+pub(crate) struct InterFilterContext {
+    pub(crate) pyramid_level: u8,
+    pub(crate) min_reference_luma: [i32; 2],
+}
+
+/// Luma deblock bypass rules from `av1_pick_filter_level`.
+pub(crate) fn skip_inter_luma_filter(
+    levels: &LoopfilterHeader,
+    context: InterFilterContext,
+    adaptive_luma_skip: bool,
+    filter_errors: Option<(&[i64], &[i64])>,
+) -> bool {
+    if adaptive_luma_skip && context.pyramid_level > 1 && context.min_reference_luma == [0, 0] {
+        let threshold = if context.pyramid_level >= 4 { 16 } else { 8 };
+        if levels.filter_level[0] < threshold
+            && levels.filter_level[1] < threshold
+            && levels.filter_level_u < threshold
+            && levels.filter_level_v < threshold
+        {
+            return true;
+        }
+    }
+    levels.filter_level.iter().all(|&level| level != 0)
+        && filter_errors.is_some_and(|(unfiltered, filtered)| {
+            unfiltered.iter().zip(filtered).all(|(&zero, &best)| {
+                // Preserve C's NaN test when both errors are zero.
+                (zero - best) as f64 * 100.0 / (zero as f64) < 2.0
+            })
+        })
+}
+
+/// Derive the header for a GOOD inter frame with PRIMARY_REF_NONE.
+/// The previous frame's levels seed the full-image search (picklpf.c).
+pub(crate) fn pick_inter_filter_level<P: LfTrialPixel>(
+    f: &LfSearchFrame<P>,
+    previous: &LoopfilterHeader,
+    coarse: bool,
+) -> (LoopfilterHeader, [i64; 3]) {
+    let start = LfSearchStart {
+        previous: [
+            previous.filter_level[0],
+            previous.filter_level[1],
+            previous.filter_level_u,
+            previous.filter_level_v,
+        ],
+        coarse,
+    };
+    let (levels, error) = pick_filter_level_serial(f, 0, false, start);
+    (
+        LoopfilterHeader {
+            filter_level: levels.filter_level,
+            filter_level_u: levels.filter_level_u,
+            filter_level_v: levels.filter_level_v,
+            sharpness_level: levels.sharpness,
+            mode_ref_delta_enabled: true,
+            ref_deltas: DEFAULT_REF_DELTAS,
+            mode_deltas: DEFAULT_MODE_DELTAS,
+            last_ref_deltas: DEFAULT_REF_DELTAS,
+            last_mode_deltas: DEFAULT_MODE_DELTAS,
+            ..Default::default()
+        },
+        error,
+    )
+}
+
+fn pick_filter_level_serial<P: LfTrialPixel>(
+    f: &LfSearchFrame<P>,
+    sharpness: i32,
+    non_dual: bool,
+    start: LfSearchStart,
+) -> (LoopFilterLevels, [i64; 3]) {
     // Y: combined search first (both directions equal), then -- for the DUAL
     // methods (`LPF_PICK_FROM_FULL_IMAGE`, the speed 0..=3 allintra default) --
     // refine vertical alone (horizontal held at the combined winner) then
@@ -600,30 +704,41 @@ pub fn pick_filter_level<P: LfTrialPixel>(
     // copies reuse — the port's `to_vec`-per-trial paid a full-plane malloc
     // on every level probe.
     let mut scratch = Vec::new();
-    let combined = search_filter_level(f, 0, 2, 0, 0, sharpness, &mut scratch);
-    let mut filter_level = [combined, combined];
-    if !non_dual {
-        filter_level[0] =
-            search_filter_level(f, 0, 0, 0, filter_level[1], sharpness, &mut scratch);
-        filter_level[1] =
-            search_filter_level(f, 0, 1, filter_level[0], 0, sharpness, &mut scratch);
-    }
-
-    let (filter_level_u, filter_level_v) = if f.monochrome {
-        (0, 0)
-    } else {
-        (
-            search_filter_level(f, 1, 0, 0, 0, sharpness, &mut scratch),
-            search_filter_level(f, 2, 0, 0, 0, sharpness, &mut scratch),
+    let mut search = |plane, dir, vert, horiz| {
+        search_filter_level(
+            f,
+            plane,
+            dir,
+            vert,
+            horiz,
+            sharpness,
+            &mut scratch,
+            start,
+            false,
         )
     };
-
-    LoopFilterLevels {
-        filter_level,
-        filter_level_u,
-        filter_level_v,
-        sharpness,
+    let (combined, mut error_y) = search(0, 2, 0, 0);
+    let mut filter_level = [combined, combined];
+    if !non_dual {
+        filter_level[0] = search(0, 0, 0, filter_level[1]).0;
+        (filter_level[1], error_y) = search(0, 1, filter_level[0], 0);
     }
+
+    let ((filter_level_u, error_u), (filter_level_v, error_v)) = if f.monochrome {
+        ((0, 0), (0, 0))
+    } else {
+        (search(1, 0, 0, 0), search(2, 0, 0, 0))
+    };
+
+    (
+        LoopFilterLevels {
+            filter_level,
+            filter_level_u,
+            filter_level_v,
+            sharpness,
+        },
+        [error_y, error_u, error_v],
+    )
 }
 
 /// `pick_filter_level` with the independent passes on workers: the luma
@@ -642,20 +757,21 @@ pub fn pick_filter_level_mt<P: LfTrialPixel>(
         return pick_filter_level(f, allintra, sharpness_cfg, non_dual);
     }
     let sharpness = if allintra { sharpness_cfg } else { 0 };
+    let start = LfSearchStart::default();
     // Y(2)+U(1)+V(1) = 4-way under `par` (std scope by default, the host's
     // rayon pool under the `rayon` feature). The luma chain is the long
     // pole — its low/high trial pairs run on a second worker.
     let (level_y, (level_u, level_v)) = aom_dsp::par::join(
         || {
             let mut scratch = Vec::new();
-            let combined =
-                search_filter_level_impl(f, 0, 2, 0, 0, sharpness, &mut scratch, true);
+            let mut search = |dir, vert, horiz| {
+                search_filter_level(f, 0, dir, vert, horiz, sharpness, &mut scratch, start, true).0
+            };
+            let combined = search(2, 0, 0);
             let mut fl = [combined, combined];
             if !non_dual {
-                fl[0] =
-                    search_filter_level_impl(f, 0, 0, 0, fl[1], sharpness, &mut scratch, true);
-                fl[1] =
-                    search_filter_level_impl(f, 0, 1, fl[0], 0, sharpness, &mut scratch, true);
+                fl[0] = search(0, 0, fl[1]);
+                fl[1] = search(1, fl[0], 0);
             }
             fl
         },
@@ -663,11 +779,11 @@ pub fn pick_filter_level_mt<P: LfTrialPixel>(
             aom_dsp::par::join(
                 || {
                     let mut scratch = Vec::new();
-                    search_filter_level(f, 1, 0, 0, 0, sharpness, &mut scratch)
+                    search_filter_level(f, 1, 0, 0, 0, sharpness, &mut scratch, start, false).0
                 },
                 || {
                     let mut scratch = Vec::new();
-                    search_filter_level(f, 2, 0, 0, 0, sharpness, &mut scratch)
+                    search_filter_level(f, 2, 0, 0, 0, sharpness, &mut scratch, start, false).0
                 },
             )
         },
@@ -744,11 +860,9 @@ pub fn pick_filter_level_from_q(
 /// return value, deliberately NOT a `pack_sb` modification — mirrors the
 /// existing `stamp_grid_from_tree`/`ModeGrid` pattern in
 /// `partition_pick.rs`, duplicated here for a different per-cell payload,
-/// consistent with that pattern already existing 3x in this crate). All-intra
-/// KEY envelope: `segment_id`/`ref0`/`mode_lf`/`is_inter`/`delta_lf*` are
-/// frame constants (no segmentation; every block is intra, `ref0 ==
-/// INTRA_FRAME == 0`; every intra mode maps to `mode_lf == 0` via
-/// `MODE_LF_LUT`; no delta-lf signaling in this envelope).
+/// consistent with that pattern already existing 3x in this crate).
+/// Intra blocks use INTRA_FRAME and mode-delta index zero. Inter blocks
+/// carry the winning reference and mode. Segmentation is disabled.
 pub fn build_lf_mi_grid(
     trees: &[SbTree],
     mi_rows: i32,
@@ -881,9 +995,13 @@ fn lf_cell(bsize: usize, w: &LeafWinner) -> LfMi {
         bsize: bsize as u8,
         tx_size: w.tx_size as u8,
         segment_id: 0,
-        ref0: 0,
-        mode_lf: 0,
-        is_inter: false,
+        ref0: if w.is_inter { w.ref_frame0 as u8 } else { 0 },
+        mode_lf: if w.is_inter {
+            MODE_LF_LUT[w.inter_mode as usize]
+        } else {
+            0
+        },
+        is_inter: w.is_inter,
         skip_txfm: w.skip_txfm,
         delta_lf_from_base: 0,
         delta_lf: [0; 4],
@@ -906,7 +1024,14 @@ fn stamp_lf(
     let cell = lf_cell(bsize, w);
     for r in 0..rows {
         let base = (mi_row as usize + r) * stride + mi_col as usize;
-        mi[base..base + cols].fill(cell);
+        let row = &mut mi[base..base + cols];
+        row.fill(cell);
+        if w.is_inter && !w.skip_txfm {
+            for (c, mi) in row.iter_mut().enumerate() {
+                let index = crate::var_tx::get_txb_size_index(bsize, r, c);
+                mi.tx_size = w.inter_tx_size[index] as u8;
+            }
+        }
     }
 }
 
@@ -960,7 +1085,8 @@ fn stamp_lf_tree(
             }
         }
         SbTree::Horz(subs) => {
-            let sub = aom_dsp::entropy::partition::get_partition_subsize(bsize, PARTITION_HORZ) as usize;
+            let sub =
+                aom_dsp::entropy::partition::get_partition_subsize(bsize, PARTITION_HORZ) as usize;
             let hbs = (MI_SIZE_WIDE_B[bsize] / 2) as i32;
             stamp_lf(mi, stride, mi_row, mi_col, sub, &subs[0], mi_rows, mi_cols);
             if mi_row + hbs < mi_rows {
@@ -977,7 +1103,8 @@ fn stamp_lf_tree(
             }
         }
         SbTree::Vert(subs) => {
-            let sub = aom_dsp::entropy::partition::get_partition_subsize(bsize, PARTITION_VERT) as usize;
+            let sub =
+                aom_dsp::entropy::partition::get_partition_subsize(bsize, PARTITION_VERT) as usize;
             let hbs = (MI_SIZE_WIDE_B[bsize] / 2) as i32;
             stamp_lf(mi, stride, mi_row, mi_col, sub, &subs[0], mi_rows, mi_cols);
             if mi_col + hbs < mi_cols {
@@ -994,8 +1121,8 @@ fn stamp_lf_tree(
             }
         }
         SbTree::Horz4(subs) => {
-            let sub =
-                aom_dsp::entropy::partition::get_partition_subsize(bsize, PARTITION_HORZ_4) as usize;
+            let sub = aom_dsp::entropy::partition::get_partition_subsize(bsize, PARTITION_HORZ_4)
+                as usize;
             let quarter_step = (MI_SIZE_WIDE_B[bsize] / 4) as i32;
             for (i, w) in subs.iter().enumerate() {
                 let this_mi_row = mi_row + (i as i32) * quarter_step;
@@ -1009,8 +1136,8 @@ fn stamp_lf_tree(
             }
         }
         SbTree::Vert4(subs) => {
-            let sub =
-                aom_dsp::entropy::partition::get_partition_subsize(bsize, PARTITION_VERT_4) as usize;
+            let sub = aom_dsp::entropy::partition::get_partition_subsize(bsize, PARTITION_VERT_4)
+                as usize;
             let quarter_step = (MI_SIZE_WIDE_B[bsize] / 4) as i32;
             for (i, w) in subs.iter().enumerate() {
                 let this_mi_col = mi_col + (i as i32) * quarter_step;
@@ -1028,7 +1155,8 @@ fn stamp_lf_tree(
             // HorzA) -- no frame-bound gating on any of the 3 sub-blocks.
             let bsize2 = crate::partition::split_subsize(bsize);
             let subsize =
-                aom_dsp::entropy::partition::get_partition_subsize(bsize, PARTITION_HORZ_A) as usize;
+                aom_dsp::entropy::partition::get_partition_subsize(bsize, PARTITION_HORZ_A)
+                    as usize;
             let hbs = (MI_SIZE_WIDE_B[bsize] / 2) as i32;
             stamp_lf(
                 mi, stride, mi_row, mi_col, bsize2, &subs[0], mi_rows, mi_cols,
@@ -1057,7 +1185,8 @@ fn stamp_lf_tree(
         SbTree::HorzB(subs) => {
             let bsize2 = crate::partition::split_subsize(bsize);
             let subsize =
-                aom_dsp::entropy::partition::get_partition_subsize(bsize, PARTITION_HORZ_B) as usize;
+                aom_dsp::entropy::partition::get_partition_subsize(bsize, PARTITION_HORZ_B)
+                    as usize;
             let hbs = (MI_SIZE_WIDE_B[bsize] / 2) as i32;
             stamp_lf(
                 mi, stride, mi_row, mi_col, subsize, &subs[0], mi_rows, mi_cols,
@@ -1086,7 +1215,8 @@ fn stamp_lf_tree(
         SbTree::VertA(subs) => {
             let bsize2 = crate::partition::split_subsize(bsize);
             let subsize =
-                aom_dsp::entropy::partition::get_partition_subsize(bsize, PARTITION_VERT_A) as usize;
+                aom_dsp::entropy::partition::get_partition_subsize(bsize, PARTITION_VERT_A)
+                    as usize;
             let hbs = (MI_SIZE_WIDE_B[bsize] / 2) as i32;
             stamp_lf(
                 mi, stride, mi_row, mi_col, bsize2, &subs[0], mi_rows, mi_cols,
@@ -1115,7 +1245,8 @@ fn stamp_lf_tree(
         SbTree::VertB(subs) => {
             let bsize2 = crate::partition::split_subsize(bsize);
             let subsize =
-                aom_dsp::entropy::partition::get_partition_subsize(bsize, PARTITION_VERT_B) as usize;
+                aom_dsp::entropy::partition::get_partition_subsize(bsize, PARTITION_VERT_B)
+                    as usize;
             let hbs = (MI_SIZE_WIDE_B[bsize] / 2) as i32;
             stamp_lf(
                 mi, stride, mi_row, mi_col, subsize, &subs[0], mi_rows, mi_cols,

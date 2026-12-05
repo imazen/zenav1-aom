@@ -46,6 +46,7 @@ zenav1-aom-dsp = { path = "../aom-dsp", version = "0.0.1", default-features = fa
 # decoder depends on so the `dyn Stop` vtable is the same trait; a mismatched
 # major would not type-check across the crate boundary.
 enough = "0.4.4"
+whereat = "0.1.5"
 
 [features]
 # Forwards `aom_dsp/census` and adds this crate's own hook (the coded-leaf
@@ -66,7 +67,7 @@ census = ["zenav1-aom-dsp/census"]
 # ceiling rather than a spawned-thread count. See `aom_dsp::par`.
 rayon = ["zenav1-aom-dsp/rayon"]
 # Exposes this crate's 76 implementation modules as `pub`. DEFAULT OFF: the
-# external API is `key_frame` alone. In-workspace crates that reach inside
+# external API uses `key_frame` and `video`. In-workspace crates that reach inside
 # declare it, and a `--workspace` build unifies it on, so the harness still
 # runs. NOT a never-disabled feature: `cargo build -p zenav1-aom-encode`
 # genuinely hides them (E0603), which is the whole point.

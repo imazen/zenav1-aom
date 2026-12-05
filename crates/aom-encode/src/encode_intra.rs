@@ -80,9 +80,7 @@ use crate::tx_search::{
     BLK_H_B, BLK_W_B, MI_SIZE_HIGH_B, MI_SIZE_WIDE_B, TXS_H, TXS_W, TXSIZE_SQR_UP_MAP,
     max_block_units, trellis_rdmult_intra, trellis_rdmult_intra_y, uv_intra_tx_type,
 };
-use crate::{
-    BlockContext, OptimizeInputs, QuantKind, QuantParams,
-};
+use crate::{BlockContext, OptimizeInputs, QuantKind, QuantParams};
 use aom_dsp::dist::highbd_subtract_block;
 use aom_dsp::entropy::partition::{get_plane_block_size, intra_avail};
 use aom_dsp::intra::cfl::{CflCtx, cfl_store_tx};
@@ -169,6 +167,8 @@ pub fn update_txk_array(
 /// The MACROBLOCK(D) state `av1_encode_intra_block_plane` reads for the LUMA
 /// plane, as plain data (the [`crate::tx_search::TxfmYrdEnv`] convention).
 pub struct EncodeIntraYEnv<'a> {
+    /// Actual frame edges when the encoder pads transform residuals.
+    pub frame_edge: Option<crate::border_pad::FrameEdge>,
     // intra_avail frame geometry (aom_dsp::entropy::partition::intra_avail).
     pub sb_size: usize,
     /// `mbmi->bsize` (luma block size; also the plane_bsize for plane 0).
@@ -536,272 +536,332 @@ pub fn encode_intra_block_plane_y(
             while blk_row < unit_h {
                 let mut blk_col = chunk_c;
                 while blk_col < unit_w {
-            // --- encode_block_intra ---
-            // av1_predict_intra_block_facade: predict INTO the recon plane —
-            // written there directly, as C writes `pd->dst` (the tight scratch
-            // + per-row publish this replaced was a memset plus `txh` memcpy
-            // calls per txb; callgrind put this walk in the port's top memcpy
-            // callers).
-            let txb_off = env.ref_off + (blk_row * env.ref_stride + blk_col) * 4;
-            if let Some(pal) = &env.palette {
-                // av1_predict_intra_block's use_palette arm: the colour-index
-                // map fill at this txb's pixel offset — no spatial prediction.
-                let (x, y) = (blk_col * 4, blk_row * 4);
-                for r in 0..txh {
-                    for c in 0..txw {
-                        recon[txb_off + r * env.ref_stride + c] =
-                            pal.colors[pal.map[(r + y) * pal.map_stride + c + x] as usize];
+                    // --- encode_block_intra ---
+                    // av1_predict_intra_block_facade: predict INTO the recon plane —
+                    // written there directly, as C writes `pd->dst` (the tight scratch
+                    // + per-row publish this replaced was a memset plus `txh` memcpy
+                    // calls per txb; callgrind put this walk in the port's top memcpy
+                    // callers).
+                    let txb_off = env.ref_off + (blk_row * env.ref_stride + blk_col) * 4;
+                    if let Some(pal) = &env.palette {
+                        // av1_predict_intra_block's use_palette arm: the colour-index
+                        // map fill at this txb's pixel offset — no spatial prediction.
+                        let (x, y) = (blk_col * 4, blk_row * 4);
+                        for r in 0..txh {
+                            for c in 0..txw {
+                                recon[txb_off + r * env.ref_stride + c] =
+                                    pal.colors[pal.map[(r + y) * pal.map_stride + c + x] as usize];
+                            }
+                        }
+                    } else {
+                        let (n_top, n_topright, n_left, n_bottomleft) = intra_avail(
+                            env.sb_size,
+                            bsize,
+                            env.mi_row,
+                            env.mi_col,
+                            env.up_available,
+                            env.left_available,
+                            env.tile_col_end,
+                            env.tile_row_end,
+                            env.partition,
+                            tx_size,
+                            0,
+                            0,
+                            blk_row as i32,
+                            blk_col as i32,
+                            bw as i32,
+                            bh as i32,
+                            env.mi_cols,
+                            env.mi_rows,
+                            env.mode,
+                            env.angle_delta * 3, // ANGLE_STEP
+                            env.use_filter_intra,
+                        );
+                        // Census plane tag (`aom_dsp::census`, no-op without the feature):
+                        // `predict_intra_high` has no `plane` argument and gains none, so the
+                        // plane split is annotated where the caller knows it. `plane_total()`
+                        // must equal `intra_total_calls()`; the census tool asserts it.
+                        aom_dsp::census::note_plane_intra_pred(0, tx_size);
+                        predict_intra_high_in_place(
+                            recon,
+                            txb_off,
+                            env.ref_stride,
+                            env.mode,
+                            env.angle_delta * 3,
+                            env.use_filter_intra,
+                            env.filter_intra_mode,
+                            env.disable_edge_filter,
+                            env.filter_type,
+                            tx_size,
+                            n_top as usize,
+                            n_topright,
+                            n_left as usize,
+                            n_bottomleft,
+                            env.bd as i32,
+                        );
                     }
-                }
-            } else {
-                let (n_top, n_topright, n_left, n_bottomleft) = intra_avail(
-                    env.sb_size,
-                    bsize,
-                    env.mi_row,
-                    env.mi_col,
-                    env.up_available,
-                    env.left_available,
-                    env.tile_col_end,
-                    env.tile_row_end,
-                    env.partition,
-                    tx_size,
-                    0,
-                    0,
-                    blk_row as i32,
-                    blk_col as i32,
-                    bw as i32,
-                    bh as i32,
-                    env.mi_cols,
-                    env.mi_rows,
-                    env.mode,
-                    env.angle_delta * 3, // ANGLE_STEP
-                    env.use_filter_intra,
-                );
-                // Census plane tag (`aom_dsp::census`, no-op without the feature):
-                // `predict_intra_high` has no `plane` argument and gains none, so the
-                // plane split is annotated where the caller knows it. `plane_total()`
-                // must equal `intra_total_calls()`; the census tool asserts it.
-                aom_dsp::census::note_plane_intra_pred(0, tx_size);
-                predict_intra_high_in_place(
-                    recon,
-                    txb_off,
-                    env.ref_stride,
-                    env.mode,
-                    env.angle_delta * 3,
-                    env.use_filter_intra,
-                    env.filter_intra_mode,
-                    env.disable_edge_filter,
-                    env.filter_type,
-                    tx_size,
-                    n_top as usize,
-                    n_topright,
-                    n_left as usize,
-                    n_bottomleft,
-                    env.bd as i32,
-                );
-            }
 
-            let mut tx_type = 0usize; // DCT_DCT
-            let (coeffs, eob, ent_ctx, txb_skip_ctx, dc_sign_ctx): (TxbCoeffPair, _, _, _, _);
-            if env.skip_txfm {
-                // *eob = 0; p->txb_entropy_ctx[block] = 0 (encodemb.c:722-724).
-                coeffs = TxbCoeffPair::new();
-                eob = 0u16;
-                ent_ctx = 0u8;
-                // Dead arm in the KEY intra envelope (skip_txfm asserted 0 by
-                // the caller); no txb_skip symbol is ever coded for it.
-                txb_skip_ctx = 0;
-                dc_sign_ctx = 0;
-            } else {
-                // av1_subtract_txb — the prediction is read out of the plane
-                // at `ref_stride`; `residual` is fully overwritten before any
-                // read, so the Vec is grow-only (`resize` would truncate on a
-                // smaller tx and refill the grown tail on the next bounce)
-                // and the live `txw*txh` is sliced per use — `xform_quant`
-                // asserts len == txw*txh.
-                let src_txb_off = env.src_off + (blk_row * env.src_stride + blk_col) * 4;
-                if residual.len() < txw * txh {
-                    residual.resize(txw * txh, 0);
-                }
-                highbd_subtract_block(
-                    txh,
-                    txw,
-                    &mut residual[..txw * txh],
-                    txw,
-                    &env.src[src_txb_off..],
-                    env.src_stride,
-                    &recon[txb_off..],
-                    env.ref_stride,
-                );
+                    let mut tx_type = 0usize; // DCT_DCT
+                    let (coeffs, eob, ent_ctx, txb_skip_ctx, dc_sign_ctx): (
+                        TxbCoeffPair,
+                        _,
+                        _,
+                        _,
+                        _,
+                    );
+                    if env.skip_txfm {
+                        // *eob = 0; p->txb_entropy_ctx[block] = 0 (encodemb.c:722-724).
+                        coeffs = TxbCoeffPair::new();
+                        eob = 0u16;
+                        ent_ctx = 0u8;
+                        // Dead arm in the KEY intra envelope (skip_txfm asserted 0 by
+                        // the caller); no txb_skip symbol is ever coded for it.
+                        txb_skip_ctx = 0;
+                        dc_sign_ctx = 0;
+                    } else {
+                        // av1_subtract_txb — the prediction is read out of the plane
+                        // at `ref_stride`; `residual` is fully overwritten before any
+                        // read, so the Vec is grow-only (`resize` would truncate on a
+                        // smaller tx and refill the grown tail on the next bounce)
+                        // and the live `txw*txh` is sliced per use — `xform_quant`
+                        // asserts len == txw*txh.
+                        let src_txb_off = env.src_off + (blk_row * env.src_stride + blk_col) * 4;
+                        if residual.len() < txw * txh {
+                            residual.resize(txw * txh, 0);
+                        }
+                        highbd_subtract_block(
+                            txh,
+                            txw,
+                            &mut residual[..txw * txh],
+                            txw,
+                            &env.src[src_txb_off..],
+                            env.src_stride,
+                            &recon[txb_off..],
+                            env.ref_stride,
+                        );
 
-                tx_type = get_tx_type_y(
-                    env.lossless,
-                    tx_size,
-                    tx_type_map,
-                    map_stride,
-                    blk_row,
-                    blk_col,
-                );
+                        tx_type = get_tx_type_y(
+                            env.lossless,
+                            tx_size,
+                            tx_type_map,
+                            map_stride,
+                            blk_row,
+                            blk_col,
+                        );
 
-                // quant_idx: use_trellis ? FP : (USE_B_QUANT_NO_TRELLIS ? B : FP).
-                let kind = if use_trellis {
-                    QuantKind::Fp
-                } else {
-                    QuantKind::B
-                };
-                let mut qp = QuantParams::from_plane_rows(env.rows, kind, env.bd, env.lossless);
-                if let Some(level) = env.qm_level {
-                    qp = qp.with_qm(level, 0);
-                    if env.tune.use_qm_dist_metric {
-                        qp = qp.with_qm_dist_metric();
+                        if let Some(edge) = env.frame_edge {
+                            let (cols, rows) =
+                                edge.visible((0, 0), (bw, bh), (blk_col, blk_row), (txw, txh));
+                            crate::border_pad::fill_residue_outside_frame(
+                                &mut residual,
+                                txw,
+                                txw,
+                                txh,
+                                cols,
+                                rows,
+                                tx_type,
+                            );
+                        }
+
+                        // quant_idx: use_trellis ? FP : (USE_B_QUANT_NO_TRELLIS ? B : FP).
+                        let kind = if use_trellis {
+                            QuantKind::Fp
+                        } else {
+                            QuantKind::B
+                        };
+                        let mut qp =
+                            QuantParams::from_plane_rows(env.rows, kind, env.bd, env.lossless);
+                        if let Some(level) = env.qm_level {
+                            qp = qp.with_qm(level, 0);
+                            if env.tune.use_qm_dist_metric {
+                                qp = qp.with_qm_dist_metric();
+                            }
+                        }
+                        if use_trellis {
+                            let bctx = BlockContext {
+                                above: &ta[blk_col..],
+                                left: &tl[blk_row..],
+                                plane: 0,
+                                plane_bsize: bsize,
+                            };
+                            let opt = OptimizeInputs {
+                                cost: env.coeff_costs,
+                                rdmult: trellis_rdmult_intra_y(
+                                    env.rdmult,
+                                    env.sharpness,
+                                    env.bd,
+                                    env.tune.iq_tuning,
+                                ),
+                                sharpness: env.sharpness,
+                            };
+                            // av1_xform_quant(FP, use_optimize_b) + get_txb_ctx +
+                            // av1_optimize_b; the rate is C's dummy_rate_cost.
+                            let r = crate::xform_quant_optimize_split_into(
+                                &residual[..txw * txh],
+                                tx_size,
+                                tx_type,
+                                kind,
+                                &qp,
+                                &qp,
+                                &bctx,
+                                &opt,
+                                &mut xq,
+                            );
+                            // `xq`'s Vecs are grow-only scratch — `coeff_pair` copies
+                            // the whole range, so slice to the live `n_coeffs`.
+                            let n = txb_wide(tx_size) * txb_high(tx_size);
+                            coeffs = coeff_pair(&xq.qcoeff[..n], &xq.dqcoeff[..n]);
+                            eob = r.eob;
+                            ent_ctx = r.txb_entropy_ctx;
+                            txb_skip_ctx = r.txb_skip_ctx;
+                            dc_sign_ctx = r.dc_sign_ctx;
+                        } else {
+                            let r = crate::xform_quant_into(
+                                &residual[..txw * txh],
+                                tx_size,
+                                tx_type,
+                                kind,
+                                &qp,
+                                false,
+                                &mut xq,
+                            );
+                            let n = txb_wide(tx_size) * txb_high(tx_size);
+                            coeffs = coeff_pair(&xq.qcoeff[..n], &xq.dqcoeff[..n]);
+                            eob = r.eob;
+                            ent_ctx = r.txb_entropy_ctx;
+                            // get_txb_ctx: xform_quant (non-optimize_b) doesn't derive
+                            // this internally (only the trellis needs it for its rate
+                            // estimate) — the pack-stage writer needs it regardless.
+                            let (sc, dc) =
+                                get_txb_ctx(bsize, tx_size, 0, &ta[blk_col..], &tl[blk_row..]);
+                            txb_skip_ctx = sc as usize;
+                            dc_sign_ctx = dc as usize;
+                        }
                     }
-                }
-                if use_trellis {
-                    let bctx = BlockContext {
-                        above: &ta[blk_col..],
-                        left: &tl[blk_row..],
-                        plane: 0,
-                        plane_bsize: bsize,
-                    };
-                    let opt = OptimizeInputs {
-                        cost: env.coeff_costs,
-                        rdmult: trellis_rdmult_intra_y(
+
+                    // `AOM_TX_DBG=<mi_row>,<mi_col>` — final-encode eob trace.
+                    if crate::tx_search::tx_dbg_target()
+                        .is_some_and(|(r, c)| r == env.mi_row && c == env.mi_col)
+                    {
+                        let qh = coeffs[..coeffs.len() / 2]
+                            .iter()
+                            .take(64)
+                            .fold(0u64, |h, &v| {
+                                h.wrapping_mul(31).wrapping_add((v as i64 + 32768) as u64)
+                            });
+                        let rh = residual.iter().take(txw * txh).fold(0u64, |h, &v| {
+                            h.wrapping_mul(31).wrapping_add((v as i64 + 32768) as u64)
+                        });
+                        let ch = xq.coeff.iter().take(txw * txh).fold(0u64, |h, &v| {
+                            h.wrapping_mul(31).wrapping_add((v as i64 + 32768) as u64)
+                        });
+                        let k = env.coeff_costs;
+                        let kh = [
+                            k.txb_skip,
+                            k.base_eob,
+                            k.base,
+                            k.eob_extra,
+                            k.dc_sign,
+                            k.lps,
+                            k.eob,
+                        ]
+                        .iter()
+                        .fold(0u64, |h, s| {
+                            s.iter()
+                                .fold(h, |h, &v| h.wrapping_mul(31).wrapping_add(v as i64 as u64))
+                        });
+                        aom_dsp::trace_out!(
+                            "[peob] mi({},{}) blk({},{}) bsize={} tx_size={} tx_type={} skip_txfm={} use_trellis={} eob={} pal={} qm={:?} dq=({},{}) sc={} dc={} ta={:?} tl={:?} rdm={} sh={} iq={:?} kh={kh:x} qh={qh:x} res_h={rh:x} coeff_h={ch:x}",
+                            env.mi_row,
+                            env.mi_col,
+                            blk_row,
+                            blk_col,
+                            bsize,
+                            tx_size,
+                            tx_type,
+                            env.skip_txfm as u8,
+                            use_trellis as u8,
+                            eob,
+                            env.palette.is_some() as u8,
+                            env.qm_level,
+                            env.rows.dequant[0],
+                            env.rows.dequant[1],
+                            txb_skip_ctx,
+                            dc_sign_ctx,
+                            &ta[blk_col..blk_col + txw_unit],
+                            &tl[blk_row..blk_row + txh_unit],
                             env.rdmult,
                             env.sharpness,
-                            env.bd,
                             env.tune.iq_tuning,
-                        ),
-                        sharpness: env.sharpness,
-                    };
-                    // av1_xform_quant(FP, use_optimize_b) + get_txb_ctx +
-                    // av1_optimize_b; the rate is C's dummy_rate_cost.
-                    let r = crate::xform_quant_optimize_split_into(
-                        &residual[..txw * txh], tx_size, tx_type, kind, &qp, &qp, &bctx, &opt, &mut xq,
-                    );
-                    // `xq`'s Vecs are grow-only scratch — `coeff_pair` copies
-                    // the whole range, so slice to the live `n_coeffs`.
-                    let n = txb_wide(tx_size) * txb_high(tx_size);
-                    coeffs = coeff_pair(&xq.qcoeff[..n], &xq.dqcoeff[..n]);
-                    eob = r.eob;
-                    ent_ctx = r.txb_entropy_ctx;
-                    txb_skip_ctx = r.txb_skip_ctx;
-                    dc_sign_ctx = r.dc_sign_ctx;
-                } else {
-                    let r = crate::xform_quant_into(
-                        &residual[..txw * txh], tx_size, tx_type, kind, &qp, false, &mut xq,
-                    );
-                    let n = txb_wide(tx_size) * txb_high(tx_size);
-                    coeffs = coeff_pair(&xq.qcoeff[..n], &xq.dqcoeff[..n]);
-                    eob = r.eob;
-                    ent_ctx = r.txb_entropy_ctx;
-                    // get_txb_ctx: xform_quant (non-optimize_b) doesn't derive
-                    // this internally (only the trellis needs it for its rate
-                    // estimate) — the pack-stage writer needs it regardless.
-                    let (sc, dc) = get_txb_ctx(bsize, tx_size, 0, &ta[blk_col..], &tl[blk_row..]);
-                    txb_skip_ctx = sc as usize;
-                    dc_sign_ctx = dc as usize;
-                }
-            }
+                        );
+                        aom_dsp::trace_out!(
+                            "[peobw] mi({},{}) blk({},{}) cul={} eob={}",
+                            env.mi_row,
+                            env.mi_col,
+                            blk_row,
+                            blk_col,
+                            ent_ctx,
+                            eob,
+                        );
+                    }
 
-            // `AOM_TX_DBG=<mi_row>,<mi_col>` — final-encode eob trace.
-            if crate::tx_search::tx_dbg_target()
-                .is_some_and(|(r, c)| r == env.mi_row && c == env.mi_col)
-            {
-                let qh = coeffs[..coeffs.len() / 2]
-                    .iter()
-                    .take(64)
-                    .fold(0u64, |h, &v| h.wrapping_mul(31).wrapping_add((v as i64 + 32768) as u64));
-                let rh = residual
-                    .iter()
-                    .take(txw * txh)
-                    .fold(0u64, |h, &v| h.wrapping_mul(31).wrapping_add((v as i64 + 32768) as u64));
-                let ch = xq
-                    .coeff
-                    .iter()
-                    .take(txw * txh)
-                    .fold(0u64, |h, &v| h.wrapping_mul(31).wrapping_add((v as i64 + 32768) as u64));
-                let k = env.coeff_costs;
-                let kh = [
-                    k.txb_skip, k.base_eob, k.base, k.eob_extra, k.dc_sign, k.lps, k.eob,
-                ]
-                .iter()
-                .fold(0u64, |h, s| {
-                    s.iter()
-                        .fold(h, |h, &v| h.wrapping_mul(31).wrapping_add(v as i64 as u64))
-                });
-                aom_dsp::trace_out!(
-                    "[peob] mi({},{}) blk({},{}) bsize={} tx_size={} tx_type={} skip_txfm={} use_trellis={} eob={} pal={} qm={:?} dq=({},{}) sc={} dc={} ta={:?} tl={:?} rdm={} sh={} iq={:?} kh={kh:x} qh={qh:x} res_h={rh:x} coeff_h={ch:x}",
-                    env.mi_row, env.mi_col, blk_row, blk_col, bsize, tx_size, tx_type,
-                    env.skip_txfm as u8, use_trellis as u8, eob,
-                    env.palette.is_some() as u8, env.qm_level,
-                    env.rows.dequant[0], env.rows.dequant[1],
-                    txb_skip_ctx, dc_sign_ctx,
-                    &ta[blk_col..blk_col + txw_unit], &tl[blk_row..blk_row + txh_unit],
-                    env.rdmult, env.sharpness, env.tune.iq_tuning,
-                );
-                aom_dsp::trace_out!(
-                    "[peobw] mi({},{}) blk({},{}) cul={} eob={}",
-                    env.mi_row, env.mi_col, blk_row, blk_col, ent_ctx, eob,
-                );
-            }
+                    // if (*eob) av1_inverse_transform_block into the recon plane.
+                    // `recon[txb_off..]` already holds the prediction — C adds the
+                    // dequantised residual into `pd->dst` at `dst_stride`, so the add
+                    // lands in place and the tight-buffer round trip (one whole-block
+                    // copy in, `txh` row copies out) was pure overhead.
+                    if eob > 0 {
+                        av1_inverse_transform_add_into(
+                            &coeffs[coeffs.len() / 2..],
+                            &mut recon[txb_off..],
+                            env.ref_stride,
+                            tx_type,
+                            tx_size,
+                            i32::from(env.bd),
+                            eob as usize,
+                            env.lossless,
+                            &mut xq.inv,
+                        );
+                    }
 
-            // if (*eob) av1_inverse_transform_block into the recon plane.
-            // `recon[txb_off..]` already holds the prediction — C adds the
-            // dequantised residual into `pd->dst` at `dst_stride`, so the add
-            // lands in place and the tight-buffer round trip (one whole-block
-            // copy in, `txh` row copies out) was pure overhead.
-            if eob > 0 {
-                av1_inverse_transform_add_into(
-                    &coeffs[coeffs.len() / 2..],
-                    &mut recon[txb_off..],
-                    env.ref_stride,
-                    tx_type,
-                    tx_size,
-                    i32::from(env.bd),
-                    eob as usize,
-                    env.lossless,
-                    &mut xq.inv,
-                );
-            }
+                    // if (*eob == 0 && plane == 0) update_txk_array(.., DCT_DCT).
+                    if eob == 0 {
+                        update_txk_array(tx_type_map, map_stride, blk_row, blk_col, tx_size, 0);
+                    }
 
-            // if (*eob == 0 && plane == 0) update_txk_array(.., DCT_DCT).
-            if eob == 0 {
-                update_txk_array(tx_type_map, map_stride, blk_row, blk_col, tx_size, 0);
-            }
+                    // if (plane == AOM_PLANE_Y && xd->cfl.store_y) cfl_store_tx(..).
+                    if let Some(ctx) = cfl.as_deref_mut() {
+                        cfl_store_tx(
+                            ctx,
+                            recon,
+                            env.ref_off,
+                            env.ref_stride,
+                            blk_row as i32,
+                            blk_col as i32,
+                            tx_size,
+                            bsize,
+                            env.mi_row,
+                            env.mi_col,
+                        );
+                    }
 
-            // if (plane == AOM_PLANE_Y && xd->cfl.store_y) cfl_store_tx(..).
-            if let Some(ctx) = cfl.as_deref_mut() {
-                cfl_store_tx(
-                    ctx,
-                    recon,
-                    env.ref_off,
-                    env.ref_stride,
-                    blk_row as i32,
-                    blk_col as i32,
-                    tx_size,
-                    bsize,
-                    env.mi_row,
-                    env.mi_col,
-                );
-            }
+                    // --- av1_set_txb_context (full-footprint memset) ---
+                    for a in ta[blk_col..blk_col + txw_unit].iter_mut() {
+                        *a = ent_ctx as i8;
+                    }
+                    for l in tl[blk_row..blk_row + txh_unit].iter_mut() {
+                        *l = ent_ctx as i8;
+                    }
 
-            // --- av1_set_txb_context (full-footprint memset) ---
-            for a in ta[blk_col..blk_col + txw_unit].iter_mut() {
-                *a = ent_ctx as i8;
-            }
-            for l in tl[blk_row..blk_row + txh_unit].iter_mut() {
-                *l = ent_ctx as i8;
-            }
-
-            txbs.push(TxbEncode {
-                tx_type,
-                eob,
-                txb_entropy_ctx: ent_ctx,
-                coeffs,
-                txb_skip_ctx,
-                dc_sign_ctx,
-            });
-            blk_col += txw_unit;
+                    txbs.push(TxbEncode {
+                        tx_type,
+                        eob,
+                        txb_entropy_ctx: ent_ctx,
+                        coeffs,
+                        txb_skip_ctx,
+                        dc_sign_ctx,
+                    });
+                    blk_col += txw_unit;
                 }
                 blk_row += txh_unit;
             }
@@ -918,8 +978,7 @@ pub fn encode_intra_block_plane_uv(
     let mut dc_cache = CflDcCache::cleared();
 
     // Per-txb buffers hoisted out of the walk — see the luma twin above.
-    let mut residual: Vec<i16> =
-        RESIDUAL_POOL_UV.with(|c| core::mem::take(&mut *c.borrow_mut()));
+    let mut residual: Vec<i16> = RESIDUAL_POOL_UV.with(|c| core::mem::take(&mut *c.borrow_mut()));
     let mut xq = XQ_POOL_UV.with(|c| core::mem::take(&mut *c.borrow_mut()));
     // Exact-capacity reserve — see the luma twin.
     let mut txbs = TxbsVec::with_capacity(
@@ -943,187 +1002,231 @@ pub fn encode_intra_block_plane_uv(
             while blk_row < unit_h {
                 let mut blk_col = chunk_c;
                 while blk_col < unit_w {
-            // --- encode_block_intra ---
-            // av1_predict_intra_block_facade: predict INTO the recon plane
-            // (CfL arm applies the WINNER's signalled alphas).
-            let txb_off = env.ref_off[pi] + (blk_row * env.ref_stride + blk_col) * 4;
-            if let Some(pal) = &winner.palette {
-                // av1_predict_intra_block's use_palette arm (plane 1/2).
-                let colors = if plane == 1 {
-                    pal.colors_u
-                } else {
-                    pal.colors_v
-                };
-                let (x, y) = (blk_col * 4, blk_row * 4);
-                for r in 0..txh {
-                    for c in 0..txw {
-                        recon[txb_off + r * env.ref_stride + c] =
-                            colors[pal.map[(r + y) * pal.map_stride + c + x] as usize];
-                    }
-                }
-            } else {
-                let mut cfl_predict;
-                let cfl_arg = if winner.uv_mode == UV_CFL_PRED {
-                    cfl_predict = CflPredict {
-                        ctx: cfl,
-                        cache: &mut dc_cache,
-                        alpha_idx: winner.cfl_alpha_idx,
-                        joint_sign: winner.cfl_alpha_signs,
-                    };
-                    Some(&mut cfl_predict)
-                } else {
-                    None
-                };
-                predict_uv_txb(
-                    env,
-                    recon,
-                    plane,
-                    winner.uv_mode,
-                    winner.angle_delta_uv,
-                    cfl_arg,
-                    tx_size,
-                    blk_row,
-                    blk_col,
-                    txb_off,
-                );
-            }
-
-            let mut tx_type = 0usize; // DCT_DCT
-            let (coeffs, eob, ent_ctx, txb_skip_ctx, dc_sign_ctx): (TxbCoeffPair, _, _, _, _);
-            if prm.skip_txfm {
-                // *eob = 0; p->txb_entropy_ctx[block] = 0 (encodemb.c:722-724).
-                coeffs = TxbCoeffPair::new();
-                eob = 0u16;
-                ent_ctx = 0u8;
-                // Dead arm in the KEY intra envelope (skip_txfm asserted 0).
-                txb_skip_ctx = 0;
-                dc_sign_ctx = 0;
-            } else {
-                // av1_subtract_txb: the prediction stays in the recon plane
-                // and is read at `ref_stride` — the tight snapshot this
-                // replaced was a per-row copy out of `recon` feeding only this
-                // subtract. `residual` is fully overwritten before any read,
-                // so the Vec is grow-only and the live `txw*txh` is sliced
-                // per use (xform_quant asserts the len).
-                let src = if plane == 1 { env.src_u } else { env.src_v };
-                let src_txb_off = env.src_off[pi] + (blk_row * env.src_stride + blk_col) * 4;
-                if residual.len() < txw * txh {
-                    residual.resize(txw * txh, 0);
-                }
-                highbd_subtract_block(
-                    txh,
-                    txw,
-                    &mut residual[..txw * txh],
-                    txw,
-                    &src[src_txb_off..],
-                    env.src_stride,
-                    &recon[txb_off..],
-                    env.ref_stride,
-                );
-
-                // av1_get_tx_type PLANE_TYPE_UV intra arm.
-                tx_type = uv_intra_tx_type(
-                    winner.uv_mode,
-                    env.lossless,
-                    tx_size,
-                    env.reduced_tx_set_used,
-                );
-
-                // quant_idx: use_trellis ? FP : (USE_B_QUANT_NO_TRELLIS ? B : FP).
-                let kind = if use_trellis {
-                    QuantKind::Fp
-                } else {
-                    QuantKind::B
-                };
-                let rows = if plane == 1 { env.rows_u } else { env.rows_v };
-                let mut qp = QuantParams::from_plane_rows(rows, kind, env.bd, env.lossless);
-                if let Some(level) = env.qm_levels {
-                    qp = qp.with_qm(level[plane], plane);
-                    if prm.tune.use_qm_dist_metric {
-                        qp = qp.with_qm_dist_metric();
-                    }
-                }
-                if use_trellis {
-                    let bctx = BlockContext {
-                        above: &ta[blk_col..],
-                        left: &tl[blk_row..],
-                        plane,
-                        plane_bsize,
-                    };
-                    let opt = OptimizeInputs {
-                        cost: env.coeff_costs,
-                        rdmult: trellis_rdmult_intra(
-                            env.rdmult,
-                            prm.sharpness,
-                            env.bd,
+                    // --- encode_block_intra ---
+                    // av1_predict_intra_block_facade: predict INTO the recon plane
+                    // (CfL arm applies the WINNER's signalled alphas).
+                    let txb_off = env.ref_off[pi] + (blk_row * env.ref_stride + blk_col) * 4;
+                    if let Some(pal) = &winner.palette {
+                        // av1_predict_intra_block's use_palette arm (plane 1/2).
+                        let colors = if plane == 1 {
+                            pal.colors_u
+                        } else {
+                            pal.colors_v
+                        };
+                        let (x, y) = (blk_col * 4, blk_row * 4);
+                        for r in 0..txh {
+                            for c in 0..txw {
+                                recon[txb_off + r * env.ref_stride + c] =
+                                    colors[pal.map[(r + y) * pal.map_stride + c + x] as usize];
+                            }
+                        }
+                    } else {
+                        let mut cfl_predict;
+                        let cfl_arg = if winner.uv_mode == UV_CFL_PRED {
+                            cfl_predict = CflPredict {
+                                ctx: cfl,
+                                cache: &mut dc_cache,
+                                alpha_idx: winner.cfl_alpha_idx,
+                                joint_sign: winner.cfl_alpha_signs,
+                            };
+                            Some(&mut cfl_predict)
+                        } else {
+                            None
+                        };
+                        predict_uv_txb(
+                            env,
+                            recon,
                             plane,
-                            prm.use_chroma_trellis_rd_mult,
-                            prm.tune.iq_tuning,
-                        ),
-                        sharpness: prm.sharpness,
-                    };
-                    let r = crate::xform_quant_optimize_split_into(
-                        &residual[..txw * txh], tx_size, tx_type, kind, &qp, &qp, &bctx, &opt, &mut xq,
+                            winner.uv_mode,
+                            winner.angle_delta_uv,
+                            cfl_arg,
+                            tx_size,
+                            blk_row,
+                            blk_col,
+                            txb_off,
+                        );
+                    }
+
+                    let mut tx_type = 0usize; // DCT_DCT
+                    let (coeffs, eob, ent_ctx, txb_skip_ctx, dc_sign_ctx): (
+                        TxbCoeffPair,
+                        _,
+                        _,
+                        _,
+                        _,
                     );
-                    // `xq`'s Vecs are grow-only scratch — `coeff_pair` copies
-                    // the whole range, so slice to the live `n_coeffs`.
-                    let n = txb_wide(tx_size) * txb_high(tx_size);
-                    coeffs = coeff_pair(&xq.qcoeff[..n], &xq.dqcoeff[..n]);
-                    eob = r.eob;
-                    ent_ctx = r.txb_entropy_ctx;
-                    txb_skip_ctx = r.txb_skip_ctx;
-                    dc_sign_ctx = r.dc_sign_ctx;
-                } else {
-                    let r = crate::xform_quant_into(
-                        &residual[..txw * txh], tx_size, tx_type, kind, &qp, false, &mut xq,
-                    );
-                    let n = txb_wide(tx_size) * txb_high(tx_size);
-                    coeffs = coeff_pair(&xq.qcoeff[..n], &xq.dqcoeff[..n]);
-                    eob = r.eob;
-                    ent_ctx = r.txb_entropy_ctx;
-                    let (sc, dc) =
-                        get_txb_ctx(plane_bsize, tx_size, plane, &ta[blk_col..], &tl[blk_row..]);
-                    txb_skip_ctx = sc as usize;
-                    dc_sign_ctx = dc as usize;
-                }
-            }
+                    if prm.skip_txfm {
+                        // *eob = 0; p->txb_entropy_ctx[block] = 0 (encodemb.c:722-724).
+                        coeffs = TxbCoeffPair::new();
+                        eob = 0u16;
+                        ent_ctx = 0u8;
+                        // Dead arm in the KEY intra envelope (skip_txfm asserted 0).
+                        txb_skip_ctx = 0;
+                        dc_sign_ctx = 0;
+                    } else {
+                        // av1_subtract_txb: the prediction stays in the recon plane
+                        // and is read at `ref_stride` — the tight snapshot this
+                        // replaced was a per-row copy out of `recon` feeding only this
+                        // subtract. `residual` is fully overwritten before any read,
+                        // so the Vec is grow-only and the live `txw*txh` is sliced
+                        // per use (xform_quant asserts the len).
+                        let src = if plane == 1 { env.src_u } else { env.src_v };
+                        let src_txb_off =
+                            env.src_off[pi] + (blk_row * env.src_stride + blk_col) * 4;
+                        if residual.len() < txw * txh {
+                            residual.resize(txw * txh, 0);
+                        }
+                        highbd_subtract_block(
+                            txh,
+                            txw,
+                            &mut residual[..txw * txh],
+                            txw,
+                            &src[src_txb_off..],
+                            env.src_stride,
+                            &recon[txb_off..],
+                            env.ref_stride,
+                        );
 
-            // if (*eob) av1_inverse_transform_block into the recon plane —
-            // `recon[txb_off..]` already holds the prediction; C adds into
-            // `pd->dst` at `dst_stride`, so the add lands in place.
-            if eob > 0 {
-                av1_inverse_transform_add_into(
-                    &coeffs[coeffs.len() / 2..],
-                    &mut recon[txb_off..],
-                    env.ref_stride,
-                    tx_type,
-                    tx_size,
-                    i32::from(env.bd),
-                    eob as usize,
-                    env.lossless,
-                    &mut xq.inv,
-                );
-            }
+                        // av1_get_tx_type PLANE_TYPE_UV intra arm.
+                        tx_type = uv_intra_tx_type(
+                            winner.uv_mode,
+                            env.lossless,
+                            tx_size,
+                            env.reduced_tx_set_used,
+                        );
 
-            // plane != 0: NO update_txk_array reset, NO cfl_store_tx.
+                        if let Some(edge) = env.frame_edge {
+                            let (cols, rows) = edge.visible(
+                                (env.ss_x, env.ss_y),
+                                (max_blocks_wide * 4, max_blocks_high * 4),
+                                (blk_col, blk_row),
+                                (txw, txh),
+                            );
+                            crate::border_pad::fill_residue_outside_frame(
+                                &mut residual,
+                                txw,
+                                txw,
+                                txh,
+                                cols,
+                                rows,
+                                tx_type,
+                            );
+                        }
 
-            // --- av1_set_txb_context (full-footprint memset) ---
-            for a in ta[blk_col..blk_col + txw_unit].iter_mut() {
-                *a = ent_ctx as i8;
-            }
-            for l in tl[blk_row..blk_row + txh_unit].iter_mut() {
-                *l = ent_ctx as i8;
-            }
+                        // quant_idx: use_trellis ? FP : (USE_B_QUANT_NO_TRELLIS ? B : FP).
+                        let kind = if use_trellis {
+                            QuantKind::Fp
+                        } else {
+                            QuantKind::B
+                        };
+                        let rows = if plane == 1 { env.rows_u } else { env.rows_v };
+                        let mut qp = QuantParams::from_plane_rows(rows, kind, env.bd, env.lossless);
+                        if let Some(level) = env.qm_levels {
+                            qp = qp.with_qm(level[plane], plane);
+                            if prm.tune.use_qm_dist_metric {
+                                qp = qp.with_qm_dist_metric();
+                            }
+                        }
+                        if use_trellis {
+                            let bctx = BlockContext {
+                                above: &ta[blk_col..],
+                                left: &tl[blk_row..],
+                                plane,
+                                plane_bsize,
+                            };
+                            let opt = OptimizeInputs {
+                                cost: env.coeff_costs,
+                                rdmult: trellis_rdmult_intra(
+                                    env.rdmult,
+                                    prm.sharpness,
+                                    env.bd,
+                                    plane,
+                                    prm.use_chroma_trellis_rd_mult,
+                                    prm.tune.iq_tuning,
+                                ),
+                                sharpness: prm.sharpness,
+                            };
+                            let r = crate::xform_quant_optimize_split_into(
+                                &residual[..txw * txh],
+                                tx_size,
+                                tx_type,
+                                kind,
+                                &qp,
+                                &qp,
+                                &bctx,
+                                &opt,
+                                &mut xq,
+                            );
+                            // `xq`'s Vecs are grow-only scratch — `coeff_pair` copies
+                            // the whole range, so slice to the live `n_coeffs`.
+                            let n = txb_wide(tx_size) * txb_high(tx_size);
+                            coeffs = coeff_pair(&xq.qcoeff[..n], &xq.dqcoeff[..n]);
+                            eob = r.eob;
+                            ent_ctx = r.txb_entropy_ctx;
+                            txb_skip_ctx = r.txb_skip_ctx;
+                            dc_sign_ctx = r.dc_sign_ctx;
+                        } else {
+                            let r = crate::xform_quant_into(
+                                &residual[..txw * txh],
+                                tx_size,
+                                tx_type,
+                                kind,
+                                &qp,
+                                false,
+                                &mut xq,
+                            );
+                            let n = txb_wide(tx_size) * txb_high(tx_size);
+                            coeffs = coeff_pair(&xq.qcoeff[..n], &xq.dqcoeff[..n]);
+                            eob = r.eob;
+                            ent_ctx = r.txb_entropy_ctx;
+                            let (sc, dc) = get_txb_ctx(
+                                plane_bsize,
+                                tx_size,
+                                plane,
+                                &ta[blk_col..],
+                                &tl[blk_row..],
+                            );
+                            txb_skip_ctx = sc as usize;
+                            dc_sign_ctx = dc as usize;
+                        }
+                    }
 
-            txbs.push(TxbEncode {
-                tx_type,
-                eob,
-                txb_entropy_ctx: ent_ctx,
-                coeffs,
-                txb_skip_ctx,
-                dc_sign_ctx,
-            });
-            blk_col += txw_unit;
+                    // if (*eob) av1_inverse_transform_block into the recon plane —
+                    // `recon[txb_off..]` already holds the prediction; C adds into
+                    // `pd->dst` at `dst_stride`, so the add lands in place.
+                    if eob > 0 {
+                        av1_inverse_transform_add_into(
+                            &coeffs[coeffs.len() / 2..],
+                            &mut recon[txb_off..],
+                            env.ref_stride,
+                            tx_type,
+                            tx_size,
+                            i32::from(env.bd),
+                            eob as usize,
+                            env.lossless,
+                            &mut xq.inv,
+                        );
+                    }
+
+                    // plane != 0: NO update_txk_array reset, NO cfl_store_tx.
+
+                    // --- av1_set_txb_context (full-footprint memset) ---
+                    for a in ta[blk_col..blk_col + txw_unit].iter_mut() {
+                        *a = ent_ctx as i8;
+                    }
+                    for l in tl[blk_row..blk_row + txh_unit].iter_mut() {
+                        *l = ent_ctx as i8;
+                    }
+
+                    txbs.push(TxbEncode {
+                        tx_type,
+                        eob,
+                        txb_entropy_ctx: ent_ctx,
+                        coeffs,
+                        txb_skip_ctx,
+                        dc_sign_ctx,
+                    });
+                    blk_col += txw_unit;
                 }
                 blk_row += txh_unit;
             }

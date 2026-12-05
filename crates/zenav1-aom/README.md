@@ -1,7 +1,7 @@
 # zenav1-aom
 
-Pure-Rust, bit-exact reimplementation of [libaom](https://aomedia.googlesource.com/aom)
-v3.14.1 (the AV1 reference codec). This is the facade crate: it re-exports the DSP
+Pure-Rust AV1 codec tested against [libaom v3.15.3](https://aomedia.googlesource.com/aom/+/refs/tags/v3.15.3).
+The facade crate re-exports the DSP
 kernels ([`zenav1-aom-dsp`](https://crates.io/crates/zenav1-aom-dsp)) plus the
 feature-gated decoder ([`zenav1-aom-decode`](https://crates.io/crates/zenav1-aom-decode))
 and encoder ([`zenav1-aom-encode`](https://crates.io/crates/zenav1-aom-encode)) as a

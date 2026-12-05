@@ -247,6 +247,8 @@ fn rd_pick_intra_sby_mode_matches_c_loop() {
 
             // ---- Rust side ----
             let mut env = TxfmYrdEnv {
+                frame_tx_type_probs: None,
+                frame_edge: None,
                 sb_size,
                 bsize,
                 mi_row,

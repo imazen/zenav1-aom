@@ -246,6 +246,8 @@ pub(crate) fn res_tier_thresholds(frame_w: i32, frame_h: i32, bsize_idx: usize) 
 /// expresses directly. Only the CNN cache genuinely needs to outlive a node.
 #[derive(Clone)]
 pub struct PartitionSearchInfo {
+    /// The per-superblock simple-motion tree on GOOD inter frames.
+    pub(crate) simple_motion: Option<crate::inter_partition::SimpleMotionTree>,
     /// `cnn_output_valid` (block.h:395).
     cnn_output_valid: bool,
     /// `cnn_buffer[CNN_OUT_BUF_SIZE]` (block.h:397).
@@ -267,6 +269,7 @@ impl PartitionSearchInfo {
     /// A fresh (invalid) cache — C's `av1_zero(x->part_search_info)` state.
     pub fn new() -> Self {
         PartitionSearchInfo {
+            simple_motion: None,
             cnn_output_valid: false,
             cnn_buffer: [0.0; cnn::CNN_OUT_BUF_SIZE],
             log_q: 0.0,

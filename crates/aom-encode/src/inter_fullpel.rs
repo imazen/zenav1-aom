@@ -97,11 +97,17 @@ pub struct RefineSearch8pResult {
 ///   differential green. They are kept because they are what C does and what
 ///   its cost profile assumes, not because dropping them would diverge.
 ///
-/// `second_pred`/`mask` are not modelled (the compound arms of
-/// `get_mvpred_compound_sad`); this is the single-reference `ms_params->sdf`
-/// path.
 #[must_use]
 pub fn refining_search_8p(p: &RefineSearch8pParams, start_mv: (i32, i32)) -> RefineSearch8pResult {
+    refine_fullpel_8p(p, start_mv, None, 8)
+}
+
+pub(crate) fn refine_fullpel_8p(
+    p: &RefineSearch8pParams<'_>,
+    start_mv: (i32, i32),
+    second_pred: Option<&[u16]>,
+    bit_depth: u8,
+) -> RefineSearch8pResult {
     let n = (SEARCH_GRID_STRIDE_8P * SEARCH_GRID_STRIDE_8P) as usize;
     let mut visited = vec![0u8; n];
     let mut grid_center = SEARCH_GRID_CENTER_8P;
@@ -114,6 +120,17 @@ pub fn refining_search_8p(p: &RefineSearch8pParams, start_mv: (i32, i32)) -> Ref
     let sad_at = |mv: (i32, i32)| -> u32 {
         let off = (p.ref_origin as isize + mv.0 as isize * p.ref_stride as isize + mv.1 as isize)
             as usize;
+        if let Some(second_pred) = second_pred {
+            return aom_dsp::dist::highbd_sad_avg(
+                &p.src[p.src_off..],
+                p.src_stride,
+                &p.refb[off..],
+                p.ref_stride,
+                second_pred,
+                p.w,
+                p.h,
+            ) >> (bit_depth - 8);
+        }
         sad_wxh(
             p.src,
             p.src_off,
@@ -268,10 +285,10 @@ pub fn vector_match(
 
 use crate::intrabc_search::SiteCfg;
 
-/// Inputs to the OBMC full-pel search. Planes are `u16` bd8 (`0..=255`) to
-/// match the rest of the port; `wsrc` and `mask` are the tight `w*h` buffers
-/// `calc_target_weighted_pred` produces, both at 1/4096 precision.
+/// Inputs to the OBMC full-pel search. `wsrc` and `mask` are the tight
+/// `w*h` buffers from `calc_target_weighted_pred`, at 1/4096 precision.
 pub struct ObmcFullPelParams<'a> {
+    pub bit_depth: u8,
     /// Border-extended reference plane.
     pub refb: &'a [u16],
     /// Index in `refb` of the zero-MV block origin.
@@ -295,38 +312,34 @@ pub struct ObmcFullPelParams<'a> {
 }
 
 impl ObmcFullPelParams<'_> {
-    /// A tight `w*h` u8 copy of the reference window at `mv`, which is what the
-    /// OBMC kernels take.
-    fn window(&self, mv: (i32, i32)) -> Vec<u8> {
-        let off = (self.ref_origin as isize
-            + mv.0 as isize * self.ref_stride as isize
-            + mv.1 as isize) as usize;
-        let mut v = vec![0u8; self.w * self.h];
-        for r in 0..self.h {
-            for c in 0..self.w {
-                v[r * self.w + c] = self.refb[off + r * self.ref_stride + c] as u8;
-            }
-        }
-        v
+    fn offset(&self, mv: (i32, i32)) -> usize {
+        (self.ref_origin as isize + mv.0 as isize * self.ref_stride as isize + mv.1 as isize)
+            as usize
     }
 
     /// `fn_ptr->osdf` — `aom_obmc_sad{W}x{H}`.
     fn osdf(&self, mv: (i32, i32)) -> u32 {
-        let win = self.window(mv);
-        aom_dsp::dist::obmc_sad(&win, self.w, self.wsrc, self.obmc_mask, self.w, self.h)
-    }
-
-    /// `vfp->ovf` — `aom_obmc_variance{W}x{H}`.
-    fn ovf(&self, mv: (i32, i32)) -> u32 {
-        let win = self.window(mv);
-        aom_dsp::dist::obmc::obmc_variance(
-            &win,
-            0,
-            self.w,
+        aom_dsp::dist::highbd_obmc_sad(
+            &self.refb[self.offset(mv)..],
+            self.ref_stride,
             self.wsrc,
             self.obmc_mask,
             self.w,
             self.h,
+        ) >> (self.bit_depth - 8)
+    }
+
+    /// `vfp->ovf` — `aom_obmc_variance{W}x{H}`.
+    fn ovf(&self, mv: (i32, i32)) -> u32 {
+        aom_dsp::dist::obmc::highbd_obmc_variance(
+            self.refb,
+            self.offset(mv),
+            self.ref_stride,
+            self.wsrc,
+            self.obmc_mask,
+            self.w,
+            self.h,
+            u32::from(self.bit_depth),
         )
         .0
     }
@@ -569,7 +582,10 @@ pub enum ObmcSubpelSearchType {
 
 /// Inputs to [`find_best_obmc_sub_pixel_tree_up`].
 pub struct ObmcSubpelParams<'a> {
-    /// Border-extended reference plane, `u16` bd8.
+    pub bit_depth: u8,
+    /// The kernel selected by the encoder's accurate subpixel search setting.
+    pub filters: &'a [[i16; 8]; 16],
+    /// Border-extended reference plane.
     pub refb: &'a [u16],
     /// Index in `refb` of the zero-MV block origin.
     pub ref_origin: usize,
@@ -636,35 +652,28 @@ impl ObmcSubpel<'_> {
         let off = (self.p.ref_origin as isize
             + (mv.0 >> 3) as isize * self.p.ref_stride as isize
             + (mv.1 >> 3) as isize) as usize;
-        // The bilinear kernel reads one extra column and row.
-        let mut win = vec![0u8; (self.p.h + 1) * (self.p.w + 1)];
-        for r in 0..=self.p.h {
-            for c in 0..=self.p.w {
-                win[r * (self.p.w + 1) + c] = self.p.refb[off + r * self.p.ref_stride + c] as u8;
-            }
-        }
-        aom_dsp::dist::obmc::obmc_sub_pixel_variance(
-            &win,
-            0,
-            self.p.w + 1,
+        aom_dsp::dist::obmc::highbd_obmc_sub_pixel_variance(
+            self.p.refb,
+            off,
+            self.p.ref_stride,
             sx,
             sy,
             self.p.wsrc,
             self.p.obmc_mask,
             self.p.w,
             self.p.h,
+            u32::from(self.p.bit_depth),
         )
     }
 
-    /// `upsampled_obmc_pref_error` (mcomp.c:3636): build the upsampled 8-tap
-    /// predictor at `mv` and score it with the OBMC variance.
+    /// `upsampled_obmc_pref_error` (mcomp.c:3636).
     fn upsampled_pref_error(&self, mv: (i32, i32)) -> (u32, u32) {
         let sx = (mv.1 & 7) as usize;
         let sy = (mv.0 & 7) as usize;
         let off = (self.p.ref_origin as isize
             + (mv.0 >> 3) as isize * self.p.ref_stride as isize
             + (mv.1 >> 3) as isize) as usize;
-        let pred = crate::inter_me::upsampled_pred(
+        let pred = crate::inter_pred_enc::highbd_upsampled_pred_with_filter(
             self.p.refb,
             off,
             self.p.ref_stride,
@@ -672,16 +681,18 @@ impl ObmcSubpel<'_> {
             self.p.h,
             sx,
             sy,
+            u32::from(self.p.bit_depth),
+            self.p.filters,
         );
-        let pred8: Vec<u8> = pred.iter().map(|&v| v as u8).collect();
-        aom_dsp::dist::obmc::obmc_variance(
-            &pred8,
+        aom_dsp::dist::obmc::highbd_obmc_variance(
+            &pred,
             0,
             self.p.w,
             self.p.wsrc,
             self.p.obmc_mask,
             self.p.w,
             self.p.h,
+            u32::from(self.p.bit_depth),
         )
     }
 
@@ -798,14 +809,16 @@ pub fn find_best_obmc_sub_pixel_tree_up(p: &ObmcSubpelParams) -> ObmcSubpelResul
         ObmcSubpelSearchType::Use2TapsOrig => {
             // setup_obmc_center_error (mcomp.c:3683) — scores the reference at
             // the buffer ORIGIN, not at start_mv. See the doc note.
-            let mut win = vec![0u8; p.w * p.h];
-            for r in 0..p.h {
-                for c in 0..p.w {
-                    win[r * p.w + c] = p.refb[p.ref_origin + r * p.ref_stride + c] as u8;
-                }
-            }
-            let (var, sse) =
-                aom_dsp::dist::obmc::obmc_variance(&win, 0, p.w, p.wsrc, p.obmc_mask, p.w, p.h);
+            let (var, sse) = aom_dsp::dist::obmc::highbd_obmc_variance(
+                p.refb,
+                p.ref_origin,
+                p.ref_stride,
+                p.wsrc,
+                p.obmc_mask,
+                p.w,
+                p.h,
+                u32::from(p.bit_depth),
+            );
             s.distortion = var as i32;
             s.sse = sse;
             s.besterr = (var as i64 + i64::from(s.mv_err_cost(p.start_mv))) as u32;

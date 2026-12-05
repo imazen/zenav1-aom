@@ -415,6 +415,174 @@ fn get_q_index_from_qstep_ratio_bit_depths_differ() {
 // ---------------------------------------------------------------------------
 
 use aom_encode::tpl_model::{TplDepFrame, TplDepStats, TplParams};
+
+#[test]
+fn single_reference_tpl_block_analysis_matches_libaom_trace() {
+    use aom_encode::inter_frame::RefFrame;
+    use aom_encode::tpl_model::{TplAnalysisConfig, analyze_single_reference_frame};
+
+    const SIZE: usize = 720;
+    let source = |order: i32| {
+        let [y, u, v] = std::array::from_fn(|plane| {
+            let size = if plane == 0 { SIZE } else { SIZE / 2 };
+            let shift = if plane == 0 { 8 } else { 4 } * order as usize;
+            (0..size)
+                .flat_map(|row| {
+                    (0..size).map(move |col| {
+                        let col = col.saturating_sub(shift);
+                        let value = if plane == 0 {
+                            40 + (row * 3 + col * 5) % 160
+                        } else {
+                            110 + (row * 2 + col) % 40 + 3 * (plane - 1)
+                        };
+                        (value << 2) as u16
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
+        RefFrame::new(
+            y,
+            u,
+            v,
+            SIZE,
+            SIZE / 2,
+            SIZE,
+            SIZE,
+            SIZE / 2,
+            SIZE / 2,
+            order,
+        )
+    };
+    let key = source(0);
+    let next = source(1);
+    // Every visible cell from two source frames traced in libaom 3.15.3
+    // with lag 2, auto-alt-ref off and arnr-maxframes 0.
+    for (speed, expected) in [
+        (2, [0x1281_cc57_c738_7d31, 0xd163_1b27_e4b6_9a18]),
+        (3, [0xa372_e2d8_0ad5_80a2, 0x6079_8b1c_597c_21e2]),
+    ] {
+        let cfg = TplAnalysisConfig::good(
+            (SIZE, SIZE),
+            10,
+            speed,
+            168,
+            (469_833, 0),
+            (true, true, true),
+            false,
+        );
+        let (key_stats, key_rec) = analyze_single_reference_frame(&key, [None; 7], &cfg, None)
+            .expect("analyze the key frame");
+        let mut refs = [None; 7];
+        refs[0] = Some((&key, &key_rec));
+        let (mut next_stats, _) =
+            analyze_single_reference_frame(&next, refs, &cfg, None).expect("analyze the P frame");
+        next_stats.ref_map_index[0] = 0;
+        let mut tpl = TplParams::default();
+        tpl.set_tpl_stats_block_size();
+        tpl.frames = vec![key_stats, next_stats];
+        for (frame, (stats, digest)) in tpl.frames.iter().zip(expected).enumerate() {
+            let mut hash = 14_695_981_039_346_656_037u64;
+            for row in stats
+                .stats
+                .chunks_exact(stats.stride as usize)
+                .take(SIZE / 16)
+            {
+                for cell in &row[..SIZE / 16] {
+                    for value in [
+                        i64::from(cell.intra_cost),
+                        i64::from(cell.inter_cost),
+                        i64::from(cell.ref_frame_index[0]),
+                        i64::from(cell.mv[0].row),
+                        i64::from(cell.mv[0].col),
+                        i64::from(cell.srcrf_rate),
+                        cell.srcrf_dist,
+                        cell.srcrf_sse,
+                        i64::from(cell.recrf_rate),
+                        cell.recrf_dist,
+                        cell.recrf_sse,
+                    ] {
+                        hash = (hash.rotate_left(9) ^ value as u64).wrapping_mul(1_099_511_628_211);
+                    }
+                }
+            }
+            assert_eq!(hash, digest, "speed {speed}, frame {frame}");
+        }
+        if speed == 3 {
+            // AOM's propagation uses the key-frame rdmult divided by six.
+            for frame in &mut tpl.frames {
+                frame.base_rdmult = 50_115;
+            }
+            tpl.mc_flow_synthesizer(1, 180, 180);
+            tpl.ready = true;
+            let objective = tpl.objective_delta_q(0, 10, 146, 32).unwrap();
+            // libaom 3.15.3's whole key-frame quantizer chain. The high
+            // qindex on the right edge must propagate into the next SB row.
+            let mut qindex = 146;
+            for r in 0..6 {
+                for c in 0..6 {
+                    qindex = objective.sb_qindex(r * 32, c * 32, qindex);
+                    assert_eq!(qindex, if (r, c) == (1, 5) { 150 } else { 146 });
+                }
+            }
+            let weight = objective.sb_rd_weight(0, 0);
+            assert_eq!(objective.block_rdmult(2, 6, 2, 2, weight, 145_930), 161_262);
+            assert!(tpl.objective_delta_q(1, 10, 168, 32).is_none());
+        }
+    }
+}
+
+#[test]
+fn fast_decode_temporal_mv_pruning_matches_libaom_trace() {
+    use aom_dsp::entropy::dv_ref::{TplField, TplMvRef};
+    use aom_dsp::inter::warp::WarpedMotionParams;
+    use aom_encode::rdopt_mv::Mv;
+
+    let global = [WarpedMotionParams {
+        wmtype: 0,
+        wmmat: [0, 0, 65536, 0, 0, 65536],
+        ..Default::default()
+    }; 7];
+    let mut stats = [TplDepStats {
+        ref_frame_index: [0, -1],
+        ..TplDepStats::default()
+    }; 2];
+    // In the traced speed-3 clip, the first displayed P frame has one
+    // nonzero error contribution: a 64-unit MV at mi(0,0), with no temporal
+    // prediction. On displayed frame 3 it moves to mi(0,4), where a projected
+    // temporal MV predicts it exactly. Remaining cells contribute zero.
+    stats[0].mv[0] = Mv::new(0, -64);
+    stats[1].mv[0] = Mv::new(0, -64);
+    let mut tpl = TplParams {
+        frames: vec![TplDepFrame {
+            is_valid: true,
+            stats: stats.to_vec(),
+            stride: 2,
+            mi_rows: 4,
+            mi_cols: 8,
+            ..TplDepFrame::default()
+        }],
+        ..TplParams::default()
+    };
+    tpl.set_tpl_stats_block_size();
+    assert!(!tpl.should_disable_reference_mvs(0, None, &global, (168, 3), (false, false)));
+    tpl.ready = true;
+    assert!(tpl.should_disable_reference_mvs(0, None, &global, (168, 3), (false, false)));
+
+    tpl.frames[0].stats[0].mv[0] = Mv::default();
+    let mut cells = [TplMvRef::default(); 8];
+    cells[2] = TplMvRef {
+        row: 0,
+        col: -64,
+        ref_frame_offset: 1,
+        valid: true,
+    };
+    let field = TplField {
+        cells: &cells,
+        stride: 4,
+        cur_offset: [0, 1, 0, 0, 0, 0, 0, 0],
+    };
+    assert!(!tpl.should_disable_reference_mvs(0, Some(field), &global, (168, 3), (false, false)));
+}
 use aom_sys_ref::{
     RefTplCell, RefTplFrameDesc, ref_tpl_get_q_index, ref_tpl_get_qstep_ratio, ref_tpl_stats_ready,
 };

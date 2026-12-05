@@ -122,10 +122,28 @@ pub fn derive_real_costs(
     kf: &KfFrameContext,
     enable_filter_intra: bool,
     search_palette: Option<(
-        &[[[u16; 3]; aom_dsp::entropy::partition::PALETTE_Y_MODE_CONTEXTS]; aom_dsp::entropy::partition::PALATTE_BSIZE_CTXS],
+        &[[[u16; 3]; aom_dsp::entropy::partition::PALETTE_Y_MODE_CONTEXTS];
+             aom_dsp::entropy::partition::PALATTE_BSIZE_CTXS],
         &[[u16; 8]; aom_dsp::entropy::partition::PALATTE_BSIZE_CTXS],
-        &[[[u16; 4]; aom_dsp::entropy::partition::TX_SIZE_CONTEXTS]; aom_dsp::entropy::partition::MAX_TX_CATS],
+        &[[[u16; 4]; aom_dsp::entropy::partition::TX_SIZE_CONTEXTS];
+             aom_dsp::entropy::partition::MAX_TX_CATS],
     )>,
+) -> RealCosts {
+    derive_real_costs_for_tile(kf, enable_filter_intra, search_palette, None, None)
+}
+
+pub(crate) fn derive_real_costs_for_tile(
+    kf: &KfFrameContext,
+    enable_filter_intra: bool,
+    search_palette: Option<(
+        &[[[u16; 3]; aom_dsp::entropy::partition::PALETTE_Y_MODE_CONTEXTS];
+             aom_dsp::entropy::partition::PALATTE_BSIZE_CTXS],
+        &[[u16; 8]; aom_dsp::entropy::partition::PALATTE_BSIZE_CTXS],
+        &[[[u16; 4]; aom_dsp::entropy::partition::TX_SIZE_CONTEXTS];
+             aom_dsp::entropy::partition::MAX_TX_CATS],
+    )>,
+    inter: Option<&crate::inter_costs::InterFrameCdfs>,
+    search_chroma_coeff: Option<&[u16]>,
 ) -> RealCosts {
     let mut mode_costs = IntraModeCosts::zeroed();
     let kf_y_cdf: Vec<u16> = kf.kf_y.iter().flatten().flatten().copied().collect();
@@ -133,8 +151,12 @@ pub fn derive_real_costs(
     let filter_intra_cdfs: Vec<u16> = kf.filter_intra.iter().flatten().copied().collect();
     let palette_y_mode_src = search_palette.map_or(&kf.palette_y_mode, |(m, _, _)| m);
     let palette_y_size_src = search_palette.map_or(&kf.palette_y_size, |(_, z, _)| z);
-    let palette_y_mode_cdf: Vec<u16> =
-        palette_y_mode_src.iter().flatten().flatten().copied().collect();
+    let palette_y_mode_cdf: Vec<u16> = palette_y_mode_src
+        .iter()
+        .flatten()
+        .flatten()
+        .copied()
+        .collect();
     let angle_delta_cdf: Vec<u16> = kf.angle_delta.iter().flatten().copied().collect();
     // mbmode_cost: `fc->y_mode_cdf`, which `av1_setup_past_independence` seeds
     // from `default_if_y_mode_cdf` (entropymode.c:1006) and which NEVER adapts on
@@ -146,7 +168,10 @@ pub fn derive_real_costs(
     // its DC_PRED with `mbmode_cost[size_group_lookup[bsize]][DC_PRED]`, so every
     // nonrd palette candidate on a screen frame was 372 (1/512-bit units) cheap at
     // BLOCK_16X16 (3 from the degenerate row vs C's 375).
-    let y_mode_cdf: Vec<u16> = aom_dsp::entropy::default_cdfs::DEFAULT_Y_MODE
+    let y_mode_cdf: Vec<u16> = inter
+        .map_or(&aom_dsp::entropy::default_cdfs::DEFAULT_Y_MODE, |cdfs| {
+            &cdfs.intra_y
+        })
         .iter()
         .flatten()
         .copied()
@@ -190,7 +215,13 @@ pub fn derive_real_costs(
     // row-major — exactly the `(s * EXT_TX_SIZES + i) * (TX_TYPES + 1)` indexing
     // `fill_tx_type_costs` reads — so a direct flatten is the correct repack.
     // Consumed by the inter/intrabc var-tx coeff arm (roadmap §5 #C).
-    let inter_ext_tx_cdf: Vec<u16> = kf.inter_ext_tx.iter().flatten().flatten().copied().collect();
+    let inter_ext_tx_cdf: Vec<u16> = kf
+        .inter_ext_tx
+        .iter()
+        .flatten()
+        .flatten()
+        .copied()
+        .collect();
     debug_assert_eq!(
         inter_ext_tx_cdf.len(),
         EXT_TX_SETS_INTER * EXT_TX_SIZES * (TX_TYPES + 1)
@@ -213,15 +244,15 @@ pub fn derive_real_costs(
 
     // `txfm_partition_cost` from the LIVE txfm_partition CDF (adapts per-SB on a
     // screen-content frame as intrabc coeff-arm blocks code split flags).
-    let txfm_partition_costs =
-        crate::intrabc_search::fill_txfm_partition_costs(&kf.txfm_partition);
+    let txfm_partition_costs = crate::intrabc_search::fill_txfm_partition_costs(&kf.txfm_partition);
 
     // av1_fill_coeff_costs: the full per-(txs_ctx, eob_multi_size) real
     // LV_MAP_COEFF_COST / LV_MAP_EOB_COST tables, one CoeffCostSet per plane
     // type, sliced directly from the live coefficient-CDF arena (the SAME
     // bytes write_coeffs_txb/cost_coeffs_txb read/adapt).
     let coeff_costs_y = fill_coeff_cost_set_from_arena(&kf.coeff, 0);
-    let coeff_costs_uv = fill_coeff_cost_set_from_arena(&kf.coeff, 1);
+    let coeff_costs_uv =
+        fill_coeff_cost_set_from_arena(search_chroma_coeff.unwrap_or(&kf.coeff), 1);
 
     // The palette slices (rd.c:136-152), from the same live CDFs the palette
     // syntax writer adapts.

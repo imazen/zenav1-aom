@@ -216,6 +216,10 @@ fn search_tx_type_inter_matches_c_chain() {
 
             // ---- Rust side (the inter leaf) ----
             let inp = InterLeafInputs {
+                do_border_pad: false,
+                update_type: aom_encode::rd::FrameUpdateType::Kf,
+                tx_type_probs: None,
+                use_chroma_trellis_rd_mult: true,
                 // speed-0 DEFAULT_EVAL: pixel-domain distortion, no predict-dc,
                 // PRUNE_1, no skip_tx_search, no stats prune.
                 use_transform_domain_distortion: 0,

@@ -210,6 +210,7 @@ fn encode_intra_block_plane_y_matches_c_walk() {
 
             // ---- Rust side ----
             let env = EncodeIntraYEnv {
+                frame_edge: None,
                 sb_size: 12,
                 bsize,
                 mi_row,

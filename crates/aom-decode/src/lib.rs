@@ -1442,30 +1442,8 @@ pub(crate) fn dbg_blocks() -> bool {
     aom_dsp::trace_on!(aom_dsp::trace::Trace::DbgBlocks)
 }
 
-/// One 8x8 cell of a stored frame's motion grid (C `MV_REF`): the reference
-/// frame (`-1` = `NONE_FRAME` — intra / OOB-mv / backward-ref cells) and the
-/// stored MV in 1/8-pel. Written per block by `av1_copy_frame_mvs`' rule and
-/// consumed by the temporal motion-field projection
-/// (`av1_setup_motion_field`) of LATER frames that reference this one.
-#[derive(Clone, Copy, Debug)]
-pub struct MvRefCell {
-    /// Motion-vector row component in 1/8-pel units.
-    pub row: i16,
-    /// Motion-vector column component in 1/8-pel units.
-    pub col: i16,
-    /// `MV_REFERENCE_FRAME` (`LAST=1..ALTREF=7`), `-1` = none.
-    pub ref_frame: i8,
-}
-
-impl Default for MvRefCell {
-    fn default() -> Self {
-        MvRefCell {
-            row: 0,
-            col: 0,
-            ref_frame: -1,
-        }
-    }
-}
+/// One 8x8 cell of a reference frame's stored motion grid.
+pub use aom_dsp::entropy::motion_field::MvRefCell;
 
 /// One tile's mi-space extent within the frame (`TileInfo::mi_row_start` /
 /// `mi_row_end` / `mi_col_start` / `mi_col_end`, `av1_tile_set_row` /

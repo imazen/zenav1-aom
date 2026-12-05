@@ -302,6 +302,7 @@ fn rd_pick_intra_sbuv_mode_matches_c() {
             let max_tx_size = aom_encode::intra_uv_rd::av1_get_tx_size_uv(bsize, false, ss_x, ss_y);
 
             let env = UvRdEnv {
+                frame_edge: None,
                 sb_size: 12,
                 bsize,
                 mi_row,

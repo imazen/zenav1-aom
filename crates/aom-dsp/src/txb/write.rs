@@ -10,7 +10,7 @@
 //! adaptive state. The producing quantizer supplies `tcoeff` (transposed
 //! layout), `eob`, and the two entropy contexts (`txb_skip_ctx`, `dc_sign_ctx`).
 
-use crate::entropy::cdf::write_symbol;
+use crate::entropy::cdf::{update_cdf, write_symbol};
 use crate::entropy::enc::OdEcEnc;
 use crate::txb::scan::scan;
 use crate::txb::{
@@ -102,32 +102,80 @@ pub fn write_coeffs_txb(
     dc_sign_ctx: usize,
     allow_update_cdf: bool,
 ) {
-    let txs_ctx = txsize_entropy_ctx(tx_size);
-    let upd = allow_update_cdf;
-
-    sym(
-        enc,
-        cdfs,
-        A_TXB_SKIP + (txs_ctx * 13 + txb_skip_ctx) * 3,
-        (eob == 0) as i32,
-        2,
-        upd,
-    );
-    if eob == 0 {
-        return;
-    }
-    // tx_type (plane-0) is written by write_coeffs_txb_full; here just the payload.
-    write_txb_body(
-        enc,
+    write_coeffs(
+        Some(enc),
         cdfs,
         tcoeff,
         eob,
         tx_size,
         tx_type,
         plane_type,
+        txb_skip_ctx,
         dc_sign_ctx,
+        allow_update_cdf,
+    );
+}
+
+/// Adapt the chroma coefficient CDFs in encoder search order.
+#[allow(clippy::too_many_arguments)]
+pub fn adapt_chroma_coeffs_txb(
+    cdfs: &mut [u16],
+    tcoeff: &[i32],
+    eob: usize,
+    tx_size: usize,
+    tx_type: usize,
+    txb_skip_ctx: usize,
+    dc_sign_ctx: usize,
+) {
+    write_coeffs(
+        None,
+        cdfs,
+        tcoeff,
+        eob,
+        tx_size,
+        tx_type,
+        1,
+        txb_skip_ctx,
+        dc_sign_ctx,
+        true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_coeffs(
+    mut enc: Option<&mut OdEcEnc>,
+    cdfs: &mut [u16],
+    tcoeff: &[i32],
+    eob: usize,
+    tx_size: usize,
+    tx_type: usize,
+    plane_type: usize,
+    txb_skip_ctx: usize,
+    dc_sign_ctx: usize,
+    upd: bool,
+) {
+    let txs_ctx = txsize_entropy_ctx(tx_size);
+    sym(
+        &mut enc,
+        cdfs,
+        A_TXB_SKIP + (txs_ctx * 13 + txb_skip_ctx) * 3,
+        (eob == 0) as i32,
+        2,
         upd,
     );
+    if eob != 0 {
+        write_txb_body(
+            &mut enc,
+            cdfs,
+            tcoeff,
+            eob,
+            tx_size,
+            tx_type,
+            plane_type,
+            dc_sign_ctx,
+            upd,
+        );
+    }
 }
 
 /// The txb payload written after the `txb_skip` flag (and, for luma, the
@@ -136,7 +184,7 @@ pub fn write_coeffs_txb(
 /// [`write_coeffs_txb_full`]. `upd` = `allow_update_cdf`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_txb_body(
-    enc: &mut OdEcEnc,
+    enc: &mut Option<&mut OdEcEnc>,
     cdfs: &mut [u16],
     tcoeff: &[i32],
     eob: usize,
@@ -174,10 +222,12 @@ pub(crate) fn write_txb_body(
             2,
             upd,
         );
-        for i in 1..eob_offset_bits {
-            eob_shift = eob_offset_bits - 1 - i;
-            let bit = i32::from(eob_extra & (1 << eob_shift) != 0);
-            write_bit(enc, bit);
+        if let Some(enc) = enc.as_deref_mut() {
+            for i in 1..eob_offset_bits {
+                eob_shift = eob_offset_bits - 1 - i;
+                let bit = i32::from(eob_extra & (1 << eob_shift) != 0);
+                write_bit(enc, bit);
+            }
         }
     }
 
@@ -250,10 +300,10 @@ pub(crate) fn write_txb_body(
                     2,
                     upd,
                 );
-            } else {
+            } else if let Some(enc) = enc.as_deref_mut() {
                 write_bit(enc, sign);
             }
-            if level as i32 > 12 + 2 {
+            if let Some(enc) = enc.as_deref_mut().filter(|_| level > 12 + 2) {
                 write_golomb(enc, level as i32 - 12 - 1 - 2);
             }
         }
@@ -291,7 +341,7 @@ pub fn write_coeffs_txb_full(
     let txs_ctx = txsize_entropy_ctx(tx_size);
     let upd = allow_update_cdf;
     sym(
-        enc,
+        &mut Some(&mut *enc),
         cdfs,
         A_TXB_SKIP + (txs_ctx * 13 + txb_skip_ctx) * 3,
         (eob == 0) as i32,
@@ -317,7 +367,7 @@ pub fn write_coeffs_txb_full(
         );
     }
     write_txb_body(
-        enc,
+        &mut Some(enc),
         cdfs,
         tcoeff,
         eob,
@@ -330,13 +380,13 @@ pub fn write_coeffs_txb_full(
 }
 
 #[inline]
-fn sym(enc: &mut OdEcEnc, cdfs: &mut [u16], off: usize, symb: i32, n: i32, upd: bool) {
+fn sym(enc: &mut Option<&mut OdEcEnc>, cdfs: &mut [u16], off: usize, symb: i32, n: i32, upd: bool) {
     let cdf = &mut cdfs[off..off + n as usize + 1];
-    if upd {
-        write_symbol(enc, symb, cdf, n as usize);
-    } else {
-        // aom_write_cdf without the CDF adaptation.
-        enc.encode_cdf_q15(symb, &cdf[..n as usize], n);
+    match (enc.as_deref_mut(), upd) {
+        (Some(enc), true) => write_symbol(enc, symb, cdf, n as usize),
+        (Some(enc), false) => enc.encode_cdf_q15(symb, &cdf[..n as usize], n),
+        (None, true) => update_cdf(cdf, symb, n as usize),
+        (None, false) => unreachable!("no coefficient output or CDF adaptation requested"),
     }
 }
 

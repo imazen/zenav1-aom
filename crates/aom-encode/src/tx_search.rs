@@ -143,6 +143,47 @@ pub const DEFAULT_TX_TYPE_PROBS_KF: [[i32; 16]; 19] = [
     [1024, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
 ];
 
+/// `default_tx_type_probs[LF_UPDATE]` for the first GOOD inter frame.
+pub(crate) const DEFAULT_TX_TYPE_PROBS_LF: [[i32; 16]; 19] = [
+    [
+        106, 69, 107, 278, 9, 15, 20, 45, 49, 23, 23, 88, 36, 74, 25, 57,
+    ],
+    [
+        105, 72, 81, 98, 45, 49, 47, 50, 56, 72, 30, 81, 33, 95, 27, 83,
+    ],
+    [
+        211, 105, 109, 120, 57, 62, 43, 49, 52, 58, 42, 116, 0, 0, 0, 0,
+    ],
+    [1008, 0, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0],
+    [1024, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [
+        131, 57, 98, 172, 19, 40, 37, 64, 69, 22, 41, 52, 51, 77, 35, 59,
+    ],
+    [
+        176, 83, 93, 202, 22, 24, 28, 47, 50, 16, 12, 93, 26, 76, 17, 59,
+    ],
+    [
+        136, 72, 89, 95, 46, 59, 47, 56, 61, 68, 35, 51, 32, 82, 26, 69,
+    ],
+    [
+        122, 80, 87, 105, 49, 47, 46, 46, 57, 52, 13, 90, 19, 103, 15, 93,
+    ],
+    [1009, 0, 0, 0, 0, 0, 0, 0, 0, 15, 0, 0, 0, 0, 0, 0],
+    [1011, 0, 0, 0, 0, 0, 0, 0, 0, 13, 0, 0, 0, 0, 0, 0],
+    [1024, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1024, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [
+        202, 20, 84, 114, 14, 60, 41, 79, 99, 21, 41, 15, 50, 84, 34, 66,
+    ],
+    [
+        196, 44, 23, 72, 30, 22, 28, 57, 67, 13, 4, 165, 15, 148, 9, 131,
+    ],
+    [882, 0, 0, 0, 0, 0, 0, 0, 0, 142, 0, 0, 0, 0, 0, 0],
+    [840, 0, 0, 0, 0, 0, 0, 0, 0, 184, 0, 0, 0, 0, 0, 0],
+    [1024, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1024, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+];
+
 /// `thresh_arr[2][7]` (tx_search.c:1888) — indexed `[prune_tx_type_using_stats -
 /// 1][update_type]`. For a lone KEY still `update_type = KF_UPDATE = 0`, so the
 /// effective threshold is 10 for BOTH levels (the columns differ only for the
@@ -331,22 +372,7 @@ fn get_tx_mask_intra_inner(
         if p.prune_tx_type_using_stats != 0 {
             let probs = &DEFAULT_TX_TYPE_PROBS_KF[tx_size];
             let thresh = TX_TYPE_STATS_THRESH[(p.prune_tx_type_using_stats - 1) as usize][0];
-            let mut prune: u16 = 0;
-            let mut max_prob: i32 = -1;
-            let mut max_idx: usize = 0;
-            for i in 0..TX_TYPES {
-                if probs[i] > max_prob && (allowed_tx_mask & (1 << i)) != 0 {
-                    max_prob = probs[i];
-                    max_idx = i;
-                }
-                if probs[i] < thresh {
-                    prune |= 1 << i;
-                }
-            }
-            if (prune >> max_idx) & 1 != 0 {
-                prune &= !(1 << max_idx);
-            }
-            allowed_tx_mask &= !prune;
+            allowed_tx_mask = prune_tx_mask_using_stats(allowed_tx_mask, probs, thresh);
         }
         // est-rd prune / prune_tx_2D: handled by the caller's est-rd stage
         // (prune_txk_type_intra), not here.
@@ -364,6 +390,27 @@ fn get_tx_mask_intra_inner(
     };
     debug_assert!(single.is_none_or(|t| allowed_tx_mask == 1 << t));
     (allowed_tx_mask, single)
+}
+
+/// Drop low-probability transforms while keeping the best allowed type.
+pub(crate) fn prune_tx_mask_using_stats(
+    allowed: u16,
+    probs: &[i32; TX_TYPES],
+    threshold: i32,
+) -> u16 {
+    let mut prune = 0u16;
+    let mut max_prob = -1;
+    let mut max_idx = 0;
+    for (i, &prob) in probs.iter().enumerate() {
+        if prob > max_prob && (allowed & (1 << i)) != 0 {
+            max_prob = prob;
+            max_idx = i;
+        }
+        if prob < threshold {
+            prune |= 1 << i;
+        }
+    }
+    allowed & (!prune | (1 << max_idx))
 }
 
 /// `intra_mode_to_tx_type` (blockd.h): the per-intra-direction default tx
@@ -616,8 +663,12 @@ pub fn av1_pixel_diff_dist(
         return (0, 0);
     }
     let off = (blk_row * diff_stride + blk_col) << 2; // MI_SIZE_LOG2
-    let sse = aom_dsp::dist::sum_squares_2d_i16(&diff[off..], diff_stride, visible_cols, visible_rows);
-    (sse, ((256 * sse) / (visible_cols as u64 * visible_rows as u64)) as u32)
+    let sse =
+        aom_dsp::dist::sum_squares_2d_i16(&diff[off..], diff_stride, visible_cols, visible_rows);
+    (
+        sse,
+        ((256 * sse) / (visible_cols as u64 * visible_rows as u64)) as u32,
+    )
 }
 
 /// `dc_coeff_scale[TX_SIZES_ALL]` (encodemb.h:168): 12-bit fixed-point
@@ -680,8 +731,8 @@ use crate::{
     xform_quant_optimize_split_into,
 };
 use aom_dsp::txb::{
-    CoeffCostSet, CoeffCostTables, TxTypeCosts, cost_coeffs_txb_laplacian,
-    cost_coeffs_txb_scratch, get_tx_type_cost,
+    CoeffCostSet, CoeffCostTables, TxTypeCosts, cost_coeffs_txb_laplacian, cost_coeffs_txb_scratch,
+    get_tx_type_cost,
 };
 
 /// `tx_size_2d[TX_SIZES_ALL]` (av1/common/common_data.h): pel count per tx.
@@ -812,7 +863,12 @@ fn skip_trellis_opt_based_on_satd(
     }
     let coeff = &mut coeff[..full];
     aom_dsp::transform::txfm2d::av1_fwd_txfm2d_into(
-        residual, coeff, TXS_W[tx_size], tx_type, tx_size, fwd,
+        residual,
+        coeff,
+        TXS_W[tx_size],
+        tx_type,
+        tx_size,
+        fwd,
     );
     let n_coeffs = av1_get_max_eob(tx_size);
     // aom_satd: Σ|coeff| over the first n_coeffs (aom_dsp::dist::hadamard::satd is
@@ -922,8 +978,15 @@ fn prune_txk_type_intra(
             continue;
         }
         // do txfm and quantization (av1_xform_quant, AV1_XFORM_QUANT_B).
-        let xq =
-            xform_quant_into(inp.residual, tx_size, tx_type, QuantKind::B, &qp_b, false, xq_scratch);
+        let xq = xform_quant_into(
+            inp.residual,
+            tx_size,
+            tx_type,
+            QuantKind::B,
+            &qp_b,
+            false,
+            xq_scratch,
+        );
         // estimate rate cost (av1_cost_coeffs_txb_laplacian, adjust_eob=0);
         // C includes get_tx_type_cost inside — the port's split adds it here.
         //
@@ -1275,7 +1338,6 @@ impl TxTypeSearchPolicy {
         self.enable_flip_idtx = frame.enable_flip_idtx;
         self.use_intra_dct_only = frame.use_intra_dct_only;
         self.prune_tx_type_using_stats = frame.prune_tx_type_using_stats;
-
     }
 
     /// Speed-0 usage-GOOD defaults — the KEY-frame encoder-gate envelope
@@ -1530,10 +1592,21 @@ pub fn search_tx_type_intra_into(
     ref_best_rd: i64,
     scratch: &mut TxSearchScratch,
 ) -> Option<TxTypeSearchSummary> {
+    search_tx_type_intra_with_padding(inp, pol, ref_best_rd, false, None, scratch)
+}
+
+pub(crate) fn search_tx_type_intra_with_padding(
+    inp: &TxTypeSearchInputs,
+    pol: &TxTypeSearchPolicy,
+    ref_best_rd: i64,
+    pad_residual: bool,
+    frame_tx_type_probs: Option<(crate::rd::FrameUpdateType, &[i32; TX_TYPES])>,
+    scratch: &mut TxSearchScratch,
+) -> Option<TxTypeSearchSummary> {
     let tx_size = inp.tx_size;
     // Only the txb WIDTH is needed here now (residual stride + block_sse math);
     // the distortion measures `inp.visible_{cols,rows}`, not the full tx height.
-    let w = TXS_W[tx_size];
+    let (w, h) = (TXS_W[tx_size], TXS_H[tx_size]);
     let hbd = inp.bd > 8;
 
     // qstep from the AC dequant lane (dequant_QTX[1] >> dequant_shift).
@@ -1648,7 +1721,11 @@ pub fn search_tx_type_intra_into(
         use_intra_dct_only: pol.use_intra_dct_only,
         // sf tx_type_search.prune_tx_type_using_stats (framesize+speed dependent;
         // 0 outside the >=480p speed>=2 allintra envelope, so byte-inert there).
-        prune_tx_type_using_stats: pol.prune_tx_type_using_stats,
+        prune_tx_type_using_stats: if frame_tx_type_probs.is_some() {
+            0
+        } else {
+            pol.prune_tx_type_using_stats
+        },
         ..TxMaskParams::speed0_allintra()
     };
     let (allowed_tx_mask, txk_allowed) = if inp.plane == 0 {
@@ -1675,6 +1752,15 @@ pub fn search_tx_type_intra_into(
         (m, Some(t))
     };
     let mut allowed_tx_mask = allowed_tx_mask;
+    if txk_allowed.is_none()
+        && !tx_mask_params.use_derived_intra_tx_type_set
+        && pol.prune_tx_type_using_stats != 0
+        && let Some((update_type, probs)) = frame_tx_type_probs
+    {
+        let threshold = TX_TYPE_STATS_THRESH[(pol.prune_tx_type_using_stats - 1) as usize]
+            [update_type as usize];
+        allowed_tx_mask = prune_tx_mask_using_stats(allowed_tx_mask, probs, threshold);
+    }
 
     // Est-rd tx-type prune + search-order reorder (get_tx_mask's multi-type
     // arm, tx_search.c:1911): `num_allowed > 2 && prune_tx_type_est_rd` — no
@@ -1716,7 +1802,8 @@ pub fn search_tx_type_intra_into(
     if TX_DBG_VERBOSE.get() {
         aom_dsp::trace_out!(
             "[gate] pl{} txs={tx_size} mse_q8={block_mse_q8} qstep={qstep} thr={} pco={perform_block_coeff_opt} skip={skip_trellis} mask={allowed_tx_mask:#06x}",
-            inp.plane, pol.coeff_opt_dist_threshold
+            inp.plane,
+            pol.coeff_opt_dist_threshold
         );
     }
 
@@ -1733,7 +1820,8 @@ pub fn search_tx_type_intra_into(
     if TX_DBG_VERBOSE.get() {
         aom_dsp::trace_out!(
             "[utdd] tx_size={tx_size} mse_q8={block_mse_q8} thresh={} param={} utdd={use_transform_domain_distortion} pxfinal={calc_pixel_domain_distortion_final} mask={allowed_tx_mask:#06x} txk={txk_allowed:?}",
-            pol.tx_domain_dist_threshold, pol.use_transform_domain_distortion
+            pol.tx_domain_dist_threshold,
+            pol.use_transform_domain_distortion
         );
     }
 
@@ -1784,8 +1872,7 @@ pub fn search_tx_type_intra_into(
         sharpness: pol.sharpness,
     };
 
-    let trellis_calls_dbg =
-        aom_dsp::trace_on!(aom_dsp::trace::Trace::TrellisCalls);
+    let trellis_calls_dbg = aom_dsp::trace_on!(aom_dsp::trace::Trace::TrellisCalls);
     if trellis_calls_dbg {
         use std::sync::atomic::{AtomicU64, Ordering};
         static CALLS: AtomicU64 = AtomicU64::new(0);
@@ -1816,6 +1903,8 @@ pub fn search_tx_type_intra_into(
     // every entry the rate loop reads — see `XformQuantScratch::levels`).
     scratch.xq.levels.resize(aom_dsp::txb::TX_PAD_2D, 0);
     scratch.xq.cost_ctx.resize(32 * 32, 0);
+    let mut padded = (pad_residual && (inp.visible_cols < w || inp.visible_rows < h))
+        .then(|| inp.residual.to_vec());
 
     // Iterate in txk_map order (tx_search.c:2199: `tx_type = txk_map[idx]`) —
     // the natural 0..16 order unless the est-rd prune reordered it. The order
@@ -1827,6 +1916,20 @@ pub fn search_tx_type_intra_into(
             continue;
         }
         evaluated_mask |= 1 << tx_type;
+        let residual = if let Some(padded) = padded.as_mut() {
+            crate::border_pad::fill_residue_outside_frame(
+                padded,
+                w,
+                w,
+                h,
+                inp.visible_cols,
+                inp.visible_rows,
+                tx_type,
+            );
+            padded.as_slice()
+        } else {
+            inp.residual
+        };
 
         // SATD-based trellis skip (tx_search.c:2217, skip_trellis_opt_based_on
         // _satd): short-circuited when skip_trellis || threshold == UINT_MAX
@@ -1838,7 +1941,7 @@ pub fn search_tx_type_intra_into(
             skip_trellis
         } else {
             skip_trellis_opt_based_on_satd(
-                inp.residual,
+                residual,
                 tx_size,
                 tx_type,
                 inp.bd,
@@ -1890,7 +1993,7 @@ pub fn search_tx_type_intra_into(
         // three `Vec`s per candidate tx type.
         let (res, rate_cost): (XformQuantOptSummary, i32) = if !skip_trellis_this {
             let r = xform_quant_optimize_split_into(
-                inp.residual,
+                residual,
                 tx_size,
                 tx_type,
                 kind_this,
@@ -1924,8 +2027,15 @@ pub fn search_tx_type_intra_into(
         } else {
             // No-trellis arm: B quant, entropy ctx computed by av1_quant,
             // rate via av1_cost_coeffs_txb (+ tx_type inside its eob>0 body).
-            let xq =
-                xform_quant_into(inp.residual, tx_size, tx_type, kind_this, qp, false, &mut scratch.xq);
+            let xq = xform_quant_into(
+                residual,
+                tx_size,
+                tx_type,
+                kind_this,
+                qp,
+                false,
+                &mut scratch.xq,
+            );
             let (txb_skip_ctx, dc_sign_ctx) = aom_dsp::txb::get_txb_ctx(
                 inp.bctx.plane_bsize,
                 tx_size,
@@ -2036,12 +2146,7 @@ pub fn search_tx_type_intra_into(
                 let px_tx_type = if inp.plane == 0 {
                     tx_type
                 } else {
-                    uv_intra_tx_type(
-                        inp.uv_mode,
-                        inp.lossless,
-                        tx_size,
-                        inp.reduced_tx_set_used,
-                    )
+                    uv_intra_tx_type(inp.uv_mode, inp.lossless, tx_size, inp.reduced_tx_set_used)
                 };
                 d = dist_block_px_domain_into(
                     &scratch.xq.dqcoeff,
@@ -2135,12 +2240,7 @@ pub fn search_tx_type_intra_into(
             let px_tx_type = if inp.plane == 0 {
                 b.best_tx_type
             } else {
-                uv_intra_tx_type(
-                    inp.uv_mode,
-                    inp.lossless,
-                    tx_size,
-                    inp.reduced_tx_set_used,
-                )
+                uv_intra_tx_type(inp.uv_mode, inp.lossless, tx_size, inp.reduced_tx_set_used)
             };
             b.dist = dist_block_px_domain_into(
                 &scratch.best_dqcoeff,
@@ -2195,8 +2295,22 @@ pub fn dist_block_px_domain(
     let mut recon_u8 = Vec::new();
     let mut inv_scratch = aom_dsp::transform::inv_txfm2d::InvTxfmScratch::default();
     dist_block_px_domain_into(
-        dqcoeff, tx_size, tx_type, pred, TXS_W[tx_size], None, src, src_off, src_stride, bd,
-        visible_cols, visible_rows, eob, lossless, &mut recon, &mut recon_u8,
+        dqcoeff,
+        tx_size,
+        tx_type,
+        pred,
+        TXS_W[tx_size],
+        None,
+        src,
+        src_off,
+        src_stride,
+        bd,
+        visible_cols,
+        visible_rows,
+        eob,
+        lossless,
+        &mut recon,
+        &mut recon_u8,
         &mut inv_scratch,
     )
 }
@@ -2265,7 +2379,12 @@ pub fn dist_block_px_domain_into(
                 aom_dsp::transform::inv_txfm2d::av1_iwht4x4_add_u8(dqcoeff, recon8, w, eob);
             } else {
                 aom_dsp::transform::inv_txfm2d::av1_inv_txfm2d_add_u8_into(
-                    dqcoeff, recon8, w, tx_type, tx_size, inv_scratch,
+                    dqcoeff,
+                    recon8,
+                    w,
+                    tx_type,
+                    tx_size,
+                    inv_scratch,
                 );
             }
         }
@@ -2343,7 +2462,9 @@ pub fn dist_block_px_domain_into(
                 if cnt >= n {
                     break 'outer;
                 }
-                ph = ph.wrapping_mul(31).wrapping_add(pred[r * pred_stride + c] as u64);
+                ph = ph
+                    .wrapping_mul(31)
+                    .wrapping_add(pred[r * pred_stride + c] as u64);
                 rh = rh.wrapping_mul(31).wrapping_add(recon[r * w + c] as u64);
                 cnt += 1;
             }
@@ -2367,22 +2488,21 @@ fn downcast_pred_rows<const W: usize>(
 ) {
     for r in 0..h {
         let d: &mut [u8; W] = (&mut recon[r * W..r * W + W]).try_into().unwrap();
-        let s: &[u16; W] = pred[r * pred_stride..r * pred_stride + W].try_into().unwrap();
+        let s: &[u16; W] = pred[r * pred_stride..r * pred_stride + W]
+            .try_into()
+            .unwrap();
         for i in 0..W {
             d[i] = s[i] as u8;
         }
     }
 }
 
-fn copy_pred_rows<const W: usize>(
-    recon: &mut [u16],
-    pred: &[u16],
-    pred_stride: usize,
-    h: usize,
-) {
+fn copy_pred_rows<const W: usize>(recon: &mut [u16], pred: &[u16], pred_stride: usize, h: usize) {
     for r in 0..h {
         let d: &mut [u16; W] = (&mut recon[r * W..r * W + W]).try_into().unwrap();
-        let s: &[u16; W] = pred[r * pred_stride..r * pred_stride + W].try_into().unwrap();
+        let s: &[u16; W] = pred[r * pred_stride..r * pred_stride + W]
+            .try_into()
+            .unwrap();
         *d = *s;
     }
 }
@@ -2469,6 +2589,8 @@ pub(crate) const BLK_H_B: [usize; 22] = [
 pub struct TxfmYrdEnv<'a> {
     // intra_avail frame geometry (see aom_dsp::entropy::partition::intra_avail).
     pub sb_size: usize,
+    /// Actual frame edges when the encoder pads transform residuals.
+    pub frame_edge: Option<crate::border_pad::FrameEdge>,
     pub bsize: usize,
     pub mi_row: i32,
     pub mi_col: i32,
@@ -2514,6 +2636,8 @@ pub struct TxfmYrdEnv<'a> {
     /// depths).
     pub coeff_costs: &'a CoeffCostSet,
     pub tx_type_costs: &'a TxTypeCosts,
+    /// Current GOOD inter-frame role and adapted transform-type probabilities.
+    pub frame_tx_type_probs: Option<(crate::rd::FrameUpdateType, &'a [[i32; TX_TYPES]; 19])>,
     // Header rates: `skip_txfm_cost[skip_ctx][0/1]` (ctx = the
     // av1_get_skip_txfm_context facade, caller-supplied) and the tx-size cost
     // table + context (get_tx_size_context facade, caller-supplied).
@@ -2652,8 +2776,7 @@ pub fn txfm_rd_in_plane_intra(
     // count is known before the walk. `Vec::new()` + `push` showed up in the
     // 1 MP profile as `RawTxbWinners::grow_one` plus its share of
     // `finish_grow`.
-    let n_txbs =
-        blocks_wide_visible.div_ceil(txw_unit) * blocks_high_visible.div_ceil(txh_unit);
+    let n_txbs = blocks_wide_visible.div_ceil(txw_unit) * blocks_high_visible.div_ceil(txh_unit);
     let mut winners = TxbWinners::new();
     let _ = n_txbs; // capacity is inline; see `TxbWinners`
     let mut current_rd = current_rd_in;
@@ -2686,369 +2809,394 @@ pub fn txfm_rd_in_plane_intra(
             while blk_row < unit_h {
                 let mut blk_col = chunk_c;
                 while blk_col < unit_w {
-            if exit_early {
-                // C: the next block_rd_txfm call marks incomplete_exit; for
-                // intra exit_early alone already invalidates.
-                return None;
-            }
-
-            // av1_predict_intra_block_facade: predict INTO the recon plane.
-            let txb_off = env.ref_off + (blk_row * env.ref_stride + blk_col) * 4;
-            if env.bd == 8 && walk.pred_u8.len() < txw * txh {
-                walk.pred_u8.resize(txw * txh, 0);
-            }
-            if let Some(pal) = palette {
-                // av1_predict_intra_block's use_palette arm: the colour-index
-                // map fill at this txb's pixel offset (x = blk_col*4,
-                // y = blk_row*4) — no spatial prediction, no neighbour reads.
-                let (x, y) = (blk_col * 4, blk_row * 4);
-                for r in 0..txh {
-                    for c in 0..txw {
-                        let v = pal.colors[pal.map[(r + y) * pal.map_stride + c + x] as usize];
-                        recon[txb_off + r * env.ref_stride + c] = v;
-                        if env.bd == 8 {
-                            walk.pred_u8[r * txw + c] = v as u8;
-                        }
-                    }
-                }
-            } else {
-                let (n_top, n_topright, n_left, n_bottomleft) = intra_avail(
-                    env.sb_size,
-                    bsize,
-                    env.mi_row,
-                    env.mi_col,
-                    env.up_available,
-                    env.left_available,
-                    env.tile_col_end,
-                    env.tile_row_end,
-                    env.partition,
-                    tx_size,
-                    0,
-                    0,
-                    blk_row as i32,
-                    blk_col as i32,
-                    bw as i32,
-                    bh as i32,
-                    env.mi_cols,
-                    env.mi_rows,
-                    env.mode,
-                    env.angle_delta * 3, // ANGLE_STEP
-                    env.use_filter_intra,
-                );
-                // Census plane tag (`aom_dsp::census`, no-op without the feature):
-                // `predict_intra_high` has no `plane` argument and gains none, so the
-                // plane split is annotated where the caller knows it. `plane_total()`
-                // must equal `intra_total_calls()`; the census tool asserts it.
-                aom_dsp::census::note_plane_intra_pred(0, tx_size);
-                if TX_DBG_VERBOSE.get() {
-                    let mut lh = 0u64;
-                    if n_left > 0 {
-                        for r in 0..txh.min(16).min(n_left as usize) {
-                            lh = lh.wrapping_mul(31)
-                                .wrapping_add(recon[txb_off + r * env.ref_stride - 1] as u64);
-                        }
-                    }
-                    let mut ah = 0u64;
-                    if n_top > 0 {
-                        for c in 0..txw.min(16).min(n_top as usize) {
-                            ah = ah.wrapping_mul(31)
-                                .wrapping_add(recon[txb_off - env.ref_stride + c] as u64);
-                        }
-                    }
-                    aom_dsp::trace_out!(
-                        "[pled] mi({},{}) mode={} ad={} tx={} blk({},{}) nt={} ntr={} nl={} nbl={} ft={} lh={:x} ah={:x}",
-                        env.mi_row, env.mi_col, env.mode, env.angle_delta, tx_size,
-                        blk_row, blk_col, n_top, n_topright, n_left, n_bottomleft,
-                        env.filter_type, lh, ah
-                    );
-                }
-                // The C facade writes the prediction into dst — the recon
-                // plane itself. The tight scratch + per-row publish it
-                // replaced was a memset plus `txh` memcpy calls per candidate
-                // per txb (callgrind: the port's largest memcpy caller).
-                //
-                // NOTE: the u8 predictors (`predict_intra_u8`) were tried here
-                // for the bd8 pred_u8 staging and REVERTED — the u8 z1/z2/z3
-                // kernels are the scalar decode-side C twins (no SIMD tier);
-                // only the u16 `*_high` predictors are archmage-dispatched, so
-                // the "lowbd" route ran slower than predicting u16 and
-                // narrowing once. The win is staging `pred_u8` once per txb,
-                // not u8 prediction internals.
-                predict_intra_high_in_place(
-                    recon,
-                    txb_off,
-                    env.ref_stride,
-                    env.mode,
-                    env.angle_delta * 3,
-                    env.use_filter_intra,
-                    env.filter_intra_mode,
-                    env.disable_edge_filter,
-                    env.filter_type,
-                    tx_size,
-                    n_top as usize,
-                    n_topright,
-                    n_left as usize,
-                    n_bottomleft,
-                    env.bd as i32,
-                );
-                // Stage the plane-held prediction to tight u8 ONCE per txb —
-                // the per-candidate px-domain dist and the residual subtract
-                // then read `w*h` u8 instead of strided u16 rows (C's lowbd
-                // `dst` is u8 already).
-                if env.bd == 8 {
-                    let p8 = &mut walk.pred_u8[..txw * txh];
-                    let pred_plane = &recon[txb_off..];
-                    match txw {
-                        4 => downcast_pred_rows::<4>(p8, pred_plane, env.ref_stride, txh),
-                        8 => downcast_pred_rows::<8>(p8, pred_plane, env.ref_stride, txh),
-                        16 => downcast_pred_rows::<16>(p8, pred_plane, env.ref_stride, txh),
-                        32 => downcast_pred_rows::<32>(p8, pred_plane, env.ref_stride, txh),
-                        _ => downcast_pred_rows::<64>(p8, pred_plane, env.ref_stride, txh),
-                    }
-                }
-            }
-
-            // av1_subtract_txb. The prediction is read straight out of the
-            // plane at `ref_stride`; `residual` is fully overwritten by
-            // subtract before any read, so the old `clear()` + `resize(_, 0)`
-            // re-zero was a dead memset per candidate per txb — the len must
-            // still land exactly on `txw*txh` (`xform_quant_into` asserts it).
-            let src_txb_off = env.src_off + (blk_row * env.src_stride + blk_col) * 4;
-            // Grow-only: `resize` truncates on a smaller tx, so alternating
-            // tx sizes refilled the grown tail every bounce. `residual` is
-            // fully overwritten by `highbd_subtract_block` before any read —
-            // keep the Vec at its max and hand down the exact `txw*txh`
-            // slice (`xform_quant_into` asserts the len).
-            if walk.residual.len() < txw * txh {
-                walk.residual.resize(txw * txh, 0);
-            }
-            let residual = &mut walk.residual[..txw * txh];
-            if env.bd == 8 {
-                aom_dsp::dist::subtract_block_u16_u8(
-                    txh,
-                    txw,
-                    residual,
-                    txw,
-                    &env.src[src_txb_off..],
-                    env.src_stride,
-                    &walk.pred_u8[..txw * txh],
-                    txw,
-                );
-            } else {
-                highbd_subtract_block(
-                    txh,
-                    txw,
-                    residual,
-                    txw,
-                    &env.src[src_txb_off..],
-                    env.src_stride,
-                    &recon[txb_off..],
-                    env.ref_stride,
-                );
-            }
-
-            // ml_predict_intra_tx_depth_prune (block_rd_txfm, tx_search.c:
-            // 3089-3097): with the NN enabled for this (largest-depth) walk,
-            // evaluate it on the freshly-subtracted residual. The model's own
-            // gates (:2836-2842): !lossless, the tx covers the whole block
-            // (txsize_to_bsize[tx_size] == bsize — with the TX_8X8-only model
-            // support this reduces to an 8x8 block's single txb), bd 8.
-            // TX_PRUNE_LARGEST aborts this depth's evaluation
-            // (av1_invalid_rd_stats + exit_early); TX_PRUNE_SPLIT is consumed
-            // by the depth loop before the next (smaller) size.
-            if let Some(nn) = nn_prune.as_mut() {
-                if !env.lossless && tx_size == 1 && bsize == 3 && env.bd == 8 {
-                    *nn.outcome = ml_predict_intra_tx_depth_prune(
-                        residual,
-                        txw,
-                        nn.source_variance,
-                        env.qindex,
-                        env.bd,
-                    );
-                    if *nn.outcome == TxPruneType::Largest {
+                    if exit_early {
+                        // C: the next block_rd_txfm call marks incomplete_exit; for
+                        // intra exit_early alone already invalidates.
                         return None;
                     }
-                }
-            }
 
-            // search_tx_type over the neighbour ctx at this txb position.
-            let bctx = crate::BlockContext {
-                plane_bsize: bsize,
-                plane: 0,
-                above: &t_above[blk_col..max_blocks_wide],
-                left: &t_left[blk_row..max_blocks_high],
-            };
-            // The real per-txs_ctx/eob_multi_size table for THIS CANDIDATE
-            // tx_size (env.coeff_costs is shared across every depth the
-            // caller's tx-size search tries; the lookup must happen here,
-            // per candidate, not once at env construction).
-            let coeff_tables = env.coeff_costs.tables(tx_size);
-            // Frame-edge visible extent of THIS txb (get_txb_visible_dimensions):
-            // the block's mb_to_*_edge (set_mi_row_col, av1_common_int.h) clipped
-            // per-txb. Luma plane (ss = 0); interior => full (txw, txh).
-            let bw_mi = MI_SIZE_WIDE_B[bsize] as i32;
-            let bh_mi = MI_SIZE_HIGH_B[bsize] as i32;
-            let mb_to_right_edge = (env.mi_cols - bw_mi - env.mi_col) * 32; // MI_SIZE*8
-            let mb_to_bottom_edge = (env.mi_rows - bh_mi - env.mi_row) * 32;
-            let (vis_cols, vis_rows) = get_txb_visible_dimensions(
-                bw_mi as usize * 4,
-                bh_mi as usize * 4,
-                txw,
-                txh,
-                blk_row,
-                blk_col,
-                mb_to_right_edge,
-                mb_to_bottom_edge,
-                0,
-                0,
-            );
-            let inp = TxTypeSearchInputs {
-                residual,
-                src: env.src,
-                src_off: src_txb_off,
-                src_stride: env.src_stride,
-                // The prediction lives in the recon plane now — C's
-                // `pd->dst.buf + dst_idx` at `dst_stride`.
-                pred: &recon[txb_off..],
-                pred_stride: env.ref_stride,
-                pred_u8: if env.bd == 8 {
-                    Some(&walk.pred_u8[..txw * txh])
-                } else {
-                    None
-                },
-                tx_size,
-                plane: 0,
-                uv_mode: 0,
-                mode: env.mode,
-                use_filter_intra: env.use_filter_intra,
-                filter_intra_mode: env.filter_intra_mode,
-                lossless: env.lossless,
-                reduced_tx_set_used: env.reduced_tx_set_used,
-                bd: env.bd,
-                rows: env.rows,
-                bctx: &bctx,
-                rdmult: env.rdmult,
-                coeff_costs: &coeff_tables,
-                tx_type_costs: env.tx_type_costs,
-                visible_cols: vis_cols,
-                visible_rows: vis_rows,
-                qm_level: env.qm_levels.map(|l| l[0]),
-                predict_skip_zero_blk_rate,
-            };
-            // `block_rd_txfm` (tx_search.c:3104) computes
-            // `args->best_rd - args->current_rd` as a RAW int64_t subtraction
-            // with NO `ref_best_rd == INT64_MAX` special case (unlike e.g.
-            // `av1_txfm_search`'s `rd_thresh` derivation, tx_search.c:3816-3817,
-            // which explicitly guards it). At the true (0,0) frame corner
-            // `ref_best_rd` is genuinely `INT64_MAX` (no reference RD yet) and
-            // `current_rd` can go deeply negative -- a real, already-verified
-            // C behaviour: `block_error`'s lowbd path wraps its per-coefficient
-            // product at 32 bits (matching C's `int`, see aom-dist::block_error),
-            // and a no-neighbour corner prediction (DC fallback, no top/left)
-            // can produce a spatially-uniform residual whose DC coefficient is
-            // far larger than the locally-predicted interior case ever sees,
-            // pushing that wrap into `dist`/`current_rd`. C's compiled binary
-            // (no UBSan/ftrapv in the production build) performs this same
-            // subtraction as a plain two's-complement wraparound, and the
-            // wrapped value is NOT dead: `adaptive_txb_search_level` is 1 at
-            // speed-0 allintra (`TxTypeSearchPolicy::speed0_allintra`), so
-            // `search_tx_type_intra`'s early-termination compare
-            // (`(best_rd - (best_rd >> level)) > ref_best_rd`) reads it. So we
-            // replicate C's exact wraparound with `wrapping_sub` -- NOT a
-            // `saturating_sub`, which would compute a different (non-C) value.
-            // Empirically confirmed reachable (not just theoretical): the pre-fix
-            // `-` panicked "attempt to subtract with overflow" at this exact site
-            // for allintra/4:2:0/qindex=98 at the true (0,0) corner -- see
-            // `pack_tile_roundtrips_true_corner`'s `allintra=true` case.
-            let win = search_tx_type_intra_into(
-                &inp,
-                pol,
-                ref_best_rd.wrapping_sub(current_rd),
-                search,
-            )
-            .expect("search_tx_type always yields a winner");
+                    // av1_predict_intra_block_facade: predict INTO the recon plane.
+                    let txb_off = env.ref_off + (blk_row * env.ref_stride + blk_col) * 4;
+                    if env.bd == 8 && walk.pred_u8.len() < txw * txh {
+                        walk.pred_u8.resize(txw * txh, 0);
+                    }
+                    if let Some(pal) = palette {
+                        // av1_predict_intra_block's use_palette arm: the colour-index
+                        // map fill at this txb's pixel offset (x = blk_col*4,
+                        // y = blk_row*4) — no spatial prediction, no neighbour reads.
+                        let (x, y) = (blk_col * 4, blk_row * 4);
+                        for r in 0..txh {
+                            for c in 0..txw {
+                                let v =
+                                    pal.colors[pal.map[(r + y) * pal.map_stride + c + x] as usize];
+                                recon[txb_off + r * env.ref_stride + c] = v;
+                                if env.bd == 8 {
+                                    walk.pred_u8[r * txw + c] = v as u8;
+                                }
+                            }
+                        }
+                    } else {
+                        let (n_top, n_topright, n_left, n_bottomleft) = intra_avail(
+                            env.sb_size,
+                            bsize,
+                            env.mi_row,
+                            env.mi_col,
+                            env.up_available,
+                            env.left_available,
+                            env.tile_col_end,
+                            env.tile_row_end,
+                            env.partition,
+                            tx_size,
+                            0,
+                            0,
+                            blk_row as i32,
+                            blk_col as i32,
+                            bw as i32,
+                            bh as i32,
+                            env.mi_cols,
+                            env.mi_rows,
+                            env.mode,
+                            env.angle_delta * 3, // ANGLE_STEP
+                            env.use_filter_intra,
+                        );
+                        // Census plane tag (`aom_dsp::census`, no-op without the feature):
+                        // `predict_intra_high` has no `plane` argument and gains none, so the
+                        // plane split is annotated where the caller knows it. `plane_total()`
+                        // must equal `intra_total_calls()`; the census tool asserts it.
+                        aom_dsp::census::note_plane_intra_pred(0, tx_size);
+                        if TX_DBG_VERBOSE.get() {
+                            let mut lh = 0u64;
+                            if n_left > 0 {
+                                for r in 0..txh.min(16).min(n_left as usize) {
+                                    lh = lh.wrapping_mul(31).wrapping_add(
+                                        recon[txb_off + r * env.ref_stride - 1] as u64,
+                                    );
+                                }
+                            }
+                            let mut ah = 0u64;
+                            if n_top > 0 {
+                                for c in 0..txw.min(16).min(n_top as usize) {
+                                    ah = ah
+                                        .wrapping_mul(31)
+                                        .wrapping_add(recon[txb_off - env.ref_stride + c] as u64);
+                                }
+                            }
+                            aom_dsp::trace_out!(
+                                "[pled] mi({},{}) mode={} ad={} tx={} blk({},{}) nt={} ntr={} nl={} nbl={} ft={} lh={:x} ah={:x}",
+                                env.mi_row,
+                                env.mi_col,
+                                env.mode,
+                                env.angle_delta,
+                                tx_size,
+                                blk_row,
+                                blk_col,
+                                n_top,
+                                n_topright,
+                                n_left,
+                                n_bottomleft,
+                                env.filter_type,
+                                lh,
+                                ah
+                            );
+                        }
+                        // The C facade writes the prediction into dst — the recon
+                        // plane itself. The tight scratch + per-row publish it
+                        // replaced was a memset plus `txh` memcpy calls per candidate
+                        // per txb (callgrind: the port's largest memcpy caller).
+                        //
+                        // NOTE: the u8 predictors (`predict_intra_u8`) were tried here
+                        // for the bd8 pred_u8 staging and REVERTED — the u8 z1/z2/z3
+                        // kernels are the scalar decode-side C twins (no SIMD tier);
+                        // only the u16 `*_high` predictors are archmage-dispatched, so
+                        // the "lowbd" route ran slower than predicting u16 and
+                        // narrowing once. The win is staging `pred_u8` once per txb,
+                        // not u8 prediction internals.
+                        predict_intra_high_in_place(
+                            recon,
+                            txb_off,
+                            env.ref_stride,
+                            env.mode,
+                            env.angle_delta * 3,
+                            env.use_filter_intra,
+                            env.filter_intra_mode,
+                            env.disable_edge_filter,
+                            env.filter_type,
+                            tx_size,
+                            n_top as usize,
+                            n_topright,
+                            n_left as usize,
+                            n_bottomleft,
+                            env.bd as i32,
+                        );
+                        // Stage the plane-held prediction to tight u8 ONCE per txb —
+                        // the per-candidate px-domain dist and the residual subtract
+                        // then read `w*h` u8 instead of strided u16 rows (C's lowbd
+                        // `dst` is u8 already).
+                        if env.bd == 8 {
+                            let p8 = &mut walk.pred_u8[..txw * txh];
+                            let pred_plane = &recon[txb_off..];
+                            match txw {
+                                4 => downcast_pred_rows::<4>(p8, pred_plane, env.ref_stride, txh),
+                                8 => downcast_pred_rows::<8>(p8, pred_plane, env.ref_stride, txh),
+                                16 => downcast_pred_rows::<16>(p8, pred_plane, env.ref_stride, txh),
+                                32 => downcast_pred_rows::<32>(p8, pred_plane, env.ref_stride, txh),
+                                _ => downcast_pred_rows::<64>(p8, pred_plane, env.ref_stride, txh),
+                            }
+                        }
+                    }
 
-            // recon_intra: reconstruct the winner on top of the prediction so
-            // the next txb predicts from decoded pixels. C's `recon_intra`
-            // (tx_search.c:930-932) guards this on `best_eob &&
-            // (blk_row + tx_size_high_unit < mi_size_high[plane_bsize] ||
-            //  blk_col + tx_size_wide_unit < mi_size_wide[plane_bsize])` --
-            // i.e. it reconstructs a txb ONLY when it is NOT the last
-            // (bottom-right-most) txb of the block. Nothing chains from the
-            // last txb, so C deliberately leaves the raw PREDICTION there
-            // rather than the reconstruction. This is not cosmetic: the
-            // ALLINTRA `intra_rd_variance_factor` reads `xd->plane[0].dst.buf`
-            // right after this tx-size search, and for a DC-predicted (flat)
-            // block that leftover determines whether the block's recon
-            // variance reads as ~0 (flat prediction -> factor up to 3.0) or as
-            // the high-variance reconstruction (factor 1.0). Reconstructing the
-            // last txb here made the factor 1.0 where C's is 3.0, letting the
-            // search accept small screen-content blocks (e.g. an 8x4 DC leaf of
-            // a HORZ split) that C's inflated rd rejects -- the (2,12,BLOCK_8X8)
-            // real=NONE / ours=HORZ AB-probe divergence. Interior-only walk:
-            // `max_blocks_{high,wide}` are the unclipped `mi_size_{high,wide}
-            // [plane_bsize]` this function already uses for the loop bounds.
-            let not_last_txb =
-                blk_row + txh_unit < max_blocks_high || blk_col + txw_unit < max_blocks_wide;
-            if win.best_eob > 0 && not_last_txb {
-                // KB-PERF-51: reconstruct IN PLACE in the recon plane.
-                //
-                // `recon[txb_off..]` ALREADY holds exactly this txb's
-                // prediction, at `env.ref_stride` — written a few lines above,
-                // which is C's own "the facade writes the prediction into dst".
-                // `av1_inverse_transform_add` takes a destination STRIDE, and C
-                // reconstructs straight into `pd->dst.buf` at `dst_stride` for
-                // precisely this reason. So the contiguous `tight` round trip —
-                // one whole-block copy in, one strided row copy back out — was
-                // pure overhead, and it was the single largest `__memmove`
-                // caller in the shipping-preset profile.
-                //
-                // Safe because NOTHING writes `recon` between the two points:
-                // inside this loop body `recon` is touched only by the
-                // prediction store above and by this call, and
-                // `search_tx_type_intra_into` does not take it at all.
-                aom_dsp::transform::inv_txfm2d::av1_inverse_transform_add_into(
-                    &search.best_dqcoeff,
-                    &mut recon[txb_off..],
-                    env.ref_stride,
-                    win.best_tx_type,
-                    tx_size,
-                    i32::from(env.bd),
-                    win.best_eob as usize,
-                    env.lossless,
-                    &mut search.inv,
-                );
-            }
+                    // av1_subtract_txb. The prediction is read straight out of the
+                    // plane at `ref_stride`; `residual` is fully overwritten by
+                    // subtract before any read, so the old `clear()` + `resize(_, 0)`
+                    // re-zero was a dead memset per candidate per txb — the len must
+                    // still land exactly on `txw*txh` (`xform_quant_into` asserts it).
+                    let src_txb_off = env.src_off + (blk_row * env.src_stride + blk_col) * 4;
+                    // Grow-only: `resize` truncates on a smaller tx, so alternating
+                    // tx sizes refilled the grown tail every bounce. `residual` is
+                    // fully overwritten by `highbd_subtract_block` before any read —
+                    // keep the Vec at its max and hand down the exact `txw*txh`
+                    // slice (`xform_quant_into` asserts the len).
+                    if walk.residual.len() < txw * txh {
+                        walk.residual.resize(txw * txh, 0);
+                    }
+                    let residual = &mut walk.residual[..txw * txh];
+                    if env.bd == 8 {
+                        aom_dsp::dist::subtract_block_u16_u8(
+                            txh,
+                            txw,
+                            residual,
+                            txw,
+                            &env.src[src_txb_off..],
+                            env.src_stride,
+                            &walk.pred_u8[..txw * txh],
+                            txw,
+                        );
+                    } else {
+                        highbd_subtract_block(
+                            txh,
+                            txw,
+                            residual,
+                            txw,
+                            &env.src[src_txb_off..],
+                            env.src_stride,
+                            &recon[txb_off..],
+                            env.ref_stride,
+                        );
+                    }
 
-            winners.push(TxbWinner {
-                tx_type: win.best_tx_type,
-                eob: win.best_eob,
-                txb_ctx: win.best_txb_ctx,
-            });
+                    // ml_predict_intra_tx_depth_prune (block_rd_txfm, tx_search.c:
+                    // 3089-3097): with the NN enabled for this (largest-depth) walk,
+                    // evaluate it on the freshly-subtracted residual. The model's own
+                    // gates (:2836-2842): !lossless, the tx covers the whole block
+                    // (txsize_to_bsize[tx_size] == bsize — with the TX_8X8-only model
+                    // support this reduces to an 8x8 block's single txb), bd 8.
+                    // TX_PRUNE_LARGEST aborts this depth's evaluation
+                    // (av1_invalid_rd_stats + exit_early); TX_PRUNE_SPLIT is consumed
+                    // by the depth loop before the next (smaller) size.
+                    if let Some(nn) = nn_prune.as_mut() {
+                        if !env.lossless && tx_size == 1 && bsize == 3 && env.bd == 8 {
+                            *nn.outcome = ml_predict_intra_tx_depth_prune(
+                                residual,
+                                txw,
+                                nn.source_variance,
+                                env.qindex,
+                                env.bd,
+                            );
+                            if *nn.outcome == TxPruneType::Largest {
+                                return None;
+                            }
+                        }
+                    }
 
-            // av1_set_txb_context (interior: stamp the winner's entropy ctx).
-            for a in t_above[blk_col..blk_col + txw_unit].iter_mut() {
-                *a = win.best_txb_ctx as i8;
-            }
-            for l in t_left[blk_row..blk_row + txh_unit].iter_mut() {
-                *l = win.best_txb_ctx as i8;
-            }
+                    // search_tx_type over the neighbour ctx at this txb position.
+                    let bctx = crate::BlockContext {
+                        plane_bsize: bsize,
+                        plane: 0,
+                        above: &t_above[blk_col..max_blocks_wide],
+                        left: &t_left[blk_row..max_blocks_high],
+                    };
+                    // The real per-txs_ctx/eob_multi_size table for THIS CANDIDATE
+                    // tx_size (env.coeff_costs is shared across every depth the
+                    // caller's tx-size search tries; the lookup must happen here,
+                    // per candidate, not once at env construction).
+                    let coeff_tables = env.coeff_costs.tables(tx_size);
+                    // Frame-edge visible extent of THIS txb (get_txb_visible_dimensions):
+                    // the block's mb_to_*_edge (set_mi_row_col, av1_common_int.h) clipped
+                    // per-txb. Luma plane (ss = 0); interior => full (txw, txh).
+                    let bw_mi = MI_SIZE_WIDE_B[bsize] as i32;
+                    let bh_mi = MI_SIZE_HIGH_B[bsize] as i32;
+                    let mb_to_right_edge = (env.mi_cols - bw_mi - env.mi_col) * 32; // MI_SIZE*8
+                    let mb_to_bottom_edge = (env.mi_rows - bh_mi - env.mi_row) * 32;
+                    let (mut vis_cols, mut vis_rows) = get_txb_visible_dimensions(
+                        bw_mi as usize * 4,
+                        bh_mi as usize * 4,
+                        txw,
+                        txh,
+                        blk_row,
+                        blk_col,
+                        mb_to_right_edge,
+                        mb_to_bottom_edge,
+                        0,
+                        0,
+                    );
+                    if let Some(edge) = env.frame_edge {
+                        (vis_cols, vis_rows) = edge.visible(
+                            (0, 0),
+                            (bw_mi as usize * 4, bh_mi as usize * 4),
+                            (blk_col, blk_row),
+                            (txw, txh),
+                        );
+                    }
+                    let inp = TxTypeSearchInputs {
+                        residual,
+                        src: env.src,
+                        src_off: src_txb_off,
+                        src_stride: env.src_stride,
+                        // The prediction lives in the recon plane now — C's
+                        // `pd->dst.buf + dst_idx` at `dst_stride`.
+                        pred: &recon[txb_off..],
+                        pred_stride: env.ref_stride,
+                        pred_u8: if env.bd == 8 {
+                            Some(&walk.pred_u8[..txw * txh])
+                        } else {
+                            None
+                        },
+                        tx_size,
+                        plane: 0,
+                        uv_mode: 0,
+                        mode: env.mode,
+                        use_filter_intra: env.use_filter_intra,
+                        filter_intra_mode: env.filter_intra_mode,
+                        lossless: env.lossless,
+                        reduced_tx_set_used: env.reduced_tx_set_used,
+                        bd: env.bd,
+                        rows: env.rows,
+                        bctx: &bctx,
+                        rdmult: env.rdmult,
+                        coeff_costs: &coeff_tables,
+                        tx_type_costs: env.tx_type_costs,
+                        visible_cols: vis_cols,
+                        visible_rows: vis_rows,
+                        qm_level: env.qm_levels.map(|l| l[0]),
+                        predict_skip_zero_blk_rate,
+                    };
+                    // `block_rd_txfm` (tx_search.c:3104) computes
+                    // `args->best_rd - args->current_rd` as a RAW int64_t subtraction
+                    // with NO `ref_best_rd == INT64_MAX` special case (unlike e.g.
+                    // `av1_txfm_search`'s `rd_thresh` derivation, tx_search.c:3816-3817,
+                    // which explicitly guards it). At the true (0,0) frame corner
+                    // `ref_best_rd` is genuinely `INT64_MAX` (no reference RD yet) and
+                    // `current_rd` can go deeply negative -- a real, already-verified
+                    // C behaviour: `block_error`'s lowbd path wraps its per-coefficient
+                    // product at 32 bits (matching C's `int`, see aom-dist::block_error),
+                    // and a no-neighbour corner prediction (DC fallback, no top/left)
+                    // can produce a spatially-uniform residual whose DC coefficient is
+                    // far larger than the locally-predicted interior case ever sees,
+                    // pushing that wrap into `dist`/`current_rd`. C's compiled binary
+                    // (no UBSan/ftrapv in the production build) performs this same
+                    // subtraction as a plain two's-complement wraparound, and the
+                    // wrapped value is NOT dead: `adaptive_txb_search_level` is 1 at
+                    // speed-0 allintra (`TxTypeSearchPolicy::speed0_allintra`), so
+                    // `search_tx_type_intra`'s early-termination compare
+                    // (`(best_rd - (best_rd >> level)) > ref_best_rd`) reads it. So we
+                    // replicate C's exact wraparound with `wrapping_sub` -- NOT a
+                    // `saturating_sub`, which would compute a different (non-C) value.
+                    // Empirically confirmed reachable (not just theoretical): the pre-fix
+                    // `-` panicked "attempt to subtract with overflow" at this exact site
+                    // for allintra/4:2:0/qindex=98 at the true (0,0) corner -- see
+                    // `pack_tile_roundtrips_true_corner`'s `allintra=true` case.
+                    let win = search_tx_type_intra_with_padding(
+                        &inp,
+                        pol,
+                        ref_best_rd.wrapping_sub(current_rd),
+                        env.frame_edge.is_some(),
+                        env.frame_tx_type_probs
+                            .map(|(update, probs)| (update, &probs[tx_size])),
+                        search,
+                    )
+                    .expect("search_tx_type always yields a winner");
 
-            // Intra rd accumulation: signalled non-skip.
-            let this = RdStats {
-                rate: win.rate,
-                dist: win.dist,
-                sse: win.sse,
-                skip_txfm: false,
-            };
-            stats.merge(&this);
-            let rd = rdcost(env.rdmult, win.rate, win.dist);
-            current_rd += rd;
-            if current_rd > ref_best_rd {
-                exit_early = true;
-            }
+                    // recon_intra: reconstruct the winner on top of the prediction so
+                    // the next txb predicts from decoded pixels. C's `recon_intra`
+                    // (tx_search.c:930-932) guards this on `best_eob &&
+                    // (blk_row + tx_size_high_unit < mi_size_high[plane_bsize] ||
+                    //  blk_col + tx_size_wide_unit < mi_size_wide[plane_bsize])` --
+                    // i.e. it reconstructs a txb ONLY when it is NOT the last
+                    // (bottom-right-most) txb of the block. Nothing chains from the
+                    // last txb, so C deliberately leaves the raw PREDICTION there
+                    // rather than the reconstruction. This is not cosmetic: the
+                    // ALLINTRA `intra_rd_variance_factor` reads `xd->plane[0].dst.buf`
+                    // right after this tx-size search, and for a DC-predicted (flat)
+                    // block that leftover determines whether the block's recon
+                    // variance reads as ~0 (flat prediction -> factor up to 3.0) or as
+                    // the high-variance reconstruction (factor 1.0). Reconstructing the
+                    // last txb here made the factor 1.0 where C's is 3.0, letting the
+                    // search accept small screen-content blocks (e.g. an 8x4 DC leaf of
+                    // a HORZ split) that C's inflated rd rejects -- the (2,12,BLOCK_8X8)
+                    // real=NONE / ours=HORZ AB-probe divergence. Interior-only walk:
+                    // `max_blocks_{high,wide}` are the unclipped `mi_size_{high,wide}
+                    // [plane_bsize]` this function already uses for the loop bounds.
+                    let not_last_txb = blk_row + txh_unit < max_blocks_high
+                        || blk_col + txw_unit < max_blocks_wide;
+                    if win.best_eob > 0 && not_last_txb {
+                        // KB-PERF-51: reconstruct IN PLACE in the recon plane.
+                        //
+                        // `recon[txb_off..]` ALREADY holds exactly this txb's
+                        // prediction, at `env.ref_stride` — written a few lines above,
+                        // which is C's own "the facade writes the prediction into dst".
+                        // `av1_inverse_transform_add` takes a destination STRIDE, and C
+                        // reconstructs straight into `pd->dst.buf` at `dst_stride` for
+                        // precisely this reason. So the contiguous `tight` round trip —
+                        // one whole-block copy in, one strided row copy back out — was
+                        // pure overhead, and it was the single largest `__memmove`
+                        // caller in the shipping-preset profile.
+                        //
+                        // Safe because NOTHING writes `recon` between the two points:
+                        // inside this loop body `recon` is touched only by the
+                        // prediction store above and by this call, and
+                        // `search_tx_type_intra_into` does not take it at all.
+                        aom_dsp::transform::inv_txfm2d::av1_inverse_transform_add_into(
+                            &search.best_dqcoeff,
+                            &mut recon[txb_off..],
+                            env.ref_stride,
+                            win.best_tx_type,
+                            tx_size,
+                            i32::from(env.bd),
+                            win.best_eob as usize,
+                            env.lossless,
+                            &mut search.inv,
+                        );
+                    }
 
-            blk_col += txw_unit;
+                    winners.push(TxbWinner {
+                        tx_type: win.best_tx_type,
+                        eob: win.best_eob,
+                        txb_ctx: win.best_txb_ctx,
+                    });
+
+                    // av1_set_txb_context (interior: stamp the winner's entropy ctx).
+                    for a in t_above[blk_col..blk_col + txw_unit].iter_mut() {
+                        *a = win.best_txb_ctx as i8;
+                    }
+                    for l in t_left[blk_row..blk_row + txh_unit].iter_mut() {
+                        *l = win.best_txb_ctx as i8;
+                    }
+
+                    // Intra rd accumulation: signalled non-skip.
+                    let this = RdStats {
+                        rate: win.rate,
+                        dist: win.dist,
+                        sse: win.sse,
+                        skip_txfm: false,
+                    };
+                    stats.merge(&this);
+                    let rd = rdcost(env.rdmult, win.rate, win.dist);
+                    current_rd += rd;
+                    if current_rd > ref_best_rd {
+                        exit_early = true;
+                    }
+
+                    blk_col += txw_unit;
                 }
                 blk_row += txh_unit;
             }
@@ -3471,11 +3619,23 @@ pub fn choose_tx_size_type_from_rd_intra(
                 .unwrap_or((-1, -1));
             aom_dsp::trace_out!(
                 "[tx] mi({},{}) bs{} part{} mode={} fi={} fi_mode={} ad={} pal={} tx={} depth={} rd={} thresh={} ref={} bo={} rate={} dist={}",
-                env.mi_row, env.mi_col, env.bsize, env.partition, env.mode,
-                env.use_filter_intra, env.filter_intra_mode, env.angle_delta,
-                palette.is_some(), tx_size, depth,
-                this_rd, rd_thresh, ref_best_rd, pol.use_rd_based_breakout_for_intra_tx_search,
-                rt, dt
+                env.mi_row,
+                env.mi_col,
+                env.bsize,
+                env.partition,
+                env.mode,
+                env.use_filter_intra,
+                env.filter_intra_mode,
+                env.angle_delta,
+                palette.is_some(),
+                tx_size,
+                depth,
+                this_rd,
+                rd_thresh,
+                ref_best_rd,
+                pol.use_rd_based_breakout_for_intra_tx_search,
+                rt,
+                dt
             );
         }
         if this_rd < best_rd {
@@ -3578,13 +3738,7 @@ pub fn pick_uniform_tx_size_type_yrd_intra(
 /// `use_hadamard = 1`: 8-bit buffers use the lowbd `aom_hadamard_NxN` kernels
 /// for every size; highbd buffers (`bd > 8`) use lowbd `aom_hadamard_4x4` at
 /// TX_4X4 (its output fits 15 bits) and `aom_highbd_hadamard_NxN` above.
-fn wht_satd(
-    residual: &[i16],
-    stride: usize,
-    tx_size: usize,
-    bd: u8,
-    buf: &mut Vec<i32>,
-) -> i32 {
+fn wht_satd(residual: &[i16], stride: usize, tx_size: usize, bd: u8, buf: &mut Vec<i32>) -> i32 {
     use aom_dsp::dist::hadamard::{
         hadamard_4x4, hadamard_8x8_into, hadamard_16x16_into, hadamard_32x32_into,
         highbd_hadamard_8x8_into, highbd_hadamard_16x16_into, highbd_hadamard_32x32_into, satd,
@@ -3767,15 +3921,44 @@ pub fn intra_model_rd_y(
                 env.ref_stride,
             );
 
-            let tile_satd =
-                wht_satd(&walk.residual[..txw * txh], txw, tx_size, env.bd, &mut walk.satd);
+            if let Some(edge) = env.frame_edge {
+                let (visible_cols, visible_rows) =
+                    edge.visible((0, 0), (bw, bh), (blk_col, blk_row), (txw, txh));
+                if visible_cols < txw || visible_rows < txh {
+                    crate::border_pad::fill_residue_outside_frame(
+                        &mut walk.residual[..txw * txh],
+                        txw,
+                        txw,
+                        txh,
+                        visible_cols,
+                        visible_rows,
+                        0, // DCT_DCT
+                    );
+                }
+            }
+            let tile_satd = wht_satd(
+                &walk.residual[..txw * txh],
+                txw,
+                tx_size,
+                env.bd,
+                &mut walk.satd,
+            );
             if crate::tx_search::tx_dbg_target()
                 .is_some_and(|(r, c)| r == env.mi_row && c == env.mi_col)
             {
                 aom_dsp::trace_out!(
                     "[ptile] mi({},{}) mode={} ad={} tile({},{}) n=({},{},{},{}) satd={}",
-                    env.mi_row, env.mi_col, env.mode, env.angle_delta,
-                    blk_row, blk_col, n_top, n_topright, n_left, n_bottomleft, tile_satd
+                    env.mi_row,
+                    env.mi_col,
+                    env.mode,
+                    env.angle_delta,
+                    blk_row,
+                    blk_col,
+                    n_top,
+                    n_topright,
+                    n_left,
+                    n_bottomleft,
+                    tile_satd
                 );
             }
             satd_cost += i64::from(tile_satd);
@@ -4113,7 +4296,10 @@ mod kb26_frame_level_sf_tests {
         }
         // Reach assertion (playbook §2): the sweep must actually cover BOTH
         // directions, not just the inert one.
-        assert_eq!(checked_zero, 12, "sub-480p (10 speeds) + >=480p speeds 0..1");
+        assert_eq!(
+            checked_zero, 12,
+            "sub-480p (10 speeds) + >=480p speeds 0..1"
+        );
         assert_eq!(checked_nonzero, 8, ">=480p speeds 2..9");
     }
 

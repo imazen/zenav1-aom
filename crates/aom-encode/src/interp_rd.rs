@@ -40,11 +40,7 @@
 //! (rd.c:1064) is a REAL EXPORTED C function — differential-locked in
 //! `crates/aom-encode/tests/curvfit_diff.rs`.
 //!
-//! ## Scope
-//!
-//! Zero-MV (full-pel identity) candidates only — the ONLY regime the inter RD
-//! arm codes today. A subpel-MV rung must evaluate real per-filter predictions
-//! (`interp_model_rd_eval` per filter) instead of reusing one model.
+//! Fractional motion evaluates a separate prediction for each filter.
 
 use crate::curvfit_tables::{BSIZE_CURVFIT_MODEL_CAT, INTERP_DGRID_CURV, INTERP_RGRID_CURV};
 use aom_dsp::entropy::default_cdfs::DEFAULT_SWITCHABLE_INTERP;
@@ -67,12 +63,43 @@ pub struct SwitchableInterpCosts(pub [[i32; 3]; 16]);
 
 impl SwitchableInterpCosts {
     pub fn from_default_cdfs() -> Self {
+        Self::from_cdfs(&DEFAULT_SWITCHABLE_INTERP)
+    }
+
+    pub(crate) fn from_cdfs(cdfs: &[[u16; 4]; 16]) -> Self {
         let mut out = [[0i32; 3]; 16];
-        for (row, cdf) in out.iter_mut().zip(DEFAULT_SWITCHABLE_INTERP.iter()) {
+        for (row, cdf) in out.iter_mut().zip(cdfs) {
             cost_tokens_from_cdf(row, cdf, None);
         }
         SwitchableInterpCosts(out)
     }
+}
+
+/// Direction-0 context for the current non-dual predictor.
+pub(crate) fn interp_context(
+    above: Option<&crate::intrabc_search::DvCell>,
+    left: Option<&crate::intrabc_search::DvCell>,
+    reference: i32,
+    compound: bool,
+) -> usize {
+    let neighbor = |d: Option<&crate::intrabc_search::DvCell>| {
+        d.filter(|d| d.use_intrabc || d.ref_frame0 > 0).map(|d| {
+            let filter = usize::from(d.interp_filter);
+            (
+                i32::from(d.ref_frame0),
+                i32::from(d.ref_frame1),
+                filter,
+                filter,
+            )
+        })
+    };
+    aom_dsp::entropy::partition::get_pred_context_switchable_interp(
+        0,
+        reference,
+        compound,
+        neighbor(above),
+        neighbor(left),
+    ) as usize
 }
 
 /// `interp_cubic` (rd.c:945) — Catmull-Rom cubic over 4 consecutive grid
@@ -163,10 +190,24 @@ pub fn pick_interp_filter_zero_mv(
     model_rate: i32,
     model_dist: i64,
 ) -> (usize, i32) {
+    pick_interp_filter(costs, ctx, use_more_sharp_interp, rdmult, |_| {
+        (model_rate, model_dist)
+    })
+}
+
+/// Non-dual interpolation filter search with a model for each prediction.
+pub(crate) fn pick_interp_filter(
+    costs: &SwitchableInterpCosts,
+    ctx: usize,
+    use_more_sharp_interp: bool,
+    rdmult: i32,
+    mut model: impl FnMut(usize) -> (i32, i64),
+) -> (usize, i32) {
     let rs_of = |f: usize| SWITCHABLE_INTERP_RATE_FACTOR * costs.0[ctx][f];
     let mut best_filter = EIGHTTAP_REGULAR;
     let mut best_rs = rs_of(EIGHTTAP_REGULAR);
     // The REGULAR baseline (av1_interpolation_filter_search preamble).
+    let (model_rate, model_dist) = model(EIGHTTAP_REGULAR);
     let mut best_rd = crate::rd::rdcost(rdmult, best_rs + model_rate, model_dist);
 
     for f in [EIGHTTAP_SMOOTH, MULTITAP_SHARP] {
@@ -181,7 +222,7 @@ pub fn pick_interp_filter_zero_mv(
         if min_rd * mul / 100 > best_rd {
             continue;
         }
-        // skip_pred == default flags ⇒ the model stats are REUSED verbatim.
+        let (model_rate, model_dist) = model(f);
         let tmp_rd = crate::rd::rdcost(rdmult, tmp_rs + model_rate, model_dist);
         if tmp_rd * mul / 100 < best_rd {
             best_rd = tmp_rd;

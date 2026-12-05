@@ -162,6 +162,8 @@ fn gen_winner(rng: &mut Rng, bsize: usize, reduced: bool) -> LeafWinner {
         uv_edge_filter_type: 0,
         tx_type_map: map,
         skip_txfm: false,
+        skip_mode_second_mv: None,
+        skippable: false,
         use_intrabc: false,
         inter_tx_size: [0; 16],
         dv_row: 0,
@@ -177,7 +179,10 @@ fn gen_winner(rng: &mut Rng, bsize: usize, reduced: bool) -> LeafWinner {
         mv_row: 0,
         mv_col: 0,
         inter_mode_context: 0,
+        motion: None,
         interp_filter: 0,
+        sub8x8_chroma_motion: None,
+        motion_mode: Default::default(),
         // Synthetic fixture: this file drives encode_b_intra_dry/pack_leaf
         // directly from a hand-rolled winner, never through
         // leaf_pick_sb_modes's real AB-reuse-relevant path -- a placeholder
@@ -400,6 +405,7 @@ fn encode_sb_dry_run_matches_c_walk() {
 
         let env = SbEncodeEnv {
             ref_frame: None,
+            do_border_pad: false,
             sb_size: 12,
             mi_rows: 512,
             mi_cols: 512,

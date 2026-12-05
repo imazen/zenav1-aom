@@ -270,6 +270,7 @@ fn encode_intra_block_plane_uv_matches_c_walk() {
             let luma_mode = (rng.next() % 13) as usize;
 
             let env = UvRdEnv {
+                frame_edge: None,
                 sb_size: 12,
                 bsize,
                 mi_row,

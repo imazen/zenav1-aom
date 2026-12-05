@@ -405,6 +405,15 @@ impl IntraSbyGates {
     /// odd-delta RD prune (dynamic; see
     /// [`prune_luma_odd_delta_angles_using_rd_cost`]).
     pub fn visits(&self, mode: usize, luma_delta_angle: i32, bsize: usize) -> bool {
+        self.visits_before_hog(mode, luma_delta_angle, bsize) && !self.pruned_by_hog(mode)
+    }
+
+    fn pruned_by_hog(&self, mode: usize) -> bool {
+        aom_dsp::entropy::partition::is_directional_mode(mode as i32)
+            && self.directional_mode_skip_mask[mode]
+    }
+
+    fn visits_before_hog(&self, mode: usize, luma_delta_angle: i32, bsize: usize) -> bool {
         use aom_dsp::entropy::partition::{is_directional_mode, use_angle_delta};
         let is_directional = is_directional_mode(mode as i32);
         if is_diagonal_mode(mode) && !self.enable_diagonal_intra {
@@ -432,9 +441,6 @@ impl IntraSbyGates {
             if mode != cached_mode {
                 return false;
             }
-        }
-        if is_directional && self.directional_mode_skip_mask[mode] {
-            return false;
         }
         if is_directional
             && !(use_angle_delta(bsize) && self.enable_angle_delta)
@@ -874,8 +880,7 @@ pub fn apply_variance_factor(rd: i64, factor: f64) -> i64 {
 
 use crate::mode_costs::{block_signals_txsize, tx_size_cost};
 use crate::tx_search::{
-    TxTypeSearchPolicy, TxfmYrdEnv, intra_model_rd_y,
-    pick_uniform_tx_size_type_yrd_intra,
+    TxTypeSearchPolicy, TxfmYrdEnv, intra_model_rd_y, pick_uniform_tx_size_type_yrd_intra,
 };
 
 /// The configuration/state inputs of [`rd_pick_intra_sby_mode_y`] beyond the
@@ -1141,7 +1146,7 @@ thread_local! {
     /// Byte-inert by construction: every buffer is refilled with `clear()` +
     /// `resize(_, 0)` before use, so a carried-over allocation holds exactly
     /// what a fresh one would.
-    static TXS_POOL_Y: core::cell::RefCell<crate::tx_search::IntraTxScratch> =
+    pub(crate) static TXS_POOL_Y: core::cell::RefCell<crate::tx_search::IntraTxScratch> =
         core::cell::RefCell::new(crate::tx_search::IntraTxScratch::default());
 }
 
@@ -1184,12 +1189,28 @@ pub fn rd_pick_intra_sby_mode_y(
     var_cache: &mut [Block4x4VarInfo],
     best_rd_in: i64,
 ) -> IntraSbyOutcome {
+    rd_pick_intra_sby_mode_y_with_ref_cost(env, recon, cfg, var_cache, best_rd_in, None)
+}
+
+pub(crate) fn rd_pick_intra_sby_mode_y_with_ref_cost(
+    env: &mut TxfmYrdEnv,
+    recon: &mut [u16],
+    cfg: &IntraSbySearchCfg,
+    var_cache: &mut [Block4x4VarInfo],
+    best_rd_in: i64,
+    inter_intra: Option<(i32, Option<i32>)>,
+) -> IntraSbyOutcome {
     let bsize = env.bsize;
     env.use_filter_intra = false;
     env.filter_intra_mode = 0;
 
     let (above_ctx, left_ctx) = get_y_mode_ctx(cfg.above_mode, cfg.left_mode);
-    let bmode_costs = &cfg.mode_costs.y_mode_costs[above_ctx][left_ctx];
+    let bmode_costs = if let Some((ref_cost, _)) = inter_intra {
+        let size_group = crate::mode_costs::SIZE_GROUP_LOOKUP[bsize];
+        cfg.mode_costs.mbmode_cost[size_group].map(|cost| cost + ref_cost)
+    } else {
+        cfg.mode_costs.y_mode_costs[above_ctx][left_ctx]
+    };
 
     // Per-pass eval params (set_mode_eval_params, rdopt_utils.h:546): the
     // candidate loop + filter-intra search run under MODE_EVAL when the
@@ -1200,10 +1221,9 @@ pub fn rd_pick_intra_sby_mode_y(
     let select_default = env.tx_mode_is_select;
     let (pass_pol, pass_method) = match cfg.winner_mode {
         Some(wm) => (wm.mode_eval_pol, wm.mode_eval_tx_size_method),
-        // `--enable-tx-size-search=0` forces tx_size_search_level 3 →
-        // USE_LARGESTALL even on the single-pass (speed 0..=3) arm
-        // (speed_features.c:2726; tx_size_search_methods row 3).
-        None if !cfg.pol.enable_tx_size_search => {
+        None if inter_intra.is_some_and(|(_, speed)| speed.is_none_or(|speed| speed > 2))
+            || !cfg.pol.enable_tx_size_search =>
+        {
             (cfg.pol, crate::tx_search::USE_LARGESTALL)
         }
         None => (cfg.pol, crate::tx_search::USE_FULL_RD),
@@ -1221,6 +1241,8 @@ pub fn rd_pick_intra_sby_mode_y(
     let mut best_model_rd = i64::MAX;
     let mut top_intra_model_rd = [i64::MAX; TOP_INTRA_MODEL_COUNT];
     let mut intra_modes_rd_cost = [[i64::MAX; SIZE_OF_ANGLE_DELTA_RD_COST_ARRAY]; INTRA_MODES];
+    let good_inter = inter_intra.is_some_and(|(_, speed)| speed.is_some());
+    let [no_skip, skip] = env.skip_costs[env.skip_ctx];
 
     // The model tx size: AOMMIN(TX_32X32, max_txsize_lookup[bsize]).
     let model_tx_size = MAX_TXSIZE_LOOKUP[bsize].min(3);
@@ -1234,7 +1256,15 @@ pub fn rd_pick_intra_sby_mode_y(
         // filter-intra tail. Mirror by setting env first.
         env.mode = mode;
         env.angle_delta = luma_delta_angle;
-        if !cfg.gates.visits(mode, luma_delta_angle, bsize) {
+        if !cfg.gates.visits_before_hog(mode, luma_delta_angle, bsize) {
+            continue;
+        }
+        // av1_handle_intra_y_mode stops the inter-frame loop when the
+        // known syntax alone exceeds the block budget, before applying HOG.
+        if good_inter && rd::rdcost(env.rdmult, bmode_costs[mode] + no_skip, 0) > best_rd_in {
+            break;
+        }
+        if cfg.gates.pruned_by_hog(mode) {
             continue;
         }
         if prune_luma_odd_delta_angles_using_rd_cost(
@@ -1254,7 +1284,12 @@ pub fn rd_pick_intra_sby_mode_y(
         {
             aom_dsp::trace_out!(
                 "[pmrd] mi({},{}) bs{} part{} mode={} ad={} model_rd={}",
-                env.mi_row, env.mi_col, bsize, env.partition, mode, luma_delta_angle,
+                env.mi_row,
+                env.mi_col,
+                bsize,
+                env.partition,
+                mode,
+                luma_delta_angle,
                 this_model_rd
             );
         }
@@ -1279,18 +1314,77 @@ pub fn rd_pick_intra_sby_mode_y(
         // The real prediction + tx search (the model prediction above was
         // only an estimate; av1_pick_uniform_tx_size_type_yrd redoes it
         // through the full txfm pipeline).
-        let Some(choice) = pick_uniform_tx_size_type_yrd_intra(
-            env,
-            recon,
-            best_rd,
-            pass_pol,
-            cfg.source_variance,
-            cfg.enable_tx64,
-            cfg.enable_rect_tx,
-            pass_method,
-            None,
-            &mut txs,
-        ) else {
+        let mut pick_transform = |env: &TxfmYrdEnv, bound| {
+            pick_uniform_tx_size_type_yrd_intra(
+                env,
+                recon,
+                bound,
+                pass_pol,
+                cfg.source_variance,
+                cfg.enable_tx64,
+                cfg.enable_rect_tx,
+                pass_method,
+                None,
+                &mut txs,
+            )
+        };
+        let mode_rate = |filter_intra: Option<usize>| {
+            intra_mode_info_cost_y(
+                cfg.mode_costs,
+                bmode_costs[mode],
+                mode,
+                bsize,
+                luma_delta_angle,
+                filter_intra.is_some(),
+                filter_intra.unwrap_or_default(),
+                false,
+                cfg.try_palette,
+                cfg.palette_bsize_ctx,
+                cfg.palette_mode_ctx,
+                cfg.enable_filter_intra,
+                cfg.allow_intrabc,
+                false,
+                0,
+            )
+        };
+        let mut choice = pick_transform(env, best_rd);
+        let mut filter_intra = None;
+        if let Some((_, speed)) = inter_intra
+            && mode == 0
+            && filter_intra_allowed_bsize(cfg.enable_filter_intra, bsize)
+        {
+            // handle_filter_intra_mode evaluates all filters alongside DC in
+            // the inter-frame luma loop. Its RD bound stays fixed.
+            let mut dc_rd = choice.as_ref().map_or(i64::MAX, |dc| {
+                rd::rdcost(env.rdmult, dc.stats.rate + mode_rate(None), dc.stats.dist)
+            });
+            if (choice.is_some() && dc_rd / 2 <= best_rd_in)
+                || (choice.is_none() && speed.is_none_or(|speed| speed < 2))
+            {
+                env.use_filter_intra = true;
+                for fi_mode in 0..FILTER_INTRA_MODES {
+                    env.filter_intra_mode = fi_mode;
+                    let Some(candidate) = pick_transform(env, best_rd_in) else {
+                        continue;
+                    };
+                    let rd = rd::rdcost(
+                        env.rdmult,
+                        candidate.stats.rate + mode_rate(Some(fi_mode)),
+                        candidate.stats.dist,
+                    );
+                    if rd / 2 > best_rd_in {
+                        break;
+                    }
+                    if rd < dc_rd {
+                        dc_rd = rd;
+                        choice = Some(candidate);
+                        filter_intra = Some(fi_mode);
+                    }
+                }
+                env.use_filter_intra = false;
+            }
+        }
+        let Some(choice) = choice else {
             continue; // this_rate_tokenonly == INT_MAX
         };
 
@@ -1306,26 +1400,21 @@ pub fn rd_pick_intra_sby_mode_y(
                 env.tx_size_ctx,
             );
         }
-        let this_rate = choice.stats.rate
-            + intra_mode_info_cost_y(
-                cfg.mode_costs,
-                bmode_costs[mode],
-                mode,
-                bsize,
-                luma_delta_angle,
-                false,
-                0,
-                false, // use_intrabc
-                cfg.try_palette,
-                cfg.palette_bsize_ctx,
-                cfg.palette_mode_ctx,
-                cfg.enable_filter_intra,
-                cfg.allow_intrabc,
-                false,
-                0,
-            );
+        let syntax_rate = mode_rate(filter_intra);
+        let this_rate = choice.stats.rate + syntax_rate;
         let this_distortion = choice.stats.dist;
         let mut this_rd = rd::rdcost(env.rdmult, this_rate, this_distortion);
+        if good_inter && best_rd_in < i64::MAX / 2 {
+            let token_rate = if choice.stats.skip_txfm {
+                skip
+            } else {
+                choice.stats.rate
+            };
+            let luma_rd = rd::rdcost(env.rdmult, token_rate + syntax_rate, this_distortion);
+            if luma_rd > best_rd_in + (best_rd_in >> 2) {
+                break;
+            }
+        }
 
         // Visual quality adjustment based on recon vs source variance.
         if cfg.allintra && this_rd != i64::MAX {
@@ -1353,8 +1442,16 @@ pub fn rd_pick_intra_sby_mode_y(
             {
                 aom_dsp::trace_out!(
                     "[vf] mi({},{}) bs{} part{} mode={} ad={} base_rd={} factor={} rate={} dist={}",
-                    env.mi_row, env.mi_col, bsize, env.partition, mode, luma_delta_angle,
-                    this_rd, factor, this_rate, this_distortion
+                    env.mi_row,
+                    env.mi_col,
+                    bsize,
+                    env.partition,
+                    mode,
+                    luma_delta_angle,
+                    this_rd,
+                    factor,
+                    this_rate,
+                    this_distortion
                 );
             }
             this_rd = apply_variance_factor(this_rd, factor);
@@ -1371,8 +1468,8 @@ pub fn rd_pick_intra_sby_mode_y(
                 WinnerModeEntry {
                     mode,
                     angle_delta: luma_delta_angle,
-                    use_filter_intra: false,
-                    filter_intra_mode: 0,
+                    use_filter_intra: filter_intra.is_some(),
+                    filter_intra_mode: filter_intra.unwrap_or_default(),
                     rd: this_rd,
                     palette_y: None,
                 },
@@ -1391,8 +1488,8 @@ pub fn rd_pick_intra_sby_mode_y(
                 dist: this_distortion,
                 skippable: choice.stats.skip_txfm,
                 best_rd: this_rd,
-                use_filter_intra: false,
-                filter_intra_mode: 0,
+                use_filter_intra: filter_intra.is_some(),
+                filter_intra_mode: filter_intra.unwrap_or_default(),
                 palette_y: None,
             });
         }
@@ -1444,7 +1541,10 @@ pub fn rd_pick_intra_sby_mode_y(
     // the mode-info cost gate share the enable_filter_intra tool flag). Runs
     // under the SAME (first-pass) eval params; its candidates also feed the
     // winner-stats list (intra_mode_search.c:293).
-    if best.is_some() && filter_intra_allowed_bsize(cfg.enable_filter_intra, bsize) {
+    if inter_intra.is_none()
+        && best.is_some()
+        && filter_intra_allowed_bsize(cfg.enable_filter_intra, bsize)
+    {
         let best_mode_so_far = best.as_ref().map_or(0, |b| b.mode);
         let mode_cost_dc = bmode_costs[0];
         if let Some(fi) = rd_pick_filter_intra_sby_y(
@@ -1453,6 +1553,7 @@ pub fn rd_pick_intra_sby_mode_y(
             cfg,
             var_cache,
             mode_cost_dc,
+            None,
             best_mode_so_far,
             &mut best_rd,
             &mut best_model_rd,
@@ -1708,6 +1809,7 @@ pub fn rd_pick_filter_intra_sby_y(
     cfg: &IntraSbySearchCfg,
     var_cache: &mut [Block4x4VarInfo],
     mode_cost_dc: i32,
+    ref_cost: Option<i32>,
     best_mode_so_far: usize,
     best_rd: &mut i64,
     best_model_rd: &mut i64,
@@ -1767,11 +1869,13 @@ pub fn rd_pick_filter_intra_sby_y(
             continue; // rate == INT_MAX
         };
 
-        let (above_ctx, left_ctx) = get_y_mode_ctx(cfg.above_mode, cfg.left_mode);
-        debug_assert_eq!(
-            mode_cost_dc, cfg.mode_costs.y_mode_costs[above_ctx][left_ctx][0],
-            "mode_cost is bmode_costs[DC_PRED]",
-        );
+        let expected_dc_cost = if let Some(ref_cost) = ref_cost {
+            cfg.mode_costs.mbmode_cost[crate::mode_costs::SIZE_GROUP_LOOKUP[bsize]][0] + ref_cost
+        } else {
+            let (above_ctx, left_ctx) = get_y_mode_ctx(cfg.above_mode, cfg.left_mode);
+            cfg.mode_costs.y_mode_costs[above_ctx][left_ctx][0]
+        };
+        debug_assert_eq!(mode_cost_dc, expected_dc_cost, "DC_PRED cost");
         let this_rate = choice.stats.rate
             + intra_mode_info_cost_y(
                 cfg.mode_costs,

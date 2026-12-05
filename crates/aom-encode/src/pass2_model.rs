@@ -115,6 +115,41 @@ pub struct FirstpassStats {
 }
 
 impl FirstpassStats {
+    pub(crate) fn from_lookahead(stats: crate::firstpass::FirstpassStats) -> Self {
+        Self {
+            frame: stats.frame,
+            weight: stats.weight,
+            intra_error: stats.intra_error,
+            frame_avg_wavelet_energy: stats.frame_avg_wavelet_energy,
+            coded_error: stats.coded_error,
+            sr_coded_error: stats.sr_coded_error,
+            lt_coded_error: stats.lt_coded_error,
+            pcnt_inter: stats.pcnt_inter,
+            pcnt_motion: stats.pcnt_motion,
+            pcnt_second_ref: stats.pcnt_second_ref,
+            pcnt_neutral: stats.pcnt_neutral,
+            intra_skip_pct: stats.intra_skip_pct,
+            inactive_zone_rows: stats.inactive_zone_rows,
+            inactive_zone_cols: stats.inactive_zone_cols,
+            mvr: stats.mvr,
+            mvr_abs: stats.mvr_abs,
+            mvc: stats.mvc,
+            mvc_abs: stats.mvc_abs,
+            mvrv: stats.mvrv,
+            mvcv: stats.mvcv,
+            mv_in_out_count: stats.mv_in_out_count,
+            new_mv_count: stats.new_mv_count,
+            duration: stats.duration,
+            count: stats.count,
+            raw_error_stdev: stats.raw_error_stdev,
+            is_flash: stats.is_flash,
+            noise_var: stats.noise_var,
+            cor_coeff: stats.cor_coeff,
+            log_intra_error: stats.log_intra_error,
+            log_coded_error: stats.log_coded_error,
+        }
+    }
+
     /// The 29 `double` members, in C's declaration order — the layout the
     /// oracle boundary uses. `is_flash` is excluded because it is an
     /// `int64_t`.
@@ -324,7 +359,11 @@ pub fn calc_correction_factor(
     let mut error_term = err_per_mb / ERR_DIVISOR;
     if lower_qindex_on_static_frame {
         // `AOMMIN(0.6, inactive_zone)` is `(a) < (b) ? (a) : (b)`.
-        let capped = if 0.6 < inactive_zone { 0.6 } else { inactive_zone };
+        let capped = if 0.6 < inactive_zone {
+            0.6
+        } else {
+            inactive_zone
+        };
         error_term *= 1.0 - capped;
     }
     let index = (q >> 5) as usize;
@@ -914,6 +953,73 @@ pub fn detect_flash(stats: &[FirstpassStats], cur: usize, offset: i32) -> bool {
     };
     let next = &stats[idx];
     next.pcnt_second_ref > next.pcnt_inter && next.pcnt_second_ref >= 0.5
+}
+
+pub(crate) struct ArfBoost {
+    pub(crate) score: i32,
+    pub(crate) required: i32,
+    pub(crate) available: i32,
+}
+
+impl ArfBoost {
+    pub(crate) fn combine_with_tpl(&mut self, baseline_interval: i32, r0: f64) {
+        let min_factor = f64::from(baseline_interval).sqrt();
+        let projection =
+            gfu_boost_projection_factor(min_factor, MAX_GFUBOOST_FACTOR, self.required);
+        let tpl_boost = (projection / r0).round_ties_even() as i32;
+        let max_factor = 12.0;
+        let range = max_factor - min_factor;
+        let prior_weight = f64::from(self.available)
+            .sqrt()
+            .clamp(min_factor, max_factor)
+            - min_factor;
+        self.score = ((prior_weight * f64::from(self.score)
+            + (range - prior_weight) * f64::from(tpl_boost))
+            / range) as i32;
+    }
+}
+
+/// Source-statistics contribution to a golden group or alternate reference.
+/// Forward and backward sums are truncated separately, as in av1_calc_arf_boost.
+pub(crate) fn alternate_reference_boost(
+    stats: &[FirstpassStats],
+    cursor: usize,
+    (offset, forward, backward): (i32, i32, i32),
+    avg_qindex: i32,
+    frame_info: &FrameInfo,
+    baseline_interval: Option<i32>,
+) -> ArfBoost {
+    let mut used = 0;
+    let mut score = |start, step, count, initial: f64| {
+        let mut sum = initial;
+        let mut decay = 1.0;
+        for i in 0..count {
+            let relative = start + i * step;
+            let Some(index) = read_frame_stats(stats.len(), cursor, relative + offset) else {
+                break;
+            };
+            let stat = &stats[index];
+            let flash = detect_flash(stats, cursor, relative + offset)
+                || detect_flash(stats, cursor, relative + offset + 1);
+            if !flash {
+                decay = (decay * get_prediction_decay_rate(stat)).max(0.01);
+            }
+            let motion = stat.mv_in_out_count * stat.pcnt_motion;
+            sum += decay * calc_frame_boost(avg_qindex, frame_info, stat, motion, 90.0, true);
+            used += 1;
+        }
+        sum as i32
+    };
+    let boost = score(0, 1, forward, 100.0) + score(-1, -1, backward, 0.0);
+    let required = forward + backward;
+    let boost = baseline_interval.map_or(boost, |interval| {
+        get_projected_gfu_boost(interval, boost, required, used)
+    });
+    ArfBoost {
+        score: boost.max(required * 50),
+        required,
+        available: used,
+    }
 }
 
 /// `set_baseline_gf_interval` (pass2_strategy.c:2277).

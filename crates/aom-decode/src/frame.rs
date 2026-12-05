@@ -1198,129 +1198,7 @@ pub(crate) struct RefSlot {
     pub showable: bool,
 }
 
-/// `get_block_position` (mvref_common.c:881): map a projected MV at 8x8 cell
-/// `(blk_row, blk_col)` to the tpl-grid cell it lands in, bounded by the frame
-/// and a +-64px horizontal / 0px vertical window around the source cell.
-fn get_block_position(
-    mi_rows: i32,
-    mi_cols: i32,
-    blk_row: i32,
-    blk_col: i32,
-    mv_row: i32,
-    mv_col: i32,
-    sign_bias: i32,
-) -> Option<(i32, i32)> {
-    const MAX_OFFSET_WIDTH: i32 = 64;
-    const MAX_OFFSET_HEIGHT: i32 = 0;
-    let base_blk_row = (blk_row >> 3) << 3;
-    let base_blk_col = (blk_col >> 3) << 3;
-    let row_offset = if mv_row >= 0 {
-        mv_row >> 6 // 4 + MI_SIZE_LOG2
-    } else {
-        -((-mv_row) >> 6)
-    };
-    let col_offset = if mv_col >= 0 {
-        mv_col >> 6
-    } else {
-        -((-mv_col) >> 6)
-    };
-    let row = if sign_bias == 1 {
-        blk_row - row_offset
-    } else {
-        blk_row + row_offset
-    };
-    let col = if sign_bias == 1 {
-        blk_col - col_offset
-    } else {
-        blk_col + col_offset
-    };
-    if row < 0 || row >= (mi_rows >> 1) || col < 0 || col >= (mi_cols >> 1) {
-        return None;
-    }
-    if row < base_blk_row - (MAX_OFFSET_HEIGHT >> 3)
-        || row >= base_blk_row + 8 + (MAX_OFFSET_HEIGHT >> 3)
-        || col < base_blk_col - (MAX_OFFSET_WIDTH >> 3)
-        || col >= base_blk_col + 8 + (MAX_OFFSET_WIDTH >> 3)
-    {
-        return None;
-    }
-    Some((row, col))
-}
-
-/// `motion_field_projection` (mvref_common.c:920): project one start frame's
-/// stored 8x8 MV grid into the current frame's temporal field. Returns true
-/// when the start frame was usable (C's ref_stamp accounting).
-fn motion_field_projection(
-    seq: &SequenceHeaderObu,
-    cur_order_hint: i32,
-    mi_rows: i32,
-    mi_cols: i32,
-    slot: &RefSlot,
-    dir: i32,
-    cells: &mut [aom_dsp::entropy::dv_ref::TplMvRef],
-    stride: usize,
-) -> bool {
-    // KEY_FRAME / INTRA_ONLY_FRAME store no motion.
-    if slot.frame_type == 0 || slot.frame_type == 2 {
-        return false;
-    }
-    if slot.mi_rows != mi_rows || slot.mi_cols != mi_cols {
-        return false;
-    }
-    let start_oh = slot.frame.order_hint;
-    let mut start_to_cur = get_relative_dist(seq, start_oh, cur_order_hint);
-    let mut ref_offset = [0i32; 8];
-    for rf in 1..=7usize {
-        ref_offset[rf] = get_relative_dist(seq, start_oh, slot.ref_order_hints[rf]);
-    }
-    if dir == 2 {
-        start_to_cur = -start_to_cur;
-    }
-    let mvs_rows = ((mi_rows + 1) >> 1) as usize;
-    let mvs_cols = ((mi_cols + 1) >> 1) as usize;
-    for blk_row in 0..mvs_rows as i32 {
-        for blk_col in 0..mvs_cols as i32 {
-            let cell = slot.mvs[blk_row as usize * mvs_cols + blk_col as usize];
-            if cell.ref_frame <= 0 {
-                continue;
-            }
-            let rfo = ref_offset[cell.ref_frame as usize];
-            if !(rfo.abs() <= aom_dsp::entropy::dv_ref::MAX_FRAME_DISTANCE
-                && rfo > 0
-                && start_to_cur.abs() <= aom_dsp::entropy::dv_ref::MAX_FRAME_DISTANCE)
-            {
-                continue;
-            }
-            let (pr, pc) = aom_dsp::entropy::dv_ref::get_mv_projection(
-                cell.row as i32,
-                cell.col as i32,
-                start_to_cur,
-                rfo,
-            );
-            if let Some((mi_r, mi_c)) =
-                get_block_position(mi_rows, mi_cols, blk_row, blk_col, pr, pc, dir >> 1)
-            {
-                cells[mi_r as usize * stride + mi_c as usize] =
-                    aom_dsp::entropy::dv_ref::TplMvRef {
-                        row: cell.row,
-                        col: cell.col,
-                        ref_frame_offset: rfo as i16,
-                        valid: true,
-                    };
-            }
-        }
-    }
-    true
-}
-
-/// `av1_setup_motion_field` (mvref_common.c:1015): build the current frame's
-/// temporal motion field from up to `MFMV_STACK_SIZE` (3) projected
-/// references, in C's fixed order (LAST unless it is the GOLDEN overlay,
-/// then future BWDREF/ALTREF2/ALTREF, then LAST2). Returns `None` when order
-/// hints are disabled (the per-block scan then behaves as an empty field —
-/// but note C still runs the scan with an all-invalid field when
-/// `allow_ref_frame_mvs` is set, which the caller models via `tpl = None`...
-/// with the GLOBALMV context bit still applied).
+/// Project the bound reference frames' stored motion into the current field.
 fn setup_motion_field(
     seq: &SequenceHeaderObu,
     p: &FrameHeaderObu,
@@ -1328,49 +1206,26 @@ fn setup_motion_field(
     mi_cols: i32,
     bound: &[Option<Rc<RefSlot>>; 7],
 ) -> Option<Vec<aom_dsp::entropy::dv_ref::TplMvRef>> {
-    if !seq.seq_header.enable_order_hint {
-        return None;
-    }
-    let cur_oh = p.prefix.order_hint;
-    let stride = ((mi_cols + 1) >> 1) as usize;
-    let rows = ((mi_rows + 1) >> 1) as usize;
-    let mut cells = vec![aom_dsp::entropy::dv_ref::TplMvRef::default(); rows * stride];
-    let ref_oh: [i32; 7] =
-        std::array::from_fn(|i| bound[i].as_deref().map_or(0, |s| s.frame.order_hint));
-    let mut ref_stamp = 2; // MFMV_STACK_SIZE - 1
-    if let Some(lst) = bound[0].as_deref() {
-        // is_lst_overlay: LAST's own ALTREF order hint equals our GOLDEN's.
-        let alt_of_lst = lst.ref_order_hints[7];
-        if alt_of_lst != ref_oh[3] {
-            motion_field_projection(seq, cur_oh, mi_rows, mi_cols, lst, 2, &mut cells, stride);
-        }
-        ref_stamp -= 1;
-    }
-    if get_relative_dist(seq, ref_oh[4], cur_oh) > 0
-        && let Some(b) = bound[4].as_deref()
-        && motion_field_projection(seq, cur_oh, mi_rows, mi_cols, b, 0, &mut cells, stride)
-    {
-        ref_stamp -= 1;
-    }
-    if get_relative_dist(seq, ref_oh[5], cur_oh) > 0
-        && let Some(b) = bound[5].as_deref()
-        && motion_field_projection(seq, cur_oh, mi_rows, mi_cols, b, 0, &mut cells, stride)
-    {
-        ref_stamp -= 1;
-    }
-    if get_relative_dist(seq, ref_oh[6], cur_oh) > 0
-        && ref_stamp >= 0
-        && let Some(b) = bound[6].as_deref()
-        && motion_field_projection(seq, cur_oh, mi_rows, mi_cols, b, 0, &mut cells, stride)
-    {
-        ref_stamp -= 1;
-    }
-    if ref_stamp >= 0
-        && let Some(b) = bound[1].as_deref()
-    {
-        motion_field_projection(seq, cur_oh, mi_rows, mi_cols, b, 2, &mut cells, stride);
-    }
-    Some(cells)
+    use aom_dsp::entropy::motion_field::{MotionFieldReference, setup_motion_field};
+    seq.seq_header.enable_order_hint.then(|| {
+        let bound = bound.each_ref().map(|slot| {
+            slot.as_deref().map(|slot| MotionFieldReference {
+                order_hint: slot.frame.order_hint,
+                ref_order_hints: slot.ref_order_hints,
+                mvs: &slot.mvs,
+                mi_rows: slot.mi_rows,
+                mi_cols: slot.mi_cols,
+                intra_only: matches!(slot.frame_type, 0 | 2),
+            })
+        });
+        setup_motion_field(
+            seq.seq_header.order_hint_bits_minus_1,
+            p.prefix.order_hint,
+            mi_rows,
+            mi_cols,
+            &bound,
+        )
+    })
 }
 
 /// `get_relative_dist` (mvref_common.h:37): signed wrap-around order-hint

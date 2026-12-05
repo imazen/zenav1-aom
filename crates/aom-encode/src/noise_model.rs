@@ -37,7 +37,13 @@ fn fclamp(value: f64, low: f64, high: f64) -> f64 {
 /// pivoting. Solves `A x = b` for `x`; `a` and `b` are clobbered (scratch).
 /// `stride` is the row stride of `a`. Returns `false` on a (near-)singular
 /// pivot. Bit-exact op-order match to C.
-fn linsolve(n: usize, a: &mut [f64], stride: usize, b: &mut [f64], x: &mut [f64]) -> bool {
+pub(crate) fn linsolve(
+    n: usize,
+    a: &mut [f64],
+    stride: usize,
+    b: &mut [f64],
+    x: &mut [f64],
+) -> bool {
     // Forward elimination.
     for k in 0..n.saturating_sub(1) {
         // Bring the largest magnitude to the diagonal position.
@@ -291,7 +297,12 @@ impl NoiseStrengthSolver {
             // reproduced here for bit-exactness), recomputing just the two
             // neighbours of the removed point.
             lut.points.remove(min_index);
-            self.update_piecewise_linear_residual(&lut, &mut residual, min_index - 1, min_index + 1);
+            self.update_piecewise_linear_residual(
+                &lut,
+                &mut residual,
+                min_index - 1,
+                min_index + 1,
+            );
         }
         lut
     }
@@ -310,8 +321,8 @@ impl NoiseStrengthSolver {
         let hi = end.min(lut.points.len().saturating_sub(1));
         for i in start.max(1)..hi {
             let lower = 0i32.max(self.get_bin_index(lut.points[i - 1][0]).floor() as i32);
-            let upper =
-                (self.num_bins as i32 - 1).min(self.get_bin_index(lut.points[i + 1][0]).ceil() as i32);
+            let upper = (self.num_bins as i32 - 1)
+                .min(self.get_bin_index(lut.points[i + 1][0]).ceil() as i32);
             let mut r = 0.0;
             let mut j = lower;
             while j <= upper {
@@ -325,8 +336,7 @@ impl NoiseStrengthSolver {
                     continue;
                 }
                 let y = self.eqns.x[j as usize];
-                let a = (x - lut.points[i - 1][0])
-                    / (lut.points[i + 1][0] - lut.points[i - 1][0]);
+                let a = (x - lut.points[i - 1][0]) / (lut.points[i + 1][0] - lut.points[i - 1][0]);
                 let estimate_y = lut.points[i - 1][1] * (1.0 - a) + lut.points[i + 1][1] * a;
                 r += (y - estimate_y).abs();
                 j += 1;
@@ -368,7 +378,7 @@ fn multiply_mat(
 /// precomputed via the lazy-inverse solve. All `f64`.
 #[derive(Clone, Debug)]
 pub struct FlatBlockFinder {
-    a: Vec<f64>,              // n×3 planar basis
+    a: Vec<f64>, // n×3 planar basis
     ata_inv: [f64; K_LOW_POLY_NUM_PARAMS * K_LOW_POLY_NUM_PARAMS],
     block_size: usize,
     normalization: f64,
@@ -453,8 +463,22 @@ impl FlatBlockFinder {
         let mut plane_coords = [0.0f64; K_LOW_POLY_NUM_PARAMS];
         let mut plane = vec![0.0f64; n];
         multiply_mat(&block, &self.a, &mut ata_inv_b, 1, n, K_LOW_POLY_NUM_PARAMS);
-        multiply_mat(&self.ata_inv, &ata_inv_b, &mut plane_coords, K_LOW_POLY_NUM_PARAMS, K_LOW_POLY_NUM_PARAMS, 1);
-        multiply_mat(&self.a, &plane_coords, &mut plane, n, K_LOW_POLY_NUM_PARAMS, 1);
+        multiply_mat(
+            &self.ata_inv,
+            &ata_inv_b,
+            &mut plane_coords,
+            K_LOW_POLY_NUM_PARAMS,
+            K_LOW_POLY_NUM_PARAMS,
+            1,
+        );
+        multiply_mat(
+            &self.a,
+            &plane_coords,
+            &mut plane,
+            n,
+            K_LOW_POLY_NUM_PARAMS,
+            1,
+        );
         for i in 0..n {
             block[i] -= plane[i];
         }
@@ -485,7 +509,8 @@ impl FlatBlockFinder {
 
         for by in 0..nbh {
             for bx in 0..nbw {
-                let (_plane, block) = self.extract_block(data, w, h, stride, (bx * bs) as i32, (by * bs) as i32);
+                let (_plane, block) =
+                    self.extract_block(data, w, h, stride, (bx * bs) as i32, (by * bs) as i32);
                 let (mut gxx, mut gxy, mut gyy) = (0.0f64, 0.0f64, 0.0f64);
                 let (mut mean, mut var) = (0.0f64, 0.0f64);
                 for yi in 1..(bs - 1) {
@@ -513,8 +538,7 @@ impl FlatBlockFinder {
                 let e2 = (trace - (trace * trace - 4.0 * det).sqrt()) / 2.0;
                 let norm = e1;
                 let ratio = e1 / e2.max(1e-6);
-                let is_flat =
-                    trace < k_trace && ratio < k_ratio && norm < k_norm && var > k_var;
+                let is_flat = trace < k_trace && ratio < k_ratio && norm < k_norm && var > k_var;
                 let weights = [-6682.0f64, -0.2056, 13087.0, -12434.0, 2.5694];
                 let mut sum_weights = weights[0] * var
                     + weights[1] * ratio
@@ -681,10 +705,16 @@ impl NoiseModel {
             return None;
         }
         let bit_depth = params.bit_depth;
-        let combined_state =
-            [NoiseState::new(n, bit_depth), NoiseState::new(n + 1, bit_depth), NoiseState::new(n + 1, bit_depth)];
-        let latest_state =
-            [NoiseState::new(n, bit_depth), NoiseState::new(n + 1, bit_depth), NoiseState::new(n + 1, bit_depth)];
+        let combined_state = [
+            NoiseState::new(n, bit_depth),
+            NoiseState::new(n + 1, bit_depth),
+            NoiseState::new(n + 1, bit_depth),
+        ];
+        let latest_state = [
+            NoiseState::new(n, bit_depth),
+            NoiseState::new(n + 1, bit_depth),
+            NoiseState::new(n + 1, bit_depth),
+        ];
 
         // Build the coefficient sample offsets (coords), matching C's scan.
         let mut coords = Vec::with_capacity(n);
@@ -702,7 +732,13 @@ impl NoiseModel {
             }
         }
         debug_assert_eq!(coords.len(), n);
-        Some(NoiseModel { params, combined_state, latest_state, coords, n })
+        Some(NoiseModel {
+            params,
+            combined_state,
+            latest_state,
+            coords,
+            n,
+        })
     }
 
     /// `aom_noise_model_update` — fit the AR model + noise strength from a raw
@@ -739,21 +775,38 @@ impl NoiseModel {
             self.latest_state[c].strength_solver.clear();
         }
 
-        let num_flat = flat_blocks[..num_blocks_h * num_blocks_w].iter().filter(|&&v| v != 0).count();
+        let num_flat = flat_blocks[..num_blocks_h * num_blocks_w]
+            .iter()
+            .filter(|&&v| v != 0)
+            .count();
         if num_flat <= 1 {
             return NoiseStatus::InsufficientFlatBlocks;
         }
 
         for channel in 0..3 {
             let no_subsampling = [0, 0];
-            let sub = if channel > 0 { chroma_sub_log2 } else { no_subsampling };
+            let sub = if channel > 0 {
+                chroma_sub_log2
+            } else {
+                no_subsampling
+            };
             let is_chroma = channel != 0;
             if data[channel].is_empty() || denoised[channel].is_empty() {
                 break;
             }
             self.add_block_observations(
-                channel, w, h, strides[channel], sub, data, denoised, strides[0], flat_blocks,
-                block_size, num_blocks_w, num_blocks_h,
+                channel,
+                w,
+                h,
+                strides[channel],
+                sub,
+                data,
+                denoised,
+                strides[0],
+                flat_blocks,
+                block_size,
+                num_blocks_w,
+                num_blocks_h,
             );
 
             if !ar_equation_system_solve(&mut self.latest_state[channel], is_chroma) {
@@ -767,8 +820,19 @@ impl NoiseModel {
             // `add_noise_std_observations` needs the just-solved luma AR coeffs.
             let coeffs = self.latest_state[channel].eqns.x.clone();
             self.add_noise_std_observations(
-                channel, &coeffs, w, h, strides[channel], sub, data, denoised, strides[0],
-                flat_blocks, block_size, num_blocks_w, num_blocks_h,
+                channel,
+                &coeffs,
+                w,
+                h,
+                strides[channel],
+                sub,
+                data,
+                denoised,
+                strides[0],
+                flat_blocks,
+                block_size,
+                num_blocks_w,
+                num_blocks_h,
             );
 
             if !self.latest_state[channel].strength_solver.solve() {
@@ -797,7 +861,9 @@ impl NoiseModel {
                 }
             }
             let latest_solver = self.latest_state[channel].strength_solver.clone();
-            self.combined_state[channel].strength_solver.add(&latest_solver);
+            self.combined_state[channel]
+                .strength_solver
+                .add(&latest_solver);
             if !self.combined_state[channel].strength_solver.solve() {
                 return NoiseStatus::InternalError;
             }
@@ -834,7 +900,11 @@ impl NoiseModel {
         let n = self.latest_state[c].eqns.n;
         let data_c = data[c];
         let den_c = denoised[c];
-        let alt = if c > 0 { Some((data[0], denoised[0])) } else { None };
+        let alt = if c > 0 {
+            Some((data[0], denoised[0]))
+        } else {
+            None
+        };
         let mut buffer = vec![0.0f64; num_coords + 1];
 
         let bsx = (block_size as i32) >> sub[0];
@@ -849,8 +919,16 @@ impl NoiseModel {
                 if flat_blocks[by * num_blocks_w + bx] == 0 {
                     continue;
                 }
-                let y_start = if by > 0 && flat_blocks[(by - 1) * num_blocks_w + bx] != 0 { 0 } else { lag };
-                let x_start = if bx > 0 && flat_blocks[by * num_blocks_w + bx - 1] != 0 { 0 } else { lag };
+                let y_start = if by > 0 && flat_blocks[(by - 1) * num_blocks_w + bx] != 0 {
+                    0
+                } else {
+                    lag
+                };
+                let x_start = if bx > 0 && flat_blocks[by * num_blocks_w + bx - 1] != 0 {
+                    0
+                } else {
+                    lag
+                };
                 let y_end = (hsub - by as i32 * bsy).min(bsy);
                 let x_end = (wsub - bx as i32 * bsx - lag).min(
                     if bx + 1 < num_blocks_w && flat_blocks[by * num_blocks_w + bx + 1] != 0 {
@@ -862,14 +940,24 @@ impl NoiseModel {
                 for y in y_start..y_end {
                     for x in x_start..x_end {
                         let val = extract_ar_row(
-                            &self.coords, num_coords, data_c, den_c, stride, sub, alt, alt_stride,
-                            x + x_o, y + y_o, &mut buffer,
+                            &self.coords,
+                            num_coords,
+                            data_c,
+                            den_c,
+                            stride,
+                            sub,
+                            alt,
+                            alt_stride,
+                            x + x_o,
+                            y + y_o,
+                            &mut buffer,
                         );
                         let a = &mut self.latest_state[c].eqns.a;
                         let b = &mut self.latest_state[c].eqns.b;
                         for i in 0..n {
                             for j in 0..n {
-                                a[i * n + j] += (buffer[i] * buffer[j]) / (normalization * normalization);
+                                a[i * n + j] +=
+                                    (buffer[i] * buffer[j]) / (normalization * normalization);
                             }
                             b[i] += (buffer[i] * val) / (normalization * normalization);
                         }
@@ -925,19 +1013,26 @@ impl NoiseModel {
                         Some(ad) => (ad, alt_stride, x_o << sub[0], y_o << sub[1]),
                         None => (data_c, stride, x_o, y_o),
                     };
-                    let block_mean =
-                        get_block_mean(mean_src, w as i32, h as i32, mean_stride, mean_x, mean_y, block_size as i32);
-                    let noise_var = get_noise_var(
-                        data_c, den_c, stride, wsub, hsub, x_o, y_o, bsx, bsy,
+                    let block_mean = get_block_mean(
+                        mean_src,
+                        w as i32,
+                        h as i32,
+                        mean_stride,
+                        mean_x,
+                        mean_y,
+                        block_size as i32,
                     );
+                    let noise_var =
+                        get_noise_var(data_c, den_c, stride, wsub, hsub, x_o, y_o, bsx, bsy);
                     let luma_strength = if c > 0 {
                         luma_gain * self.latest_state[0].strength_solver.get_value(block_mean)
                     } else {
                         0.0
                     };
                     let corr = if c > 0 { coeffs[num_coords] } else { 0.0 };
-                    let uncorr_std =
-                        (noise_var / 16.0).max(noise_var - (corr * luma_strength).powi(2)).sqrt();
+                    let uncorr_std = (noise_var / 16.0)
+                        .max(noise_var - (corr * luma_strength).powi(2))
+                        .sqrt();
                     let adjusted_strength = uncorr_std / noise_gain;
                     self.latest_state[c]
                         .strength_solver
@@ -1040,9 +1135,18 @@ impl NoiseModel {
 
         // Reduced piecewise scaling LUTs per channel (14 luma / 10 chroma pts).
         let mut scaling: [Vec<[f64; 2]>; 3] = [
-            self.combined_state[0].strength_solver.fit_piecewise(14).points,
-            self.combined_state[1].strength_solver.fit_piecewise(10).points,
-            self.combined_state[2].strength_solver.fit_piecewise(10).points,
+            self.combined_state[0]
+                .strength_solver
+                .fit_piecewise(14)
+                .points,
+            self.combined_state[1]
+                .strength_solver
+                .fit_piecewise(10)
+                .points,
+            self.combined_state[2]
+                .strength_solver
+                .fit_piecewise(10)
+                .points,
         ];
 
         let strength_divisor = (1i64 << (self.params.bit_depth - 8)) as f64;
@@ -1232,7 +1336,15 @@ fn extract_ar_row(
 }
 
 /// `get_block_mean` (`aom_dsp/noise_model.c`).
-fn get_block_mean(data: &[u16], w: i32, h: i32, stride: usize, x_o: i32, y_o: i32, block_size: i32) -> f64 {
+fn get_block_mean(
+    data: &[u16],
+    w: i32,
+    h: i32,
+    stride: usize,
+    x_o: i32,
+    y_o: i32,
+    block_size: i32,
+) -> f64 {
     let max_h = (h - y_o).min(block_size);
     let max_w = (w - x_o).min(block_size);
     let mut block_mean = 0.0;

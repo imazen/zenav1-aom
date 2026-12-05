@@ -3140,6 +3140,12 @@ pub fn read_uncompressed_header(rb: &mut ReadBitBuffer, cfg: &FrameHeaderObu) ->
         }
     }
 
+    // Re-serialization derives frame_size_override from the prefix dimensions.
+    // Populate them from the body, which carries the actual size for both
+    // explicit dimensions and dimensions inherited from a reference.
+    p.prefix.superres_upscaled_width = p.frame_size.superres_upscaled_width;
+    p.prefix.superres_upscaled_height = p.frame_size.superres_upscaled_height;
+
     p.refresh_frame_context_disabled = read_refresh_frame_context(
         rb,
         p.prefix.reduced_still_picture_hdr,

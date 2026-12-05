@@ -474,6 +474,7 @@ fn obmc_full_pixel_search_matches_c() {
                     let refb16: Vec<u16> = refb.iter().map(|&b| u16::from(b)).collect();
 
                     let p = ObmcFullPelParams {
+                        bit_depth: 8,
                         refb: &refb16,
                         ref_origin,
                         ref_stride: stride,
@@ -563,6 +564,7 @@ fn obmc_fast_and_diamond_arms_differ() {
         };
         let refb16: Vec<u16> = refb.iter().map(|&b| u16::from(b)).collect();
         let p = ObmcFullPelParams {
+            bit_depth: 8,
             refb: &refb16,
             ref_origin,
             ref_stride: stride,
@@ -618,6 +620,7 @@ fn get_obmc_mvpred_var_is_the_reported_score() {
     };
     let refb16: Vec<u16> = refb.iter().map(|&b| u16::from(b)).collect();
     let p = ObmcFullPelParams {
+        bit_depth: 8,
         refb: &refb16,
         ref_origin,
         ref_stride: stride,
@@ -687,6 +690,8 @@ fn obmc_sub_pixel_tree_up_matches_c() {
                     let refb16: Vec<u16> = refb.iter().map(|&b| u16::from(b)).collect();
 
                     let p = ObmcSubpelParams {
+                        bit_depth: 8,
+                        filters: &aom_dsp::convolve::SUB_PEL_FILTERS_8,
                         refb: &refb16,
                         ref_origin,
                         ref_stride: stride,
@@ -788,6 +793,8 @@ fn obmc_subpel_search_types_differ() {
         };
         let refb16: Vec<u16> = refb.iter().map(|&b| u16::from(b)).collect();
         let mk = |t| ObmcSubpelParams {
+            bit_depth: 8,
+            filters: &aom_dsp::convolve::SUB_PEL_FILTERS_8,
             refb: &refb16,
             ref_origin,
             ref_stride: stride,

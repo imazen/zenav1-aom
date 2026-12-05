@@ -32,8 +32,9 @@ use crate::common::Rng;
 
 use aom_encode::compound_type::TransformationType;
 use aom_encode::inter_costs::{
-    DRL_MODE_CONTEXTS, GLOBALMV_MODE_CONTEXTS, INTRA_INTER_CONTEXTS, InterModeCosts,
-    NEWMV_MODE_CONTEXTS, REF_CONTEXTS, REFMV_MODE_CONTEXTS, SINGLE_REF_BITS,
+    DRL_MODE_CONTEXTS, GLOBALMV_MODE_CONTEXTS, INTRA_INTER_CONTEXTS, InterFrameCdfs,
+    InterModeCosts, NEWMV_MODE_CONTEXTS, REF_CONTEXTS, REFMV_MODE_CONTEXTS, SINGLE_REF_BITS,
+    derive_inter_mode_costs,
 };
 use aom_encode::rdopt_mv::{MAX_REF_MV_SEARCH, Mv, PredMode, RefMvRow};
 use aom_encode::rdopt_single_state::{
@@ -457,14 +458,10 @@ fn compound_skip_by_single_states_matches_c() {
 }
 
 fn rand_costs(rng: &mut Rng) -> InterModeCosts {
-    let mut c = InterModeCosts {
-        intra_inter_cost: [[0; 2]; INTRA_INTER_CONTEXTS],
-        single_ref_cost: [[[0; 2]; SINGLE_REF_BITS]; REF_CONTEXTS],
-        newmv_mode_cost: [[0; 2]; NEWMV_MODE_CONTEXTS],
-        zeromv_mode_cost: [[0; 2]; GLOBALMV_MODE_CONTEXTS],
-        refmv_mode_cost: [[0; 2]; REFMV_MODE_CONTEXTS],
-        drl_mode_cost0: [[0; 2]; DRL_MODE_CONTEXTS],
-    };
+    let mut c = derive_inter_mode_costs(&InterFrameCdfs::defaults());
+    c.intra_inter_cost = [[0; 2]; INTRA_INTER_CONTEXTS];
+    c.single_ref_cost = [[[0; 2]; SINGLE_REF_BITS]; REF_CONTEXTS];
+    c.drl_mode_cost0 = [[0; 2]; DRL_MODE_CONTEXTS];
     for row in &mut c.newmv_mode_cost {
         for v in row {
             *v = rng.cost();

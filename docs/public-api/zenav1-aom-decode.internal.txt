@@ -16,7 +16,7 @@
 #   inherent methods                           15
 #   struct fields                               3
 #   enum variants                               2
-#   trait roster entries (type × trait)        11
+#   trait roster entries (type × trait)        10
 #   auto-trait-complete types                   1
 #
 # per-module pub lines:
@@ -68,13 +68,12 @@ pub mod aom_decode::qm
 pub mod aom_decode::superres
 pub static aom_decode::superres::RESIZE_FILTER_NORMATIVE: [[i16; 8]; 64]
 
-## trait impls (8 types)
+## trait impls (7 types)
 
 aom_decode::AllocMode: TrivialClone
 aom_decode::DecodeLimits: TrivialClone
 aom_decode::InterFrameCfg<'r>: TrivialClone
 aom_decode::LimitKind: TrivialClone
-aom_decode::MvRefCell: TrivialClone
 aom_decode::TileBoundsKf: TrivialClone
 aom_decode::TileBytesKf<'a>: TrivialClone
 aom_decode::plane::ReconPlane: Clone, Debug, Eq, PartialEq

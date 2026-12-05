@@ -34,6 +34,11 @@
 //!   (12-bit sample, `<< 6`, times 64 ⇒ about 2^24), so no widening is needed
 //!   and none is done.
 
+use std::sync::{Arc, OnceLock};
+
+use crate::encode_sb::SbEncodeEnv;
+use crate::intrabc_search::DvCell;
+use aom_dsp::entropy::partition::get_plane_block_size;
 use aom_dsp::inter::get_obmc_mask;
 
 /// `MI_SIZE` (`enums.h`).
@@ -275,74 +280,329 @@ pub fn calc_target_weighted_pred(args: &ObmcTargetArgs<'_>) -> (Vec<i32>, Vec<i3
         "an OBMC block is at least 8x8, so its mi origin is even; an odd one \
          makes C's 4-wide pair fixup produce a negative rel_mi_col"
     );
-    let bw = (args.xd_width << MI_SIZE_LOG2) as usize;
-    let bh = (args.xd_height << MI_SIZE_LOG2) as usize;
-    let mut wsrc = vec![0i32; bw * bh];
-    let mut mask = vec![AOM_BLEND_A64_MAX_ALPHA; bw * bh];
-
-    if args.up_available {
-        let overlap = (BLOCK_SIZE_HIGH[args.bsize].min(BLOCK_SIZE_HIGH[BLOCK_64X64]) >> 1) as usize;
-        let nb_max = MAX_NEIGHBOR_OBMC[MI_SIZE_WIDE_LOG2[args.bsize]];
-        for nb in overlappable_neighbours(
+    let neighbors = [
+        overlappable_neighbours(
             ObmcDir::Above,
             args.mi_col,
             args.xd_width,
             args.mi_cols,
-            nb_max,
-            true,
+            MAX_NEIGHBOR_OBMC[MI_SIZE_WIDE_LOG2[args.bsize]],
+            args.up_available,
             args.above_cell,
-        ) {
-            apply_above(
-                &mut wsrc,
-                &mut mask,
-                bw,
-                nb,
-                overlap,
-                args.above,
-                args.above_stride,
-            );
-        }
-    }
-
-    for v in wsrc.iter_mut() {
-        *v *= AOM_BLEND_A64_MAX_ALPHA;
-    }
-    for v in mask.iter_mut() {
-        *v *= AOM_BLEND_A64_MAX_ALPHA;
-    }
-
-    if args.left_available {
-        let overlap = (BLOCK_SIZE_WIDE[args.bsize].min(BLOCK_SIZE_WIDE[BLOCK_64X64]) >> 1) as usize;
-        let nb_max = MAX_NEIGHBOR_OBMC[MI_SIZE_HIGH_LOG2[args.bsize]];
-        for nb in overlappable_neighbours(
+        ),
+        overlappable_neighbours(
             ObmcDir::Left,
             args.mi_row,
             args.xd_height,
             args.mi_rows,
-            nb_max,
-            true,
+            MAX_NEIGHBOR_OBMC[MI_SIZE_HIGH_LOG2[args.bsize]],
+            args.left_available,
             args.left_cell,
-        ) {
-            apply_left(
-                &mut wsrc,
-                &mut mask,
-                bw,
-                nb,
-                overlap,
-                args.left,
-                args.left_stride,
-            );
-        }
-    }
+        ),
+    ];
+    weighted_target(
+        (args.xd_width as usize * 4, args.xd_height as usize * 4),
+        (
+            BLOCK_SIZE_WIDE[args.bsize].min(64) as usize / 2,
+            BLOCK_SIZE_HIGH[args.bsize].min(64) as usize / 2,
+        ),
+        args.src,
+        args.src_stride,
+        [
+            (&neighbors[0], args.above, args.above_stride),
+            (&neighbors[1], args.left, args.left_stride),
+        ],
+    )
+}
 
-    // `src_scale` is 64 * 64: wsrc is at that scale after the two passes.
+fn weighted_target(
+    (bw, bh): (usize, usize),
+    (left_overlap, above_overlap): (usize, usize),
+    src: &[u16],
+    src_stride: usize,
+    [above, left]: [(&[ObmcNeighbour], &[u16], usize); 2],
+) -> (Vec<i32>, Vec<i32>) {
+    let mut wsrc = vec![0i32; bw * bh];
+    let mut mask = vec![AOM_BLEND_A64_MAX_ALPHA; bw * bh];
+    for &neighbor in above.0 {
+        apply_above(
+            &mut wsrc,
+            &mut mask,
+            bw,
+            neighbor,
+            above_overlap,
+            above.1,
+            above.2,
+        );
+    }
+    for v in wsrc.iter_mut().chain(&mut mask) {
+        *v *= AOM_BLEND_A64_MAX_ALPHA;
+    }
+    for &neighbor in left.0 {
+        apply_left(
+            &mut wsrc,
+            &mut mask,
+            bw,
+            neighbor,
+            left_overlap,
+            left.1,
+            left.2,
+        );
+    }
     let src_scale = AOM_BLEND_A64_MAX_ALPHA * AOM_BLEND_A64_MAX_ALPHA;
-    for row in 0..bh {
-        let d = row * bw;
-        let s = row * args.src_stride;
-        for col in 0..bw {
-            wsrc[d + col] = i32::from(args.src[s + col]) * src_scale - wsrc[d + col];
+    for (row, dest) in wsrc.chunks_exact_mut(bw).enumerate() {
+        let s = row * src_stride;
+        for (col, value) in dest.iter_mut().enumerate() {
+            *value = i32::from(src[s + col]) * src_scale - *value;
         }
     }
     (wsrc, mask)
+}
+
+/// The neighboring modes used to rebuild an OBMC winner at pack time.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ObmcNeighbors {
+    mi_origin: (i32, i32),
+    bsize: usize,
+    strips: [Vec<ObmcNeighbour>; 2],
+    modes: [Vec<DvCell>; 2],
+}
+
+impl ObmcNeighbors {
+    pub(crate) fn gather(
+        env: &SbEncodeEnv<'_>,
+        (mi_row, mi_col): (i32, i32),
+        bsize: usize,
+        cell: impl Fn(i32, i32) -> DvCell,
+    ) -> Self {
+        let above = |pos| cell(mi_row - 1, pos);
+        let left = |pos| cell(pos, mi_col - 1);
+        let eligible = |d: DvCell| (usize::from(d.bsize), d.ref_frame0 > 0);
+        let strips = [
+            overlappable_neighbours(
+                ObmcDir::Above,
+                mi_col,
+                MI_SIZE_WIDE[bsize],
+                env.mi_cols,
+                MAX_NEIGHBOR_OBMC[MI_SIZE_WIDE_LOG2[bsize]],
+                mi_row > env.tile_row_start,
+                |pos| eligible(above(pos)),
+            ),
+            overlappable_neighbours(
+                ObmcDir::Left,
+                mi_row,
+                MI_SIZE_HIGH[bsize],
+                env.mi_rows,
+                MAX_NEIGHBOR_OBMC[MI_SIZE_HIGH_LOG2[bsize]],
+                mi_col > env.tile_col_start,
+                |pos| eligible(left(pos)),
+            ),
+        ];
+        // For a 4-wide neighbor, the second MI owns the chroma prediction.
+        let modes = [
+            strips[0]
+                .iter()
+                .map(|strip| {
+                    let col = mi_col + strip.rel;
+                    let sub8 = MI_SIZE_WIDE[usize::from(above(col).bsize)] == 1;
+                    above(col + i32::from(sub8))
+                })
+                .collect(),
+            strips[1]
+                .iter()
+                .map(|strip| {
+                    let row = mi_row + strip.rel;
+                    let sub8 = MI_SIZE_HIGH[usize::from(left(row).bsize)] == 1;
+                    left(row + i32::from(sub8))
+                })
+                .collect(),
+        ];
+        Self {
+            mi_origin: (mi_row, mi_col),
+            bsize,
+            strips,
+            modes,
+        }
+    }
+
+    pub(crate) fn predict(self: &Arc<Self>, env: &SbEncodeEnv<'_>) -> ObmcPrediction {
+        let planes = std::array::from_fn(|plane| {
+            let (ss_x, ss_y) = if plane == 0 {
+                (0, 0)
+            } else {
+                (env.ss_x, env.ss_y)
+            };
+            let (bw, bh) = (
+                BLOCK_SIZE_WIDE[self.bsize] as usize,
+                BLOCK_SIZE_HIGH[self.bsize] as usize,
+            );
+            let overlap = [(bh.min(64) / 2) >> ss_y, (bw.min(64) / 2) >> ss_x];
+            let width = bw >> ss_x;
+            let height = bh >> ss_y;
+            let above_enabled = !matches!(get_plane_block_size(self.bsize, ss_x, ss_y), 0..=2);
+            let above_rows = overlap[0].max(4);
+            let left_stride = overlap[1].max(4);
+            if plane != 0 && env.monochrome {
+                return ObmcPlane::default();
+            }
+            let mut buffers = [Vec::new(), Vec::new()];
+            let references = env.ref_frame.expect("OBMC needs inter references");
+            for (dir, buf) in buffers.iter_mut().enumerate() {
+                if self.strips[dir].is_empty() || dir == 0 && !above_enabled {
+                    continue;
+                }
+                let stride = if dir == 0 { width } else { left_stride };
+                buf.resize(stride * if dir == 0 { above_rows } else { height }, 0);
+                for (&strip, &mode) in self.strips[dir].iter().zip(&self.modes[dir]) {
+                    let px = (strip.rel * 4) as usize;
+                    let extent = (strip.op_mi_size * 4) as usize;
+                    let (x, y, w, h) = if dir == 0 {
+                        (px >> ss_x, 0, extent >> ss_x, above_rows)
+                    } else {
+                        (0, px >> ss_y, left_stride, extent >> ss_y)
+                    };
+                    let reference = references[(mode.ref_frame0 - 1) as usize]
+                        .expect("OBMC neighbor needs its prediction reference");
+                    let (row, col) = self.mi_origin;
+                    crate::inter_pred_enc::predict_inter_plane(
+                        reference,
+                        plane,
+                        (
+                            ((col as usize * 4) >> ss_x) + x,
+                            ((row as usize * 4) >> ss_y) + y,
+                        ),
+                        (w, h),
+                        (i32::from(mode.dv_row), i32::from(mode.dv_col)),
+                        (ss_x, ss_y),
+                        mode.interp_filter,
+                        env.bd,
+                        &mut buf[y * stride + x..],
+                        stride,
+                    );
+                }
+            }
+            ObmcPlane {
+                buffers,
+                strides: [width, left_stride],
+                overlap,
+                ss: (ss_x, ss_y),
+            }
+        });
+        ObmcPrediction {
+            neighbors: Arc::clone(self),
+            planes,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ObmcPlane {
+    buffers: [Vec<u16>; 2],
+    strides: [usize; 2],
+    overlap: [usize; 2],
+    ss: (usize, usize),
+}
+
+pub(crate) struct ObmcPrediction {
+    neighbors: Arc<ObmcNeighbors>,
+    planes: [ObmcPlane; 3],
+}
+
+impl ObmcPrediction {
+    pub(crate) fn blend(&self, plane: usize, dst: &mut [u16], stride: usize) {
+        use aom_dsp::inter::{blend_a64_hmask, blend_a64_vmask};
+        let p = &self.planes[plane];
+        for (dir, strips) in self.neighbors.strips.iter().enumerate() {
+            if p.buffers[dir].is_empty() {
+                continue;
+            }
+            let overlap = p.overlap[dir];
+            let mask = get_obmc_mask(overlap);
+            for strip in strips {
+                let px = strip.rel as usize * 4;
+                let extent = strip.op_mi_size as usize * 4;
+                let bufs = (&p.buffers[dir], p.strides[dir]);
+                if dir == 0 {
+                    let x = px >> p.ss.0;
+                    blend_a64_vmask(
+                        dst,
+                        x,
+                        stride,
+                        bufs.0,
+                        x,
+                        bufs.1,
+                        mask,
+                        extent >> p.ss.0,
+                        overlap,
+                    );
+                } else {
+                    let y = px >> p.ss.1;
+                    blend_a64_hmask(
+                        dst,
+                        y * stride,
+                        stride,
+                        bufs.0,
+                        y * bufs.1,
+                        bufs.1,
+                        mask,
+                        overlap,
+                        extent >> p.ss.1,
+                    );
+                }
+            }
+        }
+    }
+
+    pub(crate) fn weighted_target(&self, src: &[u16], stride: usize) -> (Vec<i32>, Vec<i32>) {
+        let p = &self.planes[0];
+        weighted_target(
+            (p.strides[0], BLOCK_SIZE_HIGH[self.neighbors.bsize] as usize),
+            (p.overlap[1], p.overlap[0]),
+            src,
+            stride,
+            std::array::from_fn(|dir| {
+                (
+                    self.neighbors.strips[dir].as_slice(),
+                    p.buffers[dir].as_slice(),
+                    p.strides[dir],
+                )
+            }),
+        )
+    }
+}
+
+/// One leaf's shared OBMC predictions and weighted motion target.
+pub(crate) struct ObmcSearch<'a> {
+    pub(crate) neighbors: Arc<ObmcNeighbors>,
+    env: &'a SbEncodeEnv<'a>,
+    prediction: OnceLock<ObmcPrediction>,
+    target: OnceLock<(Vec<i32>, Vec<i32>)>,
+}
+
+impl<'a> ObmcSearch<'a> {
+    pub(crate) fn new(
+        env: &'a SbEncodeEnv<'a>,
+        origin: (i32, i32),
+        bsize: usize,
+        cell: impl Fn(i32, i32) -> DvCell,
+    ) -> Self {
+        Self {
+            neighbors: Arc::new(ObmcNeighbors::gather(env, origin, bsize, cell)),
+            env,
+            prediction: OnceLock::new(),
+            target: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn prediction(&self) -> &ObmcPrediction {
+        self.prediction
+            .get_or_init(|| self.neighbors.predict(self.env))
+    }
+
+    pub(crate) fn target(&self, src: &[u16], stride: usize) -> (&[i32], &[i32]) {
+        let (source, mask) = self
+            .target
+            .get_or_init(|| self.prediction().weighted_target(src, stride));
+        (source, mask)
+    }
 }

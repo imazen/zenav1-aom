@@ -459,6 +459,24 @@ pub fn highbd_sub_pixel_variance(
     h: usize,
     bd: u8,
 ) -> (u32, u32) {
+    highbd_sub_pixel_avg_variance(a, a_stride, xoffset, yoffset, b, b_stride, w, h, bd, None)
+}
+
+/// Bilinear subpixel variance with an optional tight second predictor,
+/// averaged after both interpolation passes.
+#[allow(clippy::too_many_arguments)]
+pub fn highbd_sub_pixel_avg_variance(
+    a: &[u16],
+    a_stride: usize,
+    xoffset: usize,
+    yoffset: usize,
+    b: &[u16],
+    b_stride: usize,
+    w: usize,
+    h: usize,
+    bd: u8,
+    second_pred: Option<&[u16]>,
+) -> (u32, u32) {
     // First pass (horizontal), pixel_step = 1, u16 -> u16.
     let fx = BILINEAR_FILTERS_2T[xoffset];
     let mut fdata3 = vec![0u16; (h + 1) * w];
@@ -477,6 +495,11 @@ pub fn highbd_sub_pixel_variance(
             let v0 = fdata3[i * w + j] as i32;
             let v1 = fdata3[(i + 1) * w + j] as i32;
             temp2[i * w + j] = rpo2(v0 * fy[0] as i32 + v1 * fy[1] as i32, FILTER_BITS);
+        }
+    }
+    if let Some(second_pred) = second_pred {
+        for (value, &second) in temp2.iter_mut().zip(second_pred) {
+            *value = (*value + second + 1) >> 1;
         }
     }
     highbd_variance(&temp2, w, b, b_stride, w, h, bd)

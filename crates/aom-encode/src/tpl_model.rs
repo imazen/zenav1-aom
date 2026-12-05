@@ -41,6 +41,12 @@
 
 use aom_dsp::quant::av1_dc_quant_qtx;
 
+mod analysis;
+mod delta_q;
+pub use analysis::{TplAnalysisConfig, analyze_single_reference_frame};
+pub(crate) use delta_q::OBJECTIVE_DELTA_Q_RES;
+pub use delta_q::TplDeltaQFrame;
+
 /// `TPL_EPSILON` (tpl_model.h:107).
 const TPL_EPSILON: f64 = 0.0000001;
 
@@ -429,6 +435,65 @@ pub struct TplParams {
 }
 
 impl TplParams {
+    /// The additional full-pixel start from get_mv_candidate_from_tpl.
+    pub(crate) fn motion_search_start(
+        &self,
+        frame_index: i32,
+        (mi_row, mi_col): (i32, i32),
+        bsize: usize,
+        reference: usize,
+        initial: (i32, i32),
+    ) -> Option<(i32, i32)> {
+        use crate::intrabc_search::get_fullmv_from_mv;
+        use crate::tx_search::{MI_SIZE_HIGH_B, MI_SIZE_WIDE_B};
+
+        if !self.tpl_stats_ready(frame_index) {
+            return None;
+        }
+        let frame = &self.frames[frame_index as usize];
+        let tpl_mi = i32::from(self.tpl_bsize_1d) / 4;
+        let width = MI_SIZE_WIDE_B[bsize] as i32 / tpl_mi;
+        let height = MI_SIZE_HIGH_B[bsize] as i32 / tpl_mi;
+        let area = width * height;
+        if area == 0 {
+            return None;
+        }
+        let group = |(row, col)| (get_fullmv_from_mv(row), get_fullmv_from_mv(col));
+        // Give the reference-stack candidate enough weight to remain first.
+        let mut candidates: smallvec::SmallVec<[((i32, i32), i32); 8]> =
+            smallvec::smallvec![(initial, area)];
+        for y in 0..height {
+            for x in 0..width {
+                let (row, col) = (mi_row + y * tpl_mi, mi_col + x * tpl_mi);
+                if row >= frame.mi_rows || col >= frame.mi_cols {
+                    return None;
+                }
+                let offset = tpl_ptr_pos(row, col, frame.stride, self.tpl_stats_block_mis_log2);
+                let mv = frame.stats[offset as usize].mv[reference];
+                if mv == Mv::INVALID {
+                    return None;
+                }
+                let fullpel = group((i32::from(mv.row), i32::from(mv.col)));
+                if let Some((_, weight)) = candidates
+                    .iter_mut()
+                    .find(|(mv, _)| group(*mv) == group(fullpel))
+                {
+                    *weight += 1;
+                } else {
+                    candidates.push((fullpel, 1));
+                }
+            }
+        }
+        if candidates[0].1 * 4 > area * 6 {
+            return None;
+        }
+        candidates[1..]
+            .iter()
+            .rev()
+            .max_by_key(|(_, weight)| *weight)
+            .map(|(mv, _)| *mv)
+    }
+
     /// `set_tpl_stats_block_size` (tpl_model.c:142, static) — pins the TPL
     /// grid to 16x16.
     ///
@@ -464,6 +529,226 @@ impl TplParams {
             .is_some_and(|f| f.is_valid)
     }
 
+    /// Protect references that reduce the prediction error of LAST over the
+    /// current superblock, as in `init_ref_frame_space`.
+    pub(crate) fn keep_golden_references(
+        &self,
+        frame_index: i32,
+        (mi_row, mi_col): (i32, i32),
+        sb_mi: i32,
+    ) -> [bool; 8] {
+        let mut keep = [false; 8];
+        if !self.tpl_stats_ready(frame_index) {
+            return keep;
+        }
+        let frame = &self.frames[frame_index as usize];
+        let start_row = mi_row - mi_row % sb_mi;
+        let start_col = mi_col - mi_col % sb_mi;
+        let step = 1 << self.tpl_stats_block_mis_log2;
+        let mut gains = [0i64; INTER_REFS_PER_FRAME];
+        for row in (start_row..(start_row + sb_mi).min(frame.mi_rows)).step_by(step) {
+            for col in (start_col..(start_col + sb_mi).min(frame.mi_cols)).step_by(step) {
+                let index = tpl_ptr_pos(row, col, frame.stride, self.tpl_stats_block_mis_log2);
+                let costs = &frame.stats[index as usize].pred_error;
+                let best = (1..INTER_REFS_PER_FRAME)
+                    .filter(|&ref_index| costs[ref_index] != 0)
+                    .fold(0, |best, next| {
+                        if costs[next] < costs[best] {
+                            next
+                        } else {
+                            best
+                        }
+                    });
+                gains[best] += costs[best] - costs[0];
+            }
+        }
+        let mut order = [1, 2, 3, 4, 5, 6];
+        order.sort_by_key(|&reference| (gains[reference], reference));
+        keep[0] = true;
+        keep[1] = true;
+        for (rank, reference) in order.into_iter().enumerate() {
+            if rank > 2
+                && (gains[reference] == 0
+                    || gains[reference].abs() < gains[order[rank - 1]].abs() / 8)
+            {
+                break;
+            }
+            keep[reference + 1] = true;
+        }
+        keep
+    }
+
+    /// Sum the prediction errors by reference over the current block.
+    pub(crate) fn inter_mode_costs(
+        &self,
+        frame_index: i32,
+        (mi_row, mi_col): (i32, i32),
+        (mi_height, mi_width): (i32, i32),
+    ) -> Option<[i64; INTER_REFS_PER_FRAME]> {
+        if !self.tpl_stats_ready(frame_index) {
+            return None;
+        }
+        let frame = &self.frames[frame_index as usize];
+        let step = 1 << self.tpl_stats_block_mis_log2;
+        let mut costs = [0; INTER_REFS_PER_FRAME];
+        for row in (mi_row..(mi_row + mi_height).min(frame.mi_rows)).step_by(step) {
+            for col in (mi_col..(mi_col + mi_width).min(frame.mi_cols)).step_by(step) {
+                let index = tpl_ptr_pos(row, col, frame.stride, self.tpl_stats_block_mis_log2);
+                for (cost, error) in costs.iter_mut().zip(frame.stats[index as usize].pred_error) {
+                    *cost += error;
+                }
+            }
+        }
+        Some(costs)
+    }
+
+    /// Average the inter and intra TPL costs over the block, as in
+    /// `calculate_cost_from_tpl_data`. The classifier requires a full SB.
+    pub(crate) fn intra_pruning_costs(
+        &self,
+        frame_index: i32,
+        (mi_row, mi_col): (i32, i32),
+        bsize: usize,
+        sb_size: usize,
+    ) -> Option<(i64, i64)> {
+        use crate::tx_search::{MI_SIZE_HIGH_B, MI_SIZE_WIDE_B};
+
+        if !self.tpl_stats_ready(frame_index) {
+            return None;
+        }
+        let frame = &self.frames[frame_index as usize];
+        let sb_mi = MI_SIZE_WIDE_B[sb_size] as i32;
+        let sb_row = mi_row - mi_row % sb_mi;
+        let sb_col = mi_col - mi_col % sb_mi;
+        if sb_row + sb_mi > frame.mi_rows || sb_col + sb_mi > frame.mi_cols {
+            return None;
+        }
+        let tpl_mi = i32::from(self.tpl_bsize_1d) / 4;
+        let width = MI_SIZE_WIDE_B[bsize] as i32 / tpl_mi;
+        let height = MI_SIZE_HIGH_B[bsize] as i32 / tpl_mi;
+        if width == 0 || height == 0 {
+            return None;
+        }
+
+        let start =
+            tpl_ptr_pos(mi_row, mi_col, frame.stride, self.tpl_stats_block_mis_log2) as usize;
+        let mut inter = -1;
+        let mut intra = -1;
+        for y in 0..height as usize {
+            let offset = start + y * frame.stride as usize;
+            for stats in &frame.stats[offset..offset + width as usize] {
+                inter += i64::from(stats.inter_cost) << TPL_DEP_COST_SCALE_LOG2;
+                intra += i64::from(stats.intra_cost) << TPL_DEP_COST_SCALE_LOG2;
+            }
+        }
+        let count = i64::from(width * height);
+        Some((inter / count, intra / count))
+    }
+
+    /// Whether GOOD fast-decode level 1 can bypass reference-frame MVs.
+    ///
+    /// The caller must have enabled temporal MVs for this frame and selected
+    /// level 1. The decision needs the current frame's TPL motion search
+    /// results, frame-global models and projected 8×8 motion field. An absent
+    /// motion field contributes no temporal predictors.
+    #[must_use]
+    pub fn should_disable_reference_mvs(
+        &self,
+        gf_frame_index: i32,
+        field: Option<aom_dsp::entropy::dv_ref::TplField<'_>>,
+        global_motion: &[aom_dsp::inter::warp::WarpedMotionParams; INTER_REFS_PER_FRAME],
+        (qindex, speed): (i32, i32),
+        (allow_high_precision, force_integer): (bool, bool),
+    ) -> bool {
+        use aom_dsp::entropy::dv_ref::{get_mv_projection, lower_mv_precision};
+
+        if !(1..=3).contains(&speed) || !self.tpl_stats_ready(gf_frame_index) {
+            return false;
+        }
+        let frame = &self.frames[gf_frame_index as usize];
+        let shift = self.tpl_stats_block_mis_log2;
+        let step = 1i32 << shift;
+        // GOOD speed 3 runs TPL with quarter-pel precision.
+        let allow_hp = allow_high_precision && speed < 3;
+        let lower = |(mut row, mut col)| {
+            lower_mv_precision(&mut row, &mut col, allow_hp, force_integer);
+            (row, col)
+        };
+        let mv_pair = |mv: Mv| (i32::from(mv.row), i32::from(mv.col));
+        let stats = |row, col| &frame.stats[tpl_ptr_pos(row, col, frame.stride, shift) as usize];
+        let in_frame =
+            |row, col| (0..frame.mi_rows).contains(&row) && (0..frame.mi_cols).contains(&col);
+        let spatial = [
+            (-step, 0),
+            (0, -step),
+            (-step, step),
+            (-step, -step),
+            (-2 * step, 0),
+            (0, -2 * step),
+            (-3 * step, 0),
+            (0, -3 * step),
+        ];
+        let temporal = [(0, 0), (0, 2), (2, 0), (2, 2), (4, -2), (4, 4), (2, 4)];
+        let mut spatial_error = 0u64;
+        let mut best_error = 0u64;
+        for row in (0..frame.mi_rows).step_by(step as usize) {
+            for col in (0..frame.mi_cols).step_by(step as usize) {
+                let block = stats(row, col);
+                let Ok(reference) = usize::try_from(block.ref_frame_index[0]) else {
+                    continue;
+                };
+                let (mv_row, mv_col) = lower(mv_pair(block.mv[reference]));
+                let err = |(r, c): (i32, i32)| (mv_row - r).abs() + (mv_col - c).abs();
+                let model = &global_motion[reference];
+                let global_mv = if model.wmtype > crate::global_motion::TRANSLATION {
+                    const BLOCK_16X16: usize = 6;
+                    crate::global_motion::block_motion_vector(
+                        model,
+                        (row, col),
+                        BLOCK_16X16,
+                        allow_hp,
+                        force_integer,
+                    )
+                } else {
+                    (0, 0)
+                };
+                let mut best_spatial = err(global_mv);
+                for (dr, dc) in spatial {
+                    if in_frame(row + dr, col + dc) {
+                        let mv = stats(row + dr, col + dc).mv[reference];
+                        best_spatial = best_spatial.min(err(lower(mv_pair(mv))));
+                    }
+                }
+                let mut best = best_spatial;
+                if let Some(field) = field {
+                    for (dr, dc) in temporal {
+                        let (r, c) = (row + dr, col + dc);
+                        if in_frame(r, c) {
+                            let cell =
+                                field.cells[(r as usize >> 1) * field.stride + (c as usize >> 1)];
+                            if cell.valid {
+                                let mv = get_mv_projection(
+                                    i32::from(cell.row),
+                                    i32::from(cell.col),
+                                    field.cur_offset[reference + 1],
+                                    i32::from(cell.ref_frame_offset),
+                                );
+                                best = best.min(err(lower(mv)));
+                            }
+                        }
+                    }
+                }
+                spatial_error += best_spatial as u64;
+                best_error += best as u64;
+            }
+        }
+        let index = (speed - 1) as usize;
+        let min = [0.084f32, 0.087, 0.126][index];
+        let max = [0.140f32, 0.150, 0.182][index];
+        let threshold = min + (max - min) * (MAXQ - qindex) as f32 / MAXQ as f32;
+        (spatial_error - best_error) as f32 <= threshold * spatial_error as f32
+    }
+
     /// `get_frame_importance` (tpl_model.c:1942, static) — how much the rest
     /// of the GOP depends on this frame.
     ///
@@ -489,6 +774,14 @@ impl TplParams {
     ///   not the grid's own `width`/`height`.
     #[must_use]
     fn get_frame_importance(&self, gf_frame_index: i32) -> f64 {
+        self.log_frame_importance(gf_frame_index).exp()
+    }
+
+    pub(crate) fn frame_r0(&self, gf_frame_index: i32) -> f64 {
+        (-self.log_frame_importance(gf_frame_index)).exp()
+    }
+
+    fn log_frame_importance(&self, gf_frame_index: i32) -> f64 {
         let tpl_frame = &self.frames[gf_frame_index as usize];
         let tpl_stride = tpl_frame.stride;
         let shift = self.tpl_stats_block_mis_log2;
@@ -520,7 +813,17 @@ impl TplParams {
             }
             row += step;
         }
-        ((mc_dep_cost_base - intra_cost_base) / cbcmp_base).exp()
+        (mc_dep_cost_base - intra_cost_base) / cbcmp_base
+    }
+
+    /// LAP projects the first frame's TPL ratio across this short shown GOP.
+    /// The first-pass blend uses the TPL boost alone for these one- or
+    /// two-frame groups.
+    pub(crate) fn low_delay_boost_index(&self) -> i32 {
+        let group_factor = (self.frames.len() as f64).sqrt();
+        let projection = 200.0 + 10.0 * group_factor;
+        let boost = (projection * self.get_frame_importance(0)).round_ties_even() as i32;
+        (boost / 100).min(15)
     }
 
     /// `av1_tpl_get_qstep_ratio` (tpl_model.c:2418) — the multiplier applied

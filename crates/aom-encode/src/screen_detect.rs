@@ -1,7 +1,8 @@
 //! `estimate_screen_content_antialiasing_aware` (av1/encoder/encoder.c:2222) —
 //! the `AOM_SCREEN_DETECTION_ANTIALIASING_AWARE` screen-content detector
 //! libaom runs on the UNFILTERED source luma BEFORE the frame search
-//! (`av1_set_screen_content_options`, :2439; the default mode).
+//! (`av1_set_screen_content_options`). ALLINTRA uses the anti-aliasing-aware
+//! detector by default, while GOOD uses the standard detector.
 //!
 //! It walks the luma plane in 16x16 blocks (partial edge blocks skipped; a
 //! checkerboard of every other block, each weighed twice, under
@@ -99,6 +100,51 @@ impl ScreenContentDecision {
             is_screen_content_type: true,
             ..Self::detection_disabled()
         }
+    }
+}
+
+/// `estimate_screen_content` (encoder.c), the default GOOD detector.
+pub(crate) fn estimate_screen_content_standard(
+    src: &[u16],
+    stride: usize,
+    width: usize,
+    height: usize,
+    bd: u8,
+) -> ScreenContentDecision {
+    let area = (width * height) as i64;
+    let mut count_palette = 0;
+    let mut count_intrabc = 0;
+    let mut block = [0; BLOCK * BLOCK];
+    for row in (0..height / BLOCK).map(|i| i * BLOCK) {
+        for col in (0..width / BLOCK).map(|i| i * BLOCK) {
+            let offset = row * stride + col;
+            for (r, samples) in block.chunks_exact_mut(BLOCK).enumerate() {
+                let start = offset + r * stride;
+                for (sample, &source) in samples.iter_mut().zip(&src[start..start + BLOCK]) {
+                    *sample = (source >> (bd - 8)) as u8;
+                }
+            }
+            let (_, count) =
+                count_colors_with_threshold(&block, BLOCK, BLOCK, BLOCK, SIMPLE_COLOR_THRESH);
+            if (2..=SIMPLE_COLOR_THRESH).contains(&count) {
+                count_palette += 1;
+                if perpixel_variance_y(src, offset, stride, BLOCK_16X16, bd) > 0 {
+                    count_intrabc += 1;
+                }
+            }
+        }
+    }
+    let allow_screen_content_tools = count_palette * BLOCK_AREA * 10 > area;
+    let allow_intrabc = allow_screen_content_tools && count_intrabc * BLOCK_AREA * 12 > area;
+    ScreenContentDecision {
+        allow_screen_content_tools,
+        allow_intrabc,
+        is_screen_content_type: allow_intrabc
+            || (count_palette * BLOCK_AREA * 10 > area * 4
+                && count_intrabc * BLOCK_AREA * 30 > area),
+        count_palette,
+        count_intrabc,
+        count_photo: 0,
     }
 }
 

@@ -7392,8 +7392,9 @@ fn mb_modes_kf_fc_multi_block_roundtrips_with_ctx_diversity() {
     use aom_dsp::entropy::dec::OdEcDec;
     use aom_dsp::entropy::enc::OdEcEnc;
     use aom_dsp::entropy::partition::{
-        filter_intra_allowed, get_uv_mode, is_directional_mode, read_mb_modes_kf_fc,
-        use_angle_delta, write_mb_modes_kf_fc, KfBlockState, MbModeInfoKf, MiNbrKf,
+        filter_intra_allowed, get_uv_mode, is_directional_mode, read_intra_block_mode_info_fc,
+        read_mb_modes_kf_fc, use_angle_delta, write_intra_block_mode_info_fc, write_mb_modes_kf_fc,
+        KfBlockState, MbModeInfoKf, MiNbrKf,
     };
     let mut rng = Rng(0xfc_c0de_57c7_0002u64);
     let mut kf_y_cells = [[false; 5]; 5];
@@ -7566,6 +7567,64 @@ fn mb_modes_kf_fc_multi_block_roundtrips_with_ctx_diversity() {
             (sd.cdef_transmitted, sd.current_base_qindex),
             "multi-block carries"
         );
+        // P-frame intra prediction modes use a separate Y CDF selected by
+        // block size and the same angle, chroma, and filter-intra CDFs.
+        let mut inter_enc = OdEcEnc::new();
+        let mut inter_fe = f0.clone();
+        let mut y_enc = aom_dsp::entropy::default_cdfs::DEFAULT_Y_MODE;
+        for (bsize, chroma_ref, cfl_allowed, above, left, info) in &plan {
+            se.bsize = *bsize;
+            se.is_chroma_ref = *chroma_ref;
+            se.cfl_allowed = *cfl_allowed;
+            write_intra_block_mode_info_fc(
+                &mut inter_enc,
+                info,
+                &mut inter_fe,
+                &se,
+                &mut y_enc[(*bsize / 3 - 1).min(3)],
+                enable_fi,
+                above.is_some(),
+                left.is_some(),
+                None,
+                None,
+            );
+        }
+        let inter_bytes = inter_enc.done().to_vec();
+        let mut inter_dec = OdEcDec::new(&inter_bytes);
+        let mut inter_fd = f0.clone();
+        let mut y_dec = aom_dsp::entropy::default_cdfs::DEFAULT_Y_MODE;
+        for (bsize, chroma_ref, cfl_allowed, above, left, info) in &plan {
+            sd.bsize = *bsize;
+            sd.is_chroma_ref = *chroma_ref;
+            sd.cfl_allowed = *cfl_allowed;
+            let mut got = MbModeInfoKf {
+                y_mode: 0,
+                angle_delta_y: 0,
+                uv_mode: 0,
+                cfl_alpha_idx: 0,
+                cfl_joint_sign: 0,
+                angle_delta_uv: 0,
+                use_filter_intra: 0,
+                filter_intra_mode: 0,
+                ..info.clone()
+            };
+            read_intra_block_mode_info_fc(
+                &mut inter_dec,
+                &mut inter_fd,
+                &mut sd,
+                &mut y_dec[(*bsize / 3 - 1).min(3)],
+                enable_fi,
+                above.is_some(),
+                left.is_some(),
+                None,
+                None,
+                &mut got,
+            );
+            assert_eq!(&got, info, "intra prediction modes in a P frame");
+        }
+        assert_fc_eq(&inter_fe, &inter_fd, "P-frame intra mode CDFs");
+        assert_eq!(y_enc, y_dec);
+        assert_eq!(inter_fe.kf_y, f0.kf_y);
         // tally which context instances adapted (differ from the initial fill)
         for ((flag, new), old) in kf_y_cells
             .iter_mut()

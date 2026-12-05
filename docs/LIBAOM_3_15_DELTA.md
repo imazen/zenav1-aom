@@ -1,5 +1,26 @@
 # libaom 3.15 update history
 
+## Low-complexity decode and the GOOD video encoder
+
+Libaom enables `--enable-low-complexity-decode=1` for GOOD video at speeds 1–3
+with a configured short edge of 608–1080 pixels and sharpness other than 3.
+The coded-size overrides apply to portrait frames at 608–1080 pixels and
+landscape or square frames at 720–1080 pixels. Eligibility and the per-frame
+speed-feature overrides are ported in `low_complexity_decode.rs`. The
+differential test drives libaom's three exported speed-feature setters over
+384 frame cases. The Rust inter search consumes the sharper-interpolation
+override and the split comparison penalty when supplied with the settings.
+
+The public `LowDelayGoodEncoder` emits displayed-reference video at GOOD
+speeds 0–3. The `LookaheadGoodEncoder` supports speeds 1–3 with TPL,
+temporal filtering, and fixed groups with hidden alternate references. Both
+take a `GoodVideoConfig` and expose the fast-decode control.
+
+The oracle tests pin moving and static inputs, multiple reference slots,
+postfilters, and portrait and landscape dimensions. See the README for the
+tested combinations. A 720×720 five-frame cut of the moving witness still
+diverges from libaom in the hidden alternate-reference frame.
+
 ## v3.15.1 → v3.15.3
 
 The C oracle is pinned to v3.15.3 (`b141d9c4`). The Rust port follows the
