@@ -1,12 +1,16 @@
 # zenav1-aom-encode
 
-The AV1 encoder for the pure-Rust, bit-exact
-[libaom](https://aomedia.googlesource.com/aom) v3.14.1 port: the RD
-partition/mode/tx search, forward transform + quantize + entropy coding, and
-bitstream pack, over the [`zenav1-aom-dsp`](https://crates.io/crates/zenav1-aom-dsp)
-kernels. The all-intra (usage=2) KEY-frame path byte-matches real `aomenc` across
-`--cpu-used 0..9`; inter-frame encode is an early skeleton. `#![forbid(unsafe_code)]`,
-no C toolchain, no `build.rs`.
+Pure-Rust AV1 encoding tested against libaom v3.15.3. The encoder implements
+partition, mode and transform search, quantization, entropy coding and
+bitstream packing on the [`zenav1-aom-dsp`](https://crates.io/crates/zenav1-aom-dsp)
+kernels. The all-intra (usage=2) key-frame path byte-matches `aomenc` across
+`--cpu-used 0..9`. The encoder forbids unsafe code and builds without a C toolchain.
+
+`video::LowDelayGoodEncoder` accepts fixed-format planar frames in display
+order and emits one AV1 temporal unit per call. It supports one-pass fixed
+quality, a single tile and translational inter prediction at GOOD speeds 0–3.
+The fast-decode option follows libaom's eligibility checks for speed, frame
+size and sharpness.
 
 Most consumers want the [`zenav1-aom`](https://crates.io/crates/zenav1-aom) facade.
 Status is in [STATUS.md](https://github.com/imazen/zenav1-aom/blob/main/STATUS.md)

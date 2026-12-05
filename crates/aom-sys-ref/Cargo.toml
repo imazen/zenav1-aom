@@ -7,6 +7,7 @@ description = "FFI bindings to the pinned C libaom v3.14.1 — ORACLE ONLY (test
 # Dev / differential-harness only — never published (invariant: no published
 # crate links C; this stays a dev-dependency of the shipping crates).
 publish = false
+links = "zenav1_aom_oracle"
 
 [lib]
 # Short lib name kept after the package rename to zenav1-aom-sys-ref, so every

@@ -354,6 +354,7 @@ fn port_encode_p_tile_with_mode(
         ref_frame0: LAST_FRAME as i8,
         inter_mode: mode,
         mode_context: refs.mode_context,
+        motion: None,
     };
     write_inter_leaf_mode_info(
         &mut enc,

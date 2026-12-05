@@ -82,24 +82,6 @@ fn nn_predict_1layer<const N: usize>(
     out
 }
 
-/// `av1_nn_softmax` (ml.c): numerically-stable softmax (max-subtract, clamp
-/// the shifted input to >= -10.0 before `expf` "to prevent FE_UNDERFLOW
-/// errors" per the C comment).
-fn softmax3(input: [f32; w::NEW_LABEL_SIZE]) -> [f32; w::NEW_LABEL_SIZE] {
-    let max_input = input[0].max(input[1]).max(input[2]);
-    let mut out = [0f32; w::NEW_LABEL_SIZE];
-    let mut sum = 0f32;
-    for i in 0..w::NEW_LABEL_SIZE {
-        let normalized = (input[i] - max_input).max(-10.0);
-        out[i] = normalized.exp();
-        sum += out[i];
-    }
-    for x in out.iter_mut() {
-        *x /= sum;
-    }
-    out
-}
-
 /// Per-bsize weight-table bundle (`convert_bsize_to_idx` restricted to the
 /// 3 reachable 4-way square bsizes: 16x16/32x32/64x64).
 struct Tables {
@@ -316,7 +298,7 @@ pub fn predict_4partition_prune(
 
     let score =
         nn_predict_1layer::<{ w::NEW_LABEL_SIZE }>(&features, t.w0, t.b0, t.hidden, t.w1, t.b1);
-    let probs = softmax3(score);
+    let probs = crate::cnn_partition::nn::softmax(score);
 
     let thresh_idx = (level_index as usize * 3 + res_idx) * 5 + t.bsize_idx;
     let search_thresh = w::SEARCH_THRESH[thresh_idx];

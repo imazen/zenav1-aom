@@ -780,12 +780,16 @@ impl KeyFrameConfig {
     /// The encoder calls this same validator. This reports configuration
     /// support, not a promise about source-buffer validity or allocation.
     pub fn validate_configuration(&self) -> Result<(), KeyFrameError> {
-        let cfg = self;
-        if cfg.usage != 2 {
+        if self.usage != 2 {
             return Err(KeyFrameError::Unsupported(
                 "usage: only AOM_USAGE_ALL_INTRA (2) is gated",
             ));
         }
+        self.validate_frame_parameters()
+    }
+
+    pub(crate) fn validate_frame_parameters(&self) -> Result<(), KeyFrameError> {
+        let cfg = self;
         if !(0..=9).contains(&cfg.cpu_used) {
             return Err(KeyFrameError::Unsupported("cpu_used: must be 0..=9"));
         }
@@ -1705,7 +1709,38 @@ pub fn derive_frame_header(
 ) -> FrameHeaderObu {
     let s = &seq.seq_header;
     let cc = &seq.color_config;
-    let base_qindex = crate::rc::base_qindex_from_cq(cfg.cq_level);
+    let superres = cfg.superres_denom != 0;
+    let coded_w = cfg.coded_width() as i32;
+    let allintra = cfg.usage == 2;
+    let base_qindex = if !allintra && !seq.still_picture {
+        use crate::ratectrl::{FrameQParams, SuperresMode};
+
+        let frame = FrameQParams {
+            bit_depth: cfg.bit_depth,
+            coded_width: coded_w,
+            coded_height: s.max_frame_height,
+            width: coded_w,
+            height: s.max_frame_height,
+            rtc_mode: false,
+            screen_content: sct.is_screen_content_type,
+            superres_mode: if superres {
+                SuperresMode::Fixed
+            } else {
+                SuperresMode::None
+            },
+            superres_denom: if superres {
+                i32::from(cfg.superres_denom)
+            } else {
+                8
+            },
+            large_scale: false,
+            refresh_golden: false,
+            refresh_alt_ref: false,
+        };
+        crate::rc::base_qindex_lowdelay_key_from_cq(cfg.cq_level, &frame)
+    } else {
+        crate::rc::base_qindex_from_cq(cfg.cq_level)
+    };
     // `av1_set_quantizer` (av1_quantize.c:878): the chroma delta-q ramps (under
     // `--enable-chroma-deltaq`, per tune and subsampling) and the frame QM
     // levels (`aom_get_qmlevel_allintra` / `_luma_ssimulacra2` / `_444_chroma`
@@ -1717,7 +1752,7 @@ pub fn derive_frame_header(
         qm_max,
         base_qindex,
         cfg.quality.chroma_deltaq,
-        /*is_allintra=*/ true,
+        /*is_allintra=*/ allintra,
         cfg.quality.tune.quant_tuning(),
         cfg.ss_x as i32,
         cfg.ss_y as i32,
@@ -1738,8 +1773,6 @@ pub fn derive_frame_header(
     // (a chroma delta at q == 0 is not produced by any ramp).
     let coded_lossless =
         base_qindex == 0 && (qs.y_dc_delta_q, u_dc, u_ac, v_dc, v_ac) == (0, 0, 0, 0, 0);
-    let superres = cfg.superres_denom != 0;
-    let coded_w = cfg.coded_width() as i32;
     let grain = cfg.film_grain.map(|mut g| {
         // Context fields are NOT in a grain table — C derives them from the
         // seq/frame header (`av1_add_film_grain` context).
@@ -1904,9 +1937,8 @@ pub fn derive_frame_header(
         film_grain_params_present: grain.is_some(),
         film_grain: grain.unwrap_or_default(),
         large_scale: false,
-        // `refresh_frame_context == REFRESH_FRAME_CONTEXT_DISABLED` for the
-        // reduced still-picture header (nothing coded).
-        refresh_frame_context_disabled: true,
+        refresh_frame_context_disabled: seq.reduced_still_picture_hdr
+            || cfg.tools.cdf_update_mode == 0,
         inter_ref: Default::default(),
         frame_size_with_refs: Default::default(),
         cur_frame_force_integer_mv: false,
@@ -1918,11 +1950,10 @@ pub fn derive_frame_header(
     }
 }
 
-/// `txb_split_count` (`partition_search.c:517` / `:555`) for an all-intra
-/// frame: the number of CODED leaves whose winning uniform `tx_size` is not the
-/// block's `max_txsize_rect_lookup[bsize]`. Both C increment sites reduce to
-/// that test on the intra path (the `is_inter` arms are unreachable here), so
-/// it is computable straight off the picked trees without a second pack.
+/// Count coded leaves whose transform is smaller than their block maximum.
+/// This is libaom's `txb_split_count` on the intra path. On the inter path
+/// each leaf can have multiple splits. The frame header needs to know
+/// whether the count is zero.
 ///
 /// Used for `av1_encode_frame`'s post-frame `tx_mode` flip
 /// (`encodeframe.c:2797`): `TX_MODE_SELECT && txb_split_count == 0` →
@@ -1984,7 +2015,13 @@ pub fn txb_split_count(
 /// `[BLOCK_64X64] == TX_64X64` — depths 3 and 4, which trip the assert. C
 /// never sees that pair because C takes the `else` arm and never walks.
 fn count_leaf(n: &mut u32, w: &LeafWinner) {
-    if w.tx_size != crate::tx_search::MAX_TXSIZE_RECT_LOOKUP[w.bsize] {
+    let max_tx = crate::tx_search::MAX_TXSIZE_RECT_LOOKUP[w.bsize];
+    let smaller_tx = if w.is_inter && !w.skip_txfm {
+        w.inter_tx_size.iter().any(|&tx| tx != max_tx)
+    } else {
+        w.tx_size != max_tx
+    };
+    if smaller_tx {
         *n += 1;
     }
 }
@@ -2256,6 +2293,7 @@ fn scm_trial_run_pass(
     let delta_q_res = deltaq.as_ref().map_or(0, |d| d.delta_q_res);
     let mut env = SbEncodeEnv {
         ref_frame: None,
+        do_border_pad: false,
         sb_size: inp.sb_block,
         mi_rows: inp.mi_rows,
         mi_cols: inp.mi_cols,
@@ -2929,8 +2967,92 @@ pub fn encode_key_frame_with(
     opts: &EncodeConfig<'_>,
 ) -> Result<Vec<u8>, KeyFrameError> {
     cfg.validate_configuration()?;
-    cfg.check_limits(&opts.limits)?;
-    opts.check_alloc_budget(cfg.estimate().peak_memory_bytes)?;
+    encode_key_frame_impl(planes, cfg, opts, derive_sequence_header(cfg), None, false)
+        .map(|frame| frame.unit)
+}
+
+/// Encode the first temporal unit of the low-delay GOOD differential fixture.
+#[cfg(feature = "__internals")]
+pub fn encode_lowdelay_good_key_frame(
+    planes: KeyFramePlanes<'_>,
+    cfg: &KeyFrameConfig,
+    opts: &EncodeConfig<'_>,
+    fps: f64,
+    low_complexity_decode: bool,
+) -> Result<Vec<u8>, KeyFrameError> {
+    encode_lowdelay_good_key_frame_impl(
+        planes,
+        cfg,
+        opts,
+        fps,
+        low_complexity_decode,
+        false,
+        false,
+        false,
+    )
+    .map(|frame| frame.unit)
+}
+
+pub(crate) struct EncodedKeyFrame {
+    pub(crate) unit: Vec<u8>,
+    pub(crate) reference: Option<(FrameHeaderObu, crate::inter_frame::RefFrame)>,
+    pub(crate) context: Option<crate::inter_frame::PFrameContext>,
+}
+
+pub(crate) fn encode_lowdelay_good_key_frame_impl(
+    planes: KeyFramePlanes<'_>,
+    cfg: &KeyFrameConfig,
+    opts: &EncodeConfig<'_>,
+    fps: f64,
+    low_complexity_decode: bool,
+    keep_reference: bool,
+    enable_reference_mvs: bool,
+    enable_warped_motion: bool,
+) -> Result<EncodedKeyFrame, KeyFrameError> {
+    if cfg.usage != 0 || !(0..=3).contains(&cfg.cpu_used) {
+        return Err(KeyFrameError::Unsupported(
+            "low-delay key frame requires GOOD speed 0 through 3",
+        ));
+    }
+    cfg.validate_frame_parameters()?;
+    if keep_reference && cfg.superres_denom != 0 {
+        return Err(KeyFrameError::Unsupported("scaled video references"));
+    }
+    let low_complexity_decode = crate::low_complexity_decode::LowComplexityDecode::for_encoder(
+        low_complexity_decode,
+        EncMode::Good,
+        cfg.cpu_used,
+        cfg.width,
+        cfg.height,
+        cfg.quality.sharpness as u8,
+    )
+    .and_then(|mode| {
+        mode.for_frame(
+            cfg.coded_width(),
+            cfg.height,
+            crate::ref_gop::FrameType::Key,
+            FrameUpdateType::Kf,
+            1,
+        )
+        .hd
+    });
+    let mut seq = crate::inter_frame::derive_lowdelay_video_sequence_header(cfg, fps);
+    seq.seq_header.enable_ref_frame_mvs = enable_reference_mvs;
+    seq.seq_header.enable_warped_motion = enable_warped_motion;
+    encode_key_frame_impl(
+        planes,
+        cfg,
+        opts,
+        seq,
+        low_complexity_decode,
+        keep_reference,
+    )
+}
+
+pub(crate) fn validate_planes(
+    planes: KeyFramePlanes<'_>,
+    cfg: &KeyFrameConfig,
+) -> Result<(), KeyFrameError> {
     let (w, h) = (cfg.width, cfg.height);
     let (cw, ch) = cfg.chroma_dims();
     if planes.y.len() != w * h {
@@ -2970,9 +3092,24 @@ pub fn encode_key_frame_with(
             });
         }
     }
+    Ok(())
+}
 
+fn encode_key_frame_impl(
+    planes: KeyFramePlanes<'_>,
+    cfg: &KeyFrameConfig,
+    opts: &EncodeConfig<'_>,
+    seq: SequenceHeaderObu,
+    low_complexity_decode: Option<crate::low_complexity_decode::HdOverrides>,
+    keep_reference: bool,
+) -> Result<EncodedKeyFrame, KeyFrameError> {
+    cfg.check_limits(&opts.limits)?;
+    opts.check_alloc_budget(cfg.estimate().peak_memory_bytes)?;
+    validate_planes(planes, cfg)?;
+    let (w, h) = (cfg.width, cfg.height);
+    let (cw, ch) = cfg.chroma_dims();
     // ---- headers ---------------------------------------------------------
-    let seq = derive_sequence_header(cfg);
+    let allintra = cfg.usage == 2;
     let mib_size_log2 = if cfg.sb_size_128 { 5u32 } else { 4u32 }; // SB128 / SB64
     let bd = cfg.bit_depth;
     let tools = &cfg.tools;
@@ -3285,7 +3422,11 @@ pub fn encode_key_frame_with(
         FrameUpdateType::Kf,
         qindex,
         quality.tune.metric(),
-        EncMode::Allintra,
+        if allintra {
+            EncMode::Allintra
+        } else {
+            EncMode::Good
+        },
     );
     let tune = crate::TuneKnobs {
         use_qm_dist_metric: quality.qm_dist_metric,
@@ -3303,21 +3444,20 @@ pub fn encode_key_frame_with(
     // `av1_set_speed_features_qindex_dependent` (:2872) — C's second and third
     // passes, both framesize-blind in the `set_allintra` setter itself. Both
     // read `cm->width`, which under superres is the CODED width.
-    sf.apply_allintra_framesize_dependent(enc_w, h, speed);
-    sf.apply_allintra_qindex_dependent(enc_w, h, qindex, speed);
-    // `prune_tx_type_using_stats`: ALLINTRA sets 1 at speed >= 2 and 2 at
-    // speed >= 4, but ONLY `is_480p_or_larger` (speed_features.c:261/299).
-    sf.prune_tx_type_using_stats = if enc_w.min(h) >= 480 {
-        if speed >= 4 {
-            2
-        } else if speed >= 2 {
-            1
-        } else {
+    if allintra {
+        sf.apply_allintra_framesize_dependent(enc_w, h, speed);
+        sf.apply_allintra_qindex_dependent(enc_w, h, qindex, speed);
+        // ALLINTRA enables tx-type stats pruning from speed 2 at 480p.
+        sf.prune_tx_type_using_stats = if enc_w.min(h) < 480 || speed < 2 {
             0
-        }
+        } else if speed >= 4 {
+            2
+        } else {
+            1
+        };
     } else {
-        0
-    };
+        sf.apply_good_key_frame_overrides(speed, enc_w.min(h));
+    }
 
     // ---- delta-q (`setup_delta_q`, encodeframe.c:316-375) -----------------
     // The per-superblock qindex is re-derived INSIDE the search/pack walk (the
@@ -3463,6 +3603,7 @@ pub fn encode_key_frame_with(
 
     let mut env = SbEncodeEnv {
         ref_frame: None,
+        do_border_pad: false,
         sb_size: sb_block,
         mi_rows,
         mi_cols,
@@ -3517,7 +3658,7 @@ pub fn encode_key_frame_with(
         } else {
             tools.trellis.opt()
         },
-        use_chroma_trellis_rd_mult: true,
+        use_chroma_trellis_rd_mult: sf.use_chroma_trellis_rd_mult,
         coeff_costs_y: &real.coeff_costs_y,
         coeff_costs_uv: &real.coeff_costs_uv,
         txfm_partition_costs: [[0i32; 2]; 21],
@@ -3649,7 +3790,7 @@ pub fn encode_key_frame_with(
             vbp: crate::var_part::VbpSf {
                 force_large_partition_blocks_intra: sf.force_large_partition_blocks_intra != 0,
                 var_part_split_threshold_shift: sf.var_part_split_threshold_shift,
-                allintra: true,
+                allintra,
             },
             // `is_4k_or_larger` = `AOMMIN(cm->width, cm->height) >= 2160`.
             is_4k_or_larger: enc_w.min(h) >= 2160,
@@ -3674,7 +3815,7 @@ pub fn encode_key_frame_with(
         cfl_costs: &real.cfl_costs,
         partition_costs: &real.partition_costs,
         partition_cdfs: &real.partition_cdf,
-        allintra: true,
+        allintra,
         speed,
         qindex,
         enable_filter_intra,
@@ -4031,7 +4172,7 @@ pub fn encode_key_frame_with(
     // `frame_lf_sharpness` (picklpf.c:220-247): `--sharpness` under ALLINTRA,
     // with the optional qindex-adaptive cap `--enable-adaptive-sharpness`.
     let lf_sharpness = crate::lf_search::frame_lf_sharpness(
-        true,
+        allintra,
         quality.tune != Tune::Psnr,
         quality.sharpness,
         quality.adaptive_sharpness,
@@ -4068,11 +4209,12 @@ pub fn encode_key_frame_with(
         // bit-identical: every trial SSE is the same integer either way).
         let lf_bufs = lf_frame.stage_lowbd();
         let lf_frame8 = lf_frame.as_lowbd(&lf_bufs);
-        let levels = pick_filter_level_mt(&lf_frame8, true, lf_sharpness, speed >= 4, n_workers);
+        let levels =
+            pick_filter_level_mt(&lf_frame8, allintra, lf_sharpness, speed >= 4, n_workers);
         recon8 = Some(lf_bufs);
         levels
     } else {
-        pick_filter_level_mt(&lf_frame, true, lf_sharpness, speed >= 4, n_workers)
+        pick_filter_level_mt(&lf_frame, allintra, lf_sharpness, speed >= 4, n_workers)
     };
     // `loopfilter_frame` is wrapped whole in `if (!cm->features.allow_intrabc)`
     // (encoder.c:3780), so an IntraBC frame never runs `av1_pick_filter_level`
@@ -4116,7 +4258,7 @@ pub fn encode_key_frame_with(
     let mut deblocked_y = Vec::new();
     let mut deblocked_u = Vec::new();
     let mut deblocked_v = Vec::new();
-    if postfilter {
+    if postfilter || (keep_reference && !p.allow_intrabc && !coded_lossless) {
         // `loop_filter_frame` no-ops per plane on a zero level, exactly like
         // C's apply site (`encoder.c:2887`).
         let lf_runs = derived_lf.filter_level[0] != 0 || derived_lf.filter_level[1] != 0;
@@ -4220,9 +4362,7 @@ pub fn encode_key_frame_with(
 
     phase_mark!("cdef");
     // ---- CDEF: search on the deblocked recon, then APPLY it ---------------
-    let mut cur_y = Vec::new();
-    let mut cur_u = Vec::new();
-    let mut cur_v = Vec::new();
+    let mut post_cdef = None;
     let cdef_pack = if postfilter && cfg.enable_cdef {
         // `CDEF_ADAPTIVE` (`--enable-cdef=3`, the tune bundle): `apply_adaptive_cdef`
         // needs AOM_Q (always here). C compares `rc_cfg.cq_level`, which
@@ -4236,9 +4376,9 @@ pub fn encode_key_frame_with(
             .cdef_adaptive
             .then_some(crate::pickcdef::CdefAdaptive {
                 cq_level: crate::rc::quantizer_to_qindex(cfg.cq_level),
-                zero_low_strengths: qindex <= 140,
+                zero_low_strengths: (allintra || quality.tune != Tune::Psnr) && qindex <= 140,
             });
-        let cdef_res = crate::pickcdef::av1_cdef_search_adaptive(
+        let cdef_res = crate::pickcdef::av1_cdef_search_with_decode_adaptation(
             &CdefSearchFrame {
                 recon_y: &deblocked_y,
                 recon_u: &deblocked_u,
@@ -4259,19 +4399,25 @@ pub fn encode_key_frame_with(
             },
             sf.cdef_pick_method,
             adaptive,
+            low_complexity_decode
+                .filter(|sf| sf.adaptive_cdef_mode > 0)
+                .map(|_| 1),
         );
         p.cdef.cdef_damping = cdef_res.cdef_damping;
         p.cdef.cdef_bits = cdef_res.cdef_bits;
         p.cdef.nb_cdef_strengths = cdef_res.nb_cdef_strengths;
         p.cdef.cdef_strengths = cdef_res.cdef_strengths;
         p.cdef.cdef_uv_strengths = cdef_res.cdef_uv_strengths;
-        // `av1_cdef_frame` — only needed as the LR search's input; when
-        // restoration is off nothing reads the filtered pixels (phase 2
-        // re-encodes from the source), so the apply is skipped.
-        if seq.seq_header.enable_restoration {
-            cur_y = deblocked_y.clone();
-            cur_u = deblocked_u.clone();
-            cur_v = deblocked_v.clone();
+        // CDEF output feeds restoration search and the video reference.
+        let do_cdef = cdef_res.cdef_bits != 0
+            || cdef_res.cdef_strengths[0] != 0
+            || cdef_res.cdef_uv_strengths[0] != 0;
+        if seq.seq_header.enable_restoration || (keep_reference && do_cdef) {
+            let [mut cur_y, mut cur_u, mut cur_v] = [
+                deblocked_y.clone(),
+                deblocked_u.clone(),
+                deblocked_v.clone(),
+            ];
             let skip: Vec<bool> = mi_grid.iter().map(|m| m.skip_txfm).collect();
             cdef_frame(
                 &mut cur_y,
@@ -4293,6 +4439,7 @@ pub fn encode_key_frame_with(
                     unit_strength: &cdef_res.unit_strength,
                 },
             );
+            post_cdef = Some([cur_y, cur_u, cur_v]);
         }
         Some(CdefPackState {
             cdef_bits: cdef_res.cdef_bits as u32,
@@ -4313,11 +4460,9 @@ pub fn encode_key_frame_with(
     let lr_stage = postfilter && seq.seq_header.enable_restoration && !coded_lossless;
     let lr_outcome = if lr_stage {
         // With CDEF off the post-CDEF frame IS the deblocked frame.
-        let (lr_cur_y, lr_cur_u, lr_cur_v) = if cfg.enable_cdef {
-            (&cur_y, &cur_u, &cur_v)
-        } else {
-            (&deblocked_y, &deblocked_u, &deblocked_v)
-        };
+        let [lr_cur_y, lr_cur_u, lr_cur_v] = post_cdef
+            .as_ref()
+            .map_or([&deblocked_y, &deblocked_u, &deblocked_v], |p| p.each_ref());
         // Costs come from the FRAME-INIT LR CDFs (nothing adapts them before
         // the search in C); rdmult is the frame rdmult.
         let fc0 = KfFrameContext::default_for_qindex(qindex);
@@ -4382,17 +4527,62 @@ pub fn encode_key_frame_with(
             sgrproj_restore_cost: sgrproj_cost,
             switchable_restore_cost: switchable_cost,
             threads: n_workers,
-            sf: crate::speed_features::lr_search_sf_allintra(
-                speed,
-                qindex,
-                enc_w,
-                h,
-                sct.allow_screen_content_tools,
-            ),
+            sf: if !allintra {
+                let mut sf = crate::speed_features::lr_search_sf_good(
+                    speed,
+                    qindex,
+                    enc_w,
+                    h,
+                    sct.allow_screen_content_tools,
+                );
+                if let Some(decode) = low_complexity_decode {
+                    decode.apply_restoration(&mut sf);
+                }
+                sf
+            } else {
+                crate::speed_features::lr_search_sf_allintra(
+                    speed,
+                    qindex,
+                    enc_w,
+                    h,
+                    sct.allow_screen_content_tools,
+                )
+            },
         });
         p.restoration.frame_restoration_type = outcome.frame_restoration_type;
         p.restoration.restoration_unit_size = [outcome.unit_size; 3];
         Some(outcome)
+    } else {
+        None
+    };
+
+    let reference = if keep_reference {
+        let deblocked = if deblocked_y.is_empty() {
+            [recon_y.as_slice(), recon_u.as_slice(), recon_v.as_slice()]
+        } else {
+            [
+                deblocked_y.as_slice(),
+                deblocked_u.as_slice(),
+                deblocked_v.as_slice(),
+            ]
+        };
+        let cdef = &p.cdef;
+        let do_cdef =
+            cdef.cdef_bits != 0 || cdef.cdef_strengths[0] != 0 || cdef.cdef_uv_strengths[0] != 0;
+        Some(
+            crate::inter_frame::RefFrame::from_reconstruction(
+                &p,
+                deblocked,
+                post_cdef.filter(|_| do_cdef),
+                lr_outcome.as_ref(),
+                stride,
+                (w, h),
+                (cfg.ss_x, cfg.ss_y),
+                bd,
+                opts.stop,
+            )
+            .map_err(KeyFrameError::Cancelled)?,
+        )
     } else {
         None
     };
@@ -4447,6 +4637,7 @@ pub fn encode_key_frame_with(
     });
     let mut tile_payloads: Vec<Vec<u8>> = Vec::with_capacity(tile_grid.len());
     tile_payloads.resize_with(tile_grid.len(), Vec::new);
+    let mut context = None;
     if n_workers <= 1 {
         for (tile_idx, &(r0, c0, r1, c1, n_tr, n_tc)) in tile_grid.iter().enumerate() {
             env.tile_row_start = r0;
@@ -4483,10 +4674,17 @@ pub fn encode_key_frame_with(
                 sb_block,
                 cdef_pack.clone(),
                 lr_pack.as_ref(),
+                None,
                 opts.stop,
             )
             .map_err(KeyFrameError::Cancelled)?;
             tile_payloads[tile_idx] = enc.done().to_vec();
+            if keep_reference && tile_grid.len() == 1 {
+                context = Some(crate::inter_frame::PFrameContext::saved(
+                    kf_tile,
+                    crate::inter_costs::InterFrameCdfs::defaults(),
+                ));
+            }
         }
     } else {
         // Same row-band model as phase 1: the repack re-encodes each tile from
@@ -4596,6 +4794,7 @@ pub fn encode_key_frame_with(
                         sb_block,
                         cdef_pack.clone(),
                         lr_pack,
+                        None,
                         stop,
                     )?;
                     out.push((tr * n_tc + tc, enc.done().to_vec()));
@@ -4634,7 +4833,11 @@ pub fn encode_key_frame_with(
     out.extend_from_slice(&td);
     out.extend_from_slice(&seq_obu);
     out.extend_from_slice(&frame_obu);
-    Ok(out)
+    Ok(EncodedKeyFrame {
+        unit: out,
+        reference: reference.map(|reference| (p, reference)),
+        context,
+    })
 }
 
 /// Split a plane into one disjoint `&mut` band per `(start, end)` element

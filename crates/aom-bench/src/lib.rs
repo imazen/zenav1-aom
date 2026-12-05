@@ -1777,14 +1777,18 @@ impl EncodeCell {
             // (KB-22); it is a no-op below 720p, which is every other cell in
             // this harness.
             sf.apply_allintra_qindex_dependent(w, h, qindex, speed);
+        } else {
+            sf.apply_good_key_frame_overrides(speed, w.min(h));
         }
         // Framesize-dependent tx-type stats prune (set_allintra_speed_feature_
         // framesize_dependent, speed_features.c:261/299): ALLINTRA sets
         // prune_tx_type_using_stats = 1 at speed>=2 / 2 at speed>=4, but ONLY
         // when is_480p_or_larger (min(w,h) >= 480). 0 on every sub-480p gate ->
         // byte-inert there (the SpeedFeatures setter itself is framesize-blind).
-        sf.prune_tx_type_using_stats =
-            if allintra && w.min(h) >= 480 && !knobs.disable_tx_stats_prune {
+        if knobs.disable_tx_stats_prune {
+            sf.prune_tx_type_using_stats = 0;
+        } else if allintra {
+            sf.prune_tx_type_using_stats = if w.min(h) >= 480 {
                 if speed >= 4 {
                     2
                 } else if speed >= 2 {
@@ -1795,8 +1799,10 @@ impl EncodeCell {
             } else {
                 0
             };
+        }
         let mut env = SbEncodeEnv {
             ref_frame: None,
+            do_border_pad: false,
             sb_size: sb_block,
             mi_rows,
             mi_cols,
@@ -1872,7 +1878,7 @@ impl EncodeCell {
             } else {
                 None
             },
-            use_chroma_trellis_rd_mult: allintra,
+            use_chroma_trellis_rd_mult: sf.use_chroma_trellis_rd_mult,
             coeff_costs_y: &real.coeff_costs_y,
             coeff_costs_uv: &real.coeff_costs_uv,
             txfm_partition_costs: [[0i32; 2]; 21],
@@ -2080,19 +2086,13 @@ impl EncodeCell {
                 true
             },
             enable_rect_partitions: knobs.enable_rect_partitions,
-            less_rectangular_check_level: if allintra {
-                // av1_set_speed_features_qindex_dependent runs AFTER the
-                // allintra setters and overrides at speed 3 ONLY:
-                // `(base_qindex >= 170) ? 1 : 2` (speed_features.c:3032-3034).
-                // Its speed<=2 (:3029, ->1) and speed>=4 (:3048, ->2) arms
-                // equal the allintra values, so only the speed-3 arm is live.
-                if self.speed == 3 {
-                    if qindex >= 170 { 1 } else { 2 }
-                } else {
-                    sf.less_rectangular_check_level
-                }
+            // The qindex-dependent pass sets this level for both GOOD and
+            // ALLINTRA. The speed-0 through speed-2 level is 1 and the
+            // speed-4+ level is 2, matching the allintra speed cascade.
+            less_rectangular_check_level: if speed == 3 {
+                if qindex >= 170 { 1 } else { 2 }
             } else {
-                i32::from(allintra)
+                sf.less_rectangular_check_level
             },
             // C's set_max_min_partition_size (partition_strategy.h:214):
             // min(sf default, CLI dim, sb). `sb_block` is the live SB size
@@ -2707,10 +2707,8 @@ impl MultiFrameEncodeCell {
     ///
     /// ## HONEST BOOTSTRAP (same contract as the KEY `port_encode`)
     ///
-    /// - The sequence template + the three RECON-DEPENDENT frame-header fields
-    ///   (loop-filter levels/deltas, CDEF, the frame `interp_filter` — a
-    ///   per-frame RD decision) come from `bootstrap` (the real `aomenc`
-    ///   2-frame stream), exactly as `LowDelayPHeaderParams` documents.
+    /// - The sequence template and syntax options come from `bootstrap`
+    ///   (the real `aomenc` 2-frame stream). The port searches the P-frame filters.
     /// - The REFERENCE frame is frame 0's decoded (filtered) recon, obtained
     ///   by decoding `bootstrap`'s frame 0 with the port's own byte-exact
     ///   decoder. Callers should separately assert the port's KEY encode of
@@ -2719,21 +2717,12 @@ impl MultiFrameEncodeCell {
     /// - `base_qindex` is DERIVED (`rc::base_qindex_lowdelay_p_from_cq`) and
     ///   cross-checked against the coded header.
     pub fn port_encode_inter_p(&self, bootstrap: &[u8]) -> Vec<u8> {
-        use aom_encode::inter_frame::{
-            LowDelayPHeaderParams, RefFrame, TWO_FRAME_P_REF_MAP_IDX, TWO_FRAME_P_REFRESH_FLAGS,
-            derive_lowdelay_p_frame_header,
-        };
-        assert_eq!(self.frames.len(), 2, "2-frame [KEY, P] cell");
-        assert_eq!(self.speed, 0, "the inter-encode skeleton is speed-0 scoped");
+        assert_eq!(self.speed, 0, "the legacy inter fixture is speed-0 scoped");
         let r = parse_inter_2frame_reference(bootstrap);
-        let real = &r.real_f1;
-        let (w, h, mono, ss_x, ss_y, bd) =
-            (self.w, self.h, self.mono, self.ss_x, self.ss_y, self.bd);
-
-        // The port's own P qindex — derived, then cross-checked.
-        let qindex = aom_encode::rc::base_qindex_lowdelay_p_from_cq(self.cq_level);
+        let real = r.real_f1;
         assert_eq!(
-            qindex, real.quant.base_qindex,
+            aom_encode::rc::base_qindex_lowdelay_p_from_cq(self.cq_level),
+            real.quant.base_qindex,
             "{}: derived low-delay P qindex must match the coded header",
             self.label
         );
@@ -2742,13 +2731,58 @@ impl MultiFrameEncodeCell {
             "{}: the §3 P codes TX_MODE_LARGEST",
             self.label
         );
-        assert!(!real.cdef.enable_cdef || real.cdef.cdef_bits == 0);
+        let unit = self.port_encode_inter_p_with_syntax(
+            bootstrap,
+            false,
+            real.prefix.disable_cdf_update,
+            real.reduced_tx_set_used,
+        );
+        EncodeCell::frame_obu_payload(&unit)
+    }
+
+    /// Encode a P-frame temporal unit from a key-frame stream and the
+    /// default GOOD syntax options used by the fast-decode fixtures.
+    pub fn port_encode_inter_p_from_reference(
+        &self,
+        reference_stream: &[u8],
+        low_complexity_decode: bool,
+    ) -> Vec<u8> {
+        self.port_encode_inter_p_with_syntax(reference_stream, low_complexity_decode, false, false)
+    }
+
+    fn port_encode_inter_p_with_syntax(
+        &self,
+        reference_stream: &[u8],
+        low_complexity_decode: bool,
+        disable_cdf_update: bool,
+        reduced_tx_set_used: bool,
+    ) -> Vec<u8> {
+        use aom_encode::inter_frame::{
+            LowDelayPHeaderParams, RefFrame, TWO_FRAME_P_REF_MAP_IDX, TWO_FRAME_P_REFRESH_FLAGS,
+            derive_lowdelay_p_frame_header,
+        };
+        use aom_encode::low_complexity_decode::LowComplexityDecode;
+        use aom_encode::rd::{EncMode, FrameUpdateType};
+        use aom_encode::ref_gop::FrameType;
+        assert_eq!(self.frames.len(), 2, "2-frame [KEY, P] cell");
+        let (w, h, ss_x, ss_y, bd) = (self.w, self.h, self.ss_x, self.ss_y, self.bd);
+        let qindex = aom_encode::rc::base_qindex_lowdelay_p_from_cq(self.cq_level);
 
         // --- the reference: frame 0's decoded, filtered recon ---
-        let decoded =
-            aom_decode::frame::decode_frames(bootstrap).expect("bootstrap stream must decode");
-        assert!(decoded.len() >= 2, "2-frame stream");
-        let f0 = &decoded[0];
+        let obus = walk_obus(reference_stream);
+        let (seq_cfg, enable_filter_intra, enable_intra_edge_filter) = inter_sequence_config(&obus);
+        let key_payload = obus
+            .iter()
+            .find(|(t, _)| *t == OBU_FRAME)
+            .expect("key frame OBU")
+            .1;
+        let mut key_bits = ReadBitBuffer::new(key_payload);
+        let key = read_uncompressed_header(&mut key_bits, &seq_cfg);
+        let decoded = aom_decode::frame::decode_frames(reference_stream)
+            .expect("reference stream must decode");
+        let f0 = decoded
+            .first()
+            .expect("reference stream must contain a key frame");
         let ref_frame = RefFrame::new(
             f0.y.clone(),
             f0.u.clone(),
@@ -2762,247 +2796,54 @@ impl MultiFrameEncodeCell {
             0,
         );
 
-        // --- frame-1 source planes, strided + edge-extended (the KEY recipe) ---
-        let mi_cols = mi_dim(w as i32);
-        let mi_rows = mi_dim(h as i32);
-        // The superblock size the STREAM declares. The §3 GOOD-mode shim codes
-        // SB128 (libaom's speed-0 GOOD default), so a 64x128 frame is ONE
-        // column-cropped 128x128 superblock — its root codes a gathered 2-way
-        // partition symbol before the two visible 64x64 children. Driving the
-        // walk at SB64 dropped that symbol (the original "two-superblock tile"
-        // divergence); a 64x64 frame is degenerate (both walks code identical
-        // symbols), which is why the single-SB gate matched either way.
-        let (sb_block, sb_mi, sb_px) = if r.seq_cfg.tile_info.mib_size_log2 == 5 {
-            (15usize, 32i32, 128usize) // BLOCK_128X128
-        } else {
-            (12usize, 16i32, 64usize) // BLOCK_64X64
-        };
-        let (cw, ch) = if mono {
-            (0, 0)
-        } else {
-            ((w + ss_x) >> ss_x, (h + ss_y) >> ss_y)
-        };
-        let n_sb_x = ((mi_cols + sb_mi - 1) / sb_mi).max(1);
-        let n_sb_y = ((mi_rows + sb_mi - 1) / sb_mi).max(1);
-        let sb_px_w = n_sb_x as usize * sb_px;
-        let sb_px_h = n_sb_y as usize * sb_px;
-        let stride = 320.max(sb_px_w + 4);
-        let buf_h = (sb_px_h + 4).max(h + 4);
-        let f1 = &self.frames[1];
-        let extend_plane = |dst: &mut [u16], pw: usize, ph: usize| {
-            for row in 0..ph {
-                let edge = dst[row * stride + pw - 1];
-                for col in pw..stride {
-                    dst[row * stride + col] = edge;
-                }
-            }
-            for row in ph..buf_h {
-                dst.copy_within((ph - 1) * stride..ph * stride, row * stride);
-            }
-        };
-        let mut src_y_strided = vec![0u16; stride * buf_h];
-        for row in 0..h {
-            src_y_strided[row * stride..row * stride + w]
-                .copy_from_slice(&f1.y[row * w..row * w + w]);
-        }
-        extend_plane(&mut src_y_strided, w, h);
-        let mut src_u_strided = vec![0u16; stride * buf_h];
-        let mut src_v_strided = vec![0u16; stride * buf_h];
-        if !mono {
-            for row in 0..ch {
-                src_u_strided[row * stride..row * stride + cw]
-                    .copy_from_slice(&f1.u[row * cw..row * cw + cw]);
-                src_v_strided[row * stride..row * stride + cw]
-                    .copy_from_slice(&f1.v[row * cw..row * cw + cw]);
-            }
-            extend_plane(&mut src_u_strided, cw, ch);
-            extend_plane(&mut src_v_strided, cw, ch);
-        }
-
-        // --- quantizer / costs / rdmult (P = LF_UPDATE, GOOD mode) ---
-        let mut quants = Quants::zeroed();
-        let mut deq = Dequants::zeroed();
-        av1_build_quantizer(bd, 0, 0, 0, 0, 0, &mut quants, &mut deq, 0);
-        let rows_y = set_q_index(&quants, &deq, qindex as usize, 0);
-        let rows_u = set_q_index(&quants, &deq, qindex as usize, 1);
-        let rows_v = set_q_index(&quants, &deq, qindex as usize, 2);
-        let mut kf_write = KfFrameContext::default_for_qindex(qindex);
-        let enable_filter_intra = r.enable_filter_intra;
-        let frame_real = derive_real_costs(&kf_write, enable_filter_intra, None);
-        let rdmult = av1_compute_rd_mult_based_on_qindex(
-            bd,
-            FrameUpdateType::Lf,
-            qindex,
-            TuneMetric::Psnr,
+        let low_complexity_decode = LowComplexityDecode::for_encoder(
+            low_complexity_decode,
             EncMode::Good,
-        );
-
-        // Inter CDFs start at the spec defaults (primary_ref_frame = NONE) and
-        // ADAPT through the pack; the frame-init cost tables derive from them
-        // (pack_tile refreshes both per SB, INTERNAL_COST_UPD_SB).
-        let mut inter_cdfs = aom_encode::inter_costs::InterFrameCdfs::defaults();
-        let frame_inter_costs = aom_encode::inter_costs::derive_inter_mode_costs(&inter_cdfs);
-        // The switchable interp-filter cost table (crate interp_rd): the §3
-        // frame writes no filter symbols so the CDF never adapts — the
-        // default-derived table is the per-SB refresh fixpoint.
-        let interp_costs = aom_encode::interp_rd::SwitchableInterpCosts::from_default_cdfs();
-
-        let sf = SpeedFeatures::set_allintra(0, false, bd > 8);
-        let pol = sf.tx_type_search_policy(false, 0);
-        let uv_lp = UvLoopPolicy::speed0_allintra();
-        let env = SbEncodeEnv {
-            ref_frame: Some(&ref_frame),
-            sb_size: sb_block,
-            mi_rows,
-            mi_cols,
-            // `cm->width`/`cm->height` — the TRUE crop (KB-28).
-            frame_width: w as i32,
-            frame_height: h as i32,
-            tile_row_start: 0,
-            tile_col_start: 0,
-            tile_row_end: 1 << 16,
-            tile_col_end: 1 << 16,
-            monochrome: mono,
-            ss_x,
-            ss_y,
-            bd,
-            lossless: false,
-            reduced_tx_set_used: real.reduced_tx_set_used,
-            disable_edge_filter: !r.enable_intra_edge_filter,
-            filter_type: 0,
-            stride,
-            src_y: &src_y_strided,
-            src_u: &src_u_strided,
-            src_v: &src_v_strided,
-            src_y_frame: &src_y_strided,
-            base_y: 0,
-            base_uv: 0,
-            rows_y: &rows_y,
-            rows_u: &rows_u,
-            rows_v: &rows_v,
-            rdmult,
-            ssim: None,
-            sharpness: 0,
-            enable_optimize_b: trellis_opt_of_knob(3),
-            qm_levels: None,
-            tune: Default::default(),
-            deltaq: None,
-            use_chroma_trellis_rd_mult: false,
-            coeff_costs_y: &frame_real.coeff_costs_y,
-            coeff_costs_uv: &frame_real.coeff_costs_uv,
-            txfm_partition_costs: [[0i32; 2]; 21],
-            tx_type_costs: &frame_real.tx_type_costs_y,
-        };
-        let pick_cfg = PickFrameCfg {
-            fixed_partition_size: None,
-            fs_sf: Default::default(),
-            inter: Some(aom_encode::partition_pick::InterSearchCfg {
-                costs: &frame_inter_costs,
-                interp_costs: &interp_costs,
-                // `use_more_sharp_interp = boosted ? 0 : 1` (GOOD base,
-                // speed_features.c:1139): the low-delay P (LF_UPDATE) is
-                // never boosted.
-                use_more_sharp_interp: true,
-                // dequant_QTX[1] — identical across planes (zero delta-q).
-                dequant_ac: i32::from(rows_y.dequant[1]),
-                allow_high_precision_mv: real.allow_high_precision_mv,
-                is_integer_mv: real.cur_frame_force_integer_mv,
-                sign_bias: [0i8; 8],
-                allow_ref_frame_mvs: real.allow_ref_frame_mvs,
-                global_mv: (0, 0),
-                gm_wmtype: 0,
-            }),
-            intra_tools: Default::default(),
-            mode_costs: &frame_real.mode_costs,
-            tx_size_costs: &frame_real.tx_size_costs,
-            skip_costs: &frame_real.skip_costs,
-            tx_type_costs_y: &frame_real.tx_type_costs_y,
-            pol: &pol,
-            uv_lp: &uv_lp,
-            intra_uv_mode_cost: &frame_real.mode_costs.intra_uv_mode_cost,
-            cfl_costs: &frame_real.cfl_costs,
-            partition_costs: &frame_real.partition_costs,
-            partition_cdfs: &frame_real.partition_cdf,
-            allintra: false,
-            speed: 0,
-            qindex,
-            enable_filter_intra,
-            enable_tx64: true,
-            enable_rect_tx: true,
-            intra_pruning_with_hog: true,
-            enable_rect_partitions: true,
-            less_rectangular_check_level: 0,
-            max_partition_size: sb_block,
-            min_partition_size: 0,
-            enable_1to4_partitions: true,
-            enable_ab_partitions: true,
-            allow_screen_content_tools: false,
-            qm_levels: None,
-            palette_costs: None,
-            intrabc: None,
-            search_allow_intrabc: false,
-        };
-        let pack_cfg = aom_encode::pack::PackCfg {
-            enable_filter_intra,
-            tx_mode_is_select: false, // TX_MODE_LARGEST (asserted above)
-            signal_gate: qindex > 0,
-            allow_update_cdf: !real.prefix.disable_cdf_update,
-            base_qindex: qindex,
-            delta_q_present: false,
-            delta_q_res: 0,
-            allow_screen_content_tools: false,
-            allow_intrabc: false,
-            search_allow_intrabc: false,
-            // KB-42: `select_tx_mode` (rdopt_utils.h:390-400) reads the SEARCH-time
-            // `tx_size_search_method`, so a header that ends TX_MODE_LARGEST via the
-            // `txb_split_count == 0` flip (encodeframe.c:2797) still searched SELECT.
-            search_tx_mode_is_select: !real.coded_lossless,
-        };
-
-        let mut recon_y = src_y_strided.clone();
-        let mut recon_u = src_u_strided.clone();
-        let mut recon_v = src_v_strided.clone();
-        let mut enc = OdEcEnc::new();
-        let trees = pack_tile_lr(
-            &mut enc,
-            &env,
-            &pick_cfg,
-            &pack_cfg,
-            &mut kf_write,
-            &mut recon_y,
-            &mut recon_u,
-            &mut recon_v,
+            self.speed,
+            w,
+            h,
             0,
-            0,
-            n_sb_y,
-            n_sb_x,
-            sb_mi,
-            sb_block,
-            None,
-            Some(&mut inter_cdfs),
-        );
-        assert_eq!(
-            trees.len(),
-            (n_sb_x * n_sb_y) as usize,
-            "{}: P pack_tile must walk every SB",
-            self.label
-        );
-        let tile_bytes = enc.done().to_vec();
+        )
+        .map(|mode| mode.for_frame(w, h, FrameType::Inter, FrameUpdateType::Lf, 1));
 
-        // --- the derived P header (recon-dependent tail bootstrapped) ---
         let p = LowDelayPHeaderParams {
             base_qindex: qindex,
             order_hint: 1,
             refresh_frame_flags: TWO_FRAME_P_REFRESH_FLAGS,
             ref_map_idx: TWO_FRAME_P_REF_MAP_IDX,
-            disable_cdf_update: real.prefix.disable_cdf_update,
-            reduced_tx_set_used: real.reduced_tx_set_used,
-            interp_filter: real.interp_filter,
-            loopfilter: real.loopfilter,
-            cdef: real.cdef,
+            disable_cdf_update,
+            reduced_tx_set_used,
+            interp_filter: seq_cfg.interp_filter,
+            loopfilter: seq_cfg.loopfilter,
+            cdef: seq_cfg.cdef,
         };
-        let derived = derive_lowdelay_p_frame_header(&r.seq_cfg, &p);
-        assemble_frame_obu_payload_single_tile(&derived, 0, &tile_bytes)
+        let mut derived = derive_lowdelay_p_frame_header(&seq_cfg, &p);
+        let f1 = &self.frames[1];
+        let tile_bytes = aom_encode::inter_frame::pack_lowdelay_p_tile(
+            aom_encode::key_frame::KeyFramePlanes::new(&f1.y, &f1.u, &f1.v),
+            (w, h),
+            (ss_x, ss_y),
+            bd,
+            &ref_frame,
+            &mut derived,
+            enable_filter_intra,
+            enable_intra_edge_filter,
+            &key.loopfilter,
+            self.speed,
+            false, // --enable-global-motion=0 in the single-reference fixture
+            true,  // GOOD with the default objective delta-q and TPL controls
+            low_complexity_decode.as_ref(),
+        );
+
+        let mut unit = aom_encode::key_frame::temporal_delimiter_obu();
+        unit.extend(aom_encode::obu_assemble::assemble_obu_frame_single_tile(
+            &derived,
+            0,
+            &tile_bytes,
+            false,
+            0,
+        ));
+        unit
     }
 
     /// Frame 0 (the KEY source) as a single-frame [`EncodeCell`] (usage = GOOD,
@@ -3053,6 +2894,27 @@ pub struct Inter2FrameRef {
 /// `inter_pack_tile_diff.rs` proved byte-faithful).
 pub fn parse_inter_2frame_reference(stream: &[u8]) -> Inter2FrameRef {
     let obus = walk_obus(stream);
+    let (seq_cfg, enable_filter_intra, enable_intra_edge_filter) = inter_sequence_config(&obus);
+    let frames: Vec<&(u32, &[u8])> = obus.iter().filter(|(t, _)| *t == OBU_FRAME).collect();
+    assert_eq!(frames.len(), 2, "expected [KEY, P] frame OBUs");
+    let f0_payload = frames[0].1.to_vec();
+    let f1_payload = frames[1].1.to_vec();
+    let mut rb = ReadBitBuffer::new(&f1_payload);
+    let real_f1 = read_uncompressed_header(&mut rb, &seq_cfg);
+    assert_eq!(real_f1.prefix.frame_type, 1, "frame 1 must be INTER");
+    let header_bits = rb.bit_position();
+    Inter2FrameRef {
+        f1_payload,
+        f0_payload,
+        header_bits,
+        real_f1,
+        seq_cfg,
+        enable_filter_intra,
+        enable_intra_edge_filter,
+    }
+}
+
+fn inter_sequence_config(obus: &[(u32, &[u8])]) -> (FrameHeaderObu, bool, bool) {
     let seq_payload = obus
         .iter()
         .find(|(t, _)| *t == OBU_SEQUENCE_HEADER)
@@ -3115,29 +2977,17 @@ pub fn parse_inter_2frame_reference(stream: &[u8]) -> Inter2FrameRef {
             subsampling_y: c.subsampling_y,
             ..Default::default()
         },
+        ref_global_motion: [aom_dsp::entropy::header::WarpedMotionParams {
+            wmtype: 0,
+            wmmat: [0, 0, 1 << 16, 0, 0, 1 << 16],
+        }; 7],
         film_grain_params_present: seq.film_grain_params_present,
         ..Default::default()
     };
     cfg.might_allow_ref_frame_mvs = s.enable_ref_frame_mvs && s.enable_order_hint;
     cfg.might_allow_warped_motion = s.enable_warped_motion;
 
-    let frames: Vec<&(u32, &[u8])> = obus.iter().filter(|(t, _)| *t == OBU_FRAME).collect();
-    assert_eq!(frames.len(), 2, "expected [KEY, P] frame OBUs");
-    let f0_payload = frames[0].1.to_vec();
-    let f1_payload = frames[1].1.to_vec();
-    let mut rb = ReadBitBuffer::new(&f1_payload);
-    let real_f1 = read_uncompressed_header(&mut rb, &cfg);
-    assert_eq!(real_f1.prefix.frame_type, 1, "frame 1 must be INTER");
-    let header_bits = rb.bit_position();
-    Inter2FrameRef {
-        f1_payload,
-        f0_payload,
-        header_bits,
-        real_f1,
-        seq_cfg: cfg,
-        enable_filter_intra: s.enable_filter_intra,
-        enable_intra_edge_filter: s.enable_intra_edge_filter,
-    }
+    (cfg, s.enable_filter_intra, s.enable_intra_edge_filter)
 }
 
 /// The standard Gate-3 encode cell set (bd8 4:2:0 ALLINTRA KEY):
@@ -3252,94 +3102,7 @@ pub fn lr_search_sf_allintra(
     )
 }
 
-/// The `lpf_sf` loop-restoration slice for the GOOD path
-/// (`set_good_speed_features_framesize_independent`, :1091, + the
-/// qindex-dependent unit-size bounds). VERIFIED line-by-line vs
-/// speed_features.c (v3.14.1); bracket line numbers confirmed against the
-/// `if (speed >= N)` guards at :1166/:1227/:1283/:1361/:1420:
-/// //   :1164       reduce_wiener_window_size = 1 — UNCONDITIONAL (in the
-/// //               "speed 0 for all" prologue, before if(speed>=1)@:1166),
-/// //               UNLIKE allintra's speed>=3 gate (:467). GOOD therefore
-/// //               searches the reduced 5-tap luma Wiener window at EVERY
-/// //               speed — it is NOT default-equal at speed 0 (the prior
-/// //               "GOOD speed-0 == defaults" note was wrong on this).
-/// //   :1220-1221  dual_sgr_penalty_level=1, enable_sgr_ep_pruning=1 (speed>=1)
-/// //   :1272-1274  prune_wiener_based_on_src_var=1, prune_sgr_based_on_wiener=1,
-/// //               disable_loop_restoration_chroma = boosted ? 0 : 1 (speed>=2)
-/// //   :1352-1358  prune_sgr_based_on_wiener = screen?1:2,
-/// //               prune_wiener_based_on_src_var=2,
-/// //               use_downsampled_wiener_stats=1 (speed>=3 — inside
-/// //               if(speed>=3)@:1283, before if(speed>=4)@:1361; the
-/// //               predecessor's `speed>=4` was an off-by-one, corrected)
-/// //   :1452-1453  enable_sgr_ep_pruning=2,
-/// //               disable_wiener_coeff_refine_search=true (speed>=5)
-/// // Not on this path (verified): :648-649 (switchable_lr_with_bias_level,
-/// // dual_sgr_penalty_level = boosted?1:3) live in
-/// // `set_good_speed_features_lc_dec_framesize_dependent` (:619) — the
-/// // large-scale/lc-dec arm a normal single-frame GOOD encode does not
-/// // take. For a single KEY frame `boosted` (frame_is_boosted) is TRUE.
-/// // Only GOOD speed-0 cells are gated in this harness; GOOD speed>=1 needs
-/// // dedicated gate cells to exercise the >=1 arms (a follow-up).
-pub fn lr_search_sf_good(
-    speed: i32,
-    qindex: i32,
-    w: usize,
-    h: usize,
-    allow_screen_content_tools: bool,
-) -> LrSearchSf {
-    let mut sf = LrSearchSf::default();
-    // :1164 — set UNCONDITIONALLY in the GOOD setter (the "speed 0 for all"
-    // prologue, before if(speed>=1)@:1166); GOOD uses the reduced 5-tap
-    // Wiener window at every speed, unlike allintra (speed>=3, :467).
-    sf.reduce_wiener_window_size = true;
-    // :1220-1221 (if speed>=1).
-    if speed >= 1 {
-        sf.dual_sgr_penalty_level = 1;
-        sf.enable_sgr_ep_pruning = 1;
-    }
-    // :1272-1274 (if speed>=2). `boosted` is TRUE for a single KEY frame, so
-    // disable_loop_restoration_chroma = boosted ? 0 : 1 = 0 (false).
-    if speed >= 2 {
-        sf.prune_wiener_based_on_src_var = 1;
-        sf.prune_sgr_based_on_wiener = 1;
-        sf.disable_loop_restoration_chroma = false;
-    }
-    // :1352-1358 (if speed>=3 — inside if(speed>=3)@:1283, before
-    // if(speed>=4)@:1361; the predecessor's `speed>=4` was an off-by-one).
-    if speed >= 3 {
-        sf.prune_sgr_based_on_wiener = if allow_screen_content_tools { 1 } else { 2 };
-        sf.prune_wiener_based_on_src_var = 2;
-        sf.use_downsampled_wiener_stats = true;
-    }
-    // :1452-1453 (if speed>=5).
-    if speed >= 5 {
-        sf.enable_sgr_ep_pruning = 2;
-        sf.disable_wiener_coeff_refine_search = true;
-    }
-    // Unit-size search bounds (qindex-dependent setter, all modes).
-    sf.min_lr_unit_size = 64;
-    sf.max_lr_unit_size = 256;
-    let is_1440p_or_larger = w.min(h) >= 1440;
-    let is_720p_or_larger = w.min(h) >= 720;
-    if speed >= 1 {
-        if is_1440p_or_larger {
-            sf.min_lr_unit_size = 256;
-        } else if is_720p_or_larger {
-            sf.min_lr_unit_size = 128;
-        }
-    }
-    // GOOD arm of `speed >= 3 || (ALLINTRA && speed >= 1)`.
-    if speed >= 3 {
-        if qindex <= 96 && !is_1440p_or_larger {
-            sf.min_lr_unit_size = 128;
-            sf.max_lr_unit_size = 128;
-        } else {
-            sf.min_lr_unit_size = 256;
-            sf.max_lr_unit_size = 256;
-        }
-    }
-    sf
-}
+pub use aom_encode::speed_features::lr_search_sf_good;
 
 #[cfg(feature = "c-oracle")]
 pub fn encode_cells() -> Vec<EncodeCell> {

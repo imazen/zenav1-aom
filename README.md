@@ -96,7 +96,7 @@ against C, but the shipping API exposes no knob for them yet.
 | Film-grain table inject | ✅ `film_grain` | ✅ | `self_contained_tools` (10/10) + `film_grain_gate` |
 | Partition / intra-tool / tx-control disable knobs (C8–C11) | ✅ `tools` | ✅ 46/48 (`--intra-dct-only` at speed 0 pinned) · `cdf_update_mode=0` REFUSED (KB-53) | `self_contained_tools` + `toggles_rd_close` |
 | Screen-tools **trial encode** (`av1_determine_sc_tools_with_encoding`) | ❌ | ❌ unported | scoped in [`PARITY.md`](PARITY.md) C3 |
-| Inter / video encode | ❌ | — | see the video table |
+| Inter / video encode | Low-delay GOOD | — | see the video table |
 
 **One thing the 427/427 does not cover, stated because it took a year to
 notice:** that gate's oracle is `shim_encode_av1_kf`, which hardcodes
@@ -130,23 +130,25 @@ format.
 
 ### Video (inter frames)
 
-This is an **ALLINTRA (still-picture) port**. Inter is a live track, not
-finished work, and nothing here is a shipping claim.
+`video::LowDelayGoodEncoder` encodes displayed frames with one-pass fixed
+quality and one tile. Fast-decode oracle tests cover GOOD speeds 1–3.
+Nine- and 42-frame fixtures exercise reference slot reuse, entropy context
+inheritance and a golden-frame update. The encoder also lets callers enable
+temporal reference vectors, local warped prediction, OBMC and global motion
+before the first frame.
 
 | Feature | Encode | Decode |
 |---|:---:|:---:|
 | Zero-MV P frame, single superblock | ✅ byte-exact (`inter_e2e_search`) | ✅ |
 | `[KEY, P]` across bd 8/10/12 × 4:2:0/4:2:2/4:4:4/mono | ❌ | ✅ 24/24 cells, 48/48 frames (`highbd_inter_decode_envelope`) |
-| Animated multi-frame tracks | ❌ | ✅ 8/8 tracks, 40/40 shown frames |
-| Nonzero-MV motion compensation | ⚠️ skeleton | ✅ bd8 · ❌ **refused by name** above bd8 (routing to the existing `u16` kernels is landing behind the default-off `experimental-video` feature on `feat/experimental-video` — [`docs/HANDOFF-EXPERIMENTAL-VIDEO.md`](docs/HANDOFF-EXPERIMENTAL-VIDEO.md)) |
+| Animated multi-frame tracks | Low-delay GOOD | ✅ 8/8 tracks, 40/40 shown frames |
+| Nonzero-MV motion compensation | ✅ translation in tested fixtures | ✅ bd8 · ❌ **refused by name** above bd8 (routing to the existing `u16` kernels is landing behind the default-off `experimental-video` feature on `feat/experimental-video` — [`docs/HANDOFF-EXPERIMENTAL-VIDEO.md`](docs/HANDOFF-EXPERIMENTAL-VIDEO.md)) |
 | Switchable interpolation-filter rate model | ✅ ported | ✅ |
-| Compound / OBMC / warped motion / global motion | ❌ | partial |
+| Local warped motion | Switchable syntax and affine prediction | partial |
+| OBMC | Switchable syntax and overlap prediction | partial |
+| Global motion | Model selection and single-reference prediction | partial |
+| Compound prediction | ❌ | partial |
 | GOP structure, rate control beyond fixed-Q, TPL, temporal filtering | ❌ | n/a |
-
-Inter encode's two open items are pinned self-promoting gates:
-`av1_simple_motion_search_term_none` (an unported linear early-termination
-model) and GOOD-usage (`usage=0`) KEY-frame byte-exactness — every landed
-byte gate in this repo is ALLINTRA.
 
 ## Status: early development
 

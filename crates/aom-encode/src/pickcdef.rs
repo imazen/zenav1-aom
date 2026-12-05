@@ -835,6 +835,7 @@ fn cdef_mse_calc_block(
     mse_uv: &mut [u64; TOTAL_STRENGTHS],
     inbuf: &mut [u16],
     tmp: &mut [u16],
+    skip_chroma_filter: bool,
 ) {
     let use_hbd = f.bd > 8;
     let mut dlist = [(0u8, 0u8); 256];
@@ -874,6 +875,12 @@ fn cdef_mse_calc_block(
     let mut dirinit = false;
 
     for pli in 0..f.num_planes() {
+        if pli > 0 && skip_chroma_filter {
+            // The joint search prefers strength 0 when the remaining
+            // chroma candidates have a higher synthetic error.
+            mse_uv[1..total_strengths].fill(1);
+            break;
+        }
         let (ss_x, ss_y) = if pli == 0 { (0, 0) } else { (f.ss_x, f.ss_y) };
         let mi_wide_l2 = 2 - ss_x;
         let mi_high_l2 = 2 - ss_y;
@@ -987,6 +994,16 @@ pub fn av1_cdef_search_adaptive(
     pick_method: i32,
     adaptive: Option<CdefAdaptive>,
 ) -> CdefSearchResult {
+    av1_cdef_search_with_decode_adaptation(f, pick_method, adaptive, None)
+}
+
+/// CDEF search with the fast-decode control and the current pyramid level.
+pub(crate) fn av1_cdef_search_with_decode_adaptation(
+    f: &CdefSearchFrame,
+    pick_method: i32,
+    adaptive: Option<CdefAdaptive>,
+    decode_pyramid_level: Option<u8>,
+) -> CdefSearchResult {
     let num_planes = f.num_planes();
     let damping = 3 + (f.base_qindex >> 6);
     let nvfb = (f.mi_rows + MI_SIZE_64X64 - 1) / MI_SIZE_64X64;
@@ -1071,6 +1088,7 @@ pub fn av1_cdef_search_adaptive(
                 &mut row_uv,
                 &mut inbuf,
                 &mut tmp,
+                decode_pyramid_level.is_some(),
             );
             mse_y.push(row_y);
             mse_uv.push(row_uv);
@@ -1136,10 +1154,13 @@ pub fn av1_cdef_search_adaptive(
         }
     }
 
-    let nb_cdef_strengths = 1usize << nb_strength_bits;
+    let mut nb_cdef_strengths = 1usize << nb_strength_bits;
 
     // Per-unit best strength index (mbmi->cdef_strength stamping).
     let mut unit_strength = vec![0i32; (nvfb * nhfb) as usize];
+    let mut zero_luma_mse = 0;
+    let mut best_luma_mse = 0;
+    let can_disable_luma = decode_pyramid_level.is_some_and(|level| level > 1);
     for i in 0..sb_count {
         let mut best_mse = u64::MAX;
         let mut best_gi = 0i32;
@@ -1154,6 +1175,21 @@ pub fn av1_cdef_search_adaptive(
             }
         }
         unit_strength[sb_units[i]] = best_gi;
+        if can_disable_luma {
+            zero_luma_mse += mse_y[i][0];
+            best_luma_mse += best_mse;
+        }
+    }
+
+    if can_disable_luma && sb_count > 0 {
+        let gain = zero_luma_mse.wrapping_sub(best_luma_mse) as f64 * 100.0 / zero_luma_mse as f64;
+        if gain < 4.0 {
+            nb_strength_bits = 0;
+            nb_cdef_strengths = 1;
+            cdef_strengths[0] = 0;
+            cdef_uv_strengths[0] = 0;
+            unit_strength.fill(0);
+        }
     }
 
     // Fast methods: convert table indices to real (pri*4 + sec) strengths.
@@ -1182,7 +1218,8 @@ pub fn av1_cdef_search_adaptive(
             "[cdefs] nsb={sb_count} bits={nb_strength_bits} y={:?} uv={:?} unit={unit_strength:?} msey={:x}mseuv={:x}",
             &cdef_strengths[..nb_cdef_strengths],
             &cdef_uv_strengths[..nb_cdef_strengths],
-            h(&mse_y), h(&mse_uv),
+            h(&mse_y),
+            h(&mse_uv),
         );
     }
 
@@ -1250,8 +1287,7 @@ pub fn av1_pick_cdef_from_qp(
     is_screen_content: bool,
     avoid_uv_cdef: bool,
 ) -> CdefSearchResult {
-    let q = i32::from(aom_dsp::quant::av1_ac_quant_qtx(base_qindex, 0, bd))
-        >> (i32::from(bd) - 8);
+    let q = i32::from(aom_dsp::quant::av1_ac_quant_qtx(base_qindex, 0, bd)) >> (i32::from(bd) - 8);
     let (cdef_bits, nb_cdef_strengths) = if skip_cdef { (1, 2) } else { (0, 1) };
     let cdef_damping = 3 + (base_qindex >> 6);
 

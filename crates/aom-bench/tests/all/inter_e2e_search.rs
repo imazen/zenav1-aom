@@ -27,7 +27,7 @@
 //! before panicking.
 
 use aom_bench::inter_localize::decode_both;
-use aom_bench::{EncodeCell, MultiFrameEncodeCell, parse_inter_2frame_reference};
+use aom_bench::{EncodeCell, FramePlanes, MultiFrameEncodeCell, parse_inter_2frame_reference};
 
 fn base(label: &str, w: usize, h: usize, mono: bool, cq: i32) -> EncodeCell {
     let content = |r: usize, c: usize| -> u16 { (40 + ((r * 3 + c * 5) % 160)) as u16 };
@@ -169,29 +169,993 @@ fn zero_mv_p_own_search_64x64_cq60_420_byte_exact() {
     run_cell("interp_e2e_64_cq60_420", 64, 64, false, 60);
 }
 
-/// DISCOVERED GAP (pinned, self-promoting): the port's KEY encode of frame 0
-/// at GOOD usage (`usage=0` — the §3 inter context) does NOT byte-match
-/// aomenc's frame-0 payload. Every landed KEY byte gate runs ALLINTRA
-/// (`usage=2`); the GOOD-mode KEY search/header was never byte-gated (the
-/// chunk-0 "frame-0 control" was decode-side). Measured at 64x64 cq60 4:2:0:
-/// the port header is 2 bytes longer and the tile diverges mid-way — a
-/// GOOD-vs-ALLINTRA speed-feature/header gap, NOT an inter-wiring issue
-/// (`PickFrameCfg::inter` is None on this path).
-///
-/// This test asserts the divergence is PRESENT so it FAILS the moment the
-/// GOOD KEY path becomes byte-exact — then promote it to `assert_eq!` and
-/// extend `run_cell` to assert frame 0 + full-stream identity again.
 #[test]
-fn good_usage_key_frame0_pinned_divergent() {
+fn lowdelay_video_sequence_header_matches_libaom() {
+    use aom_encode::inter_frame::derive_lowdelay_video_sequence_header;
+    use aom_encode::key_frame::{KeyFrameConfig, sequence_header_obu};
+
+    for (width, height, mono, cdef, restoration) in [
+        (64, 64, false, false, false),
+        (64, 128, true, false, false),
+        (64, 64, false, true, true),
+    ] {
+        let cell = MultiFrameEncodeCell::translational(
+            &base("lowdelay_sequence", width, height, mono, 60),
+            0,
+            0,
+        );
+        let stream = cell.c_encode_inter(cdef, restoration);
+        let mut cfg = KeyFrameConfig::allintra_speed0(width, height, 8, mono, 1, 1, 60);
+        cfg.sb_size_128 = true;
+        cfg.enable_cdef = cdef;
+        cfg.enable_restoration = restoration;
+        let authored = sequence_header_obu(&derive_lowdelay_video_sequence_header(&cfg, 30.0));
+        assert_eq!(&stream[..2], &[0x12, 0x00], "temporal delimiter");
+        assert_eq!(
+            &stream[2..2 + authored.len()],
+            authored,
+            "{width}x{height}, mono={mono}, cdef={cdef}, restoration={restoration}"
+        );
+    }
+}
+
+#[test]
+fn good_usage_key_frame_header_round_trips() {
+    use aom_dsp::entropy::header::read_uncompressed_header;
+    use aom_dsp::entropy::rb::ReadBitBuffer;
+    use aom_encode::obu_assemble::assemble_frame_obu_payload_single_tile;
+
+    let cell =
+        MultiFrameEncodeCell::translational(&base("good_key_header", 64, 64, false, 60), 0, 0);
+    let stream = cell.c_encode_inter(false, false);
+    let reference = parse_inter_2frame_reference(&stream);
+    let mut reader = ReadBitBuffer::new(&reference.f0_payload);
+    let header = read_uncompressed_header(&mut reader, &reference.seq_cfg);
+    assert!(!header.frame_size.frame_size_override);
+    let tile = &reference.f0_payload[reader.bytes_read()..];
+
+    assert_eq!(
+        assemble_frame_obu_payload_single_tile(&header, 0, tile),
+        reference.f0_payload
+    );
+}
+
+#[test]
+fn native_good_key_temporal_unit_matches_libaom() {
+    use aom_encode::key_frame::{
+        EncodeConfig, KeyFrameConfig, KeyFramePlanes, encode_lowdelay_good_key_frame,
+    };
+
+    for (w, h, mono, cq, cdef, restoration, speed) in [
+        (64, 64, false, 60, false, false, 0),
+        (64, 64, false, 60, true, true, 0),
+        (64, 64, false, 20, false, false, 0),
+        (64, 64, true, 40, false, false, 0),
+        (64, 128, false, 63, false, false, 0),
+        (64, 64, false, 60, false, false, 1),
+        (64, 64, false, 60, false, false, 2),
+        (64, 64, false, 60, false, false, 3),
+        (64, 64, false, 60, true, true, 1),
+        (64, 64, false, 60, true, true, 2),
+        (64, 64, false, 60, true, true, 3),
+        (608, 720, false, 42, true, true, 1),
+        (608, 720, false, 42, true, true, 2),
+        (720, 720, false, 42, true, true, 3),
+    ] {
+        let mut frame = base("native_good_key", w, h, mono, cq);
+        frame.speed = speed;
+        let clip = MultiFrameEncodeCell::translational(&frame, 0, 0);
+        let stream = clip.c_encode_inter(cdef, restoration);
+        let reference = parse_inter_2frame_reference(&stream);
+        let mut cfg = KeyFrameConfig::allintra_speed0(w, h, 8, mono, 1, 1, cq);
+        cfg.usage = 0;
+        cfg.cpu_used = speed;
+        // av1_select_sb_size selects SB64 at speed 1+ up to 480p.
+        cfg.sb_size_128 = speed == 0 || w.min(h) > 480;
+        cfg.enable_cdef = cdef;
+        cfg.enable_restoration = restoration;
+        let authored = encode_lowdelay_good_key_frame(
+            KeyFramePlanes::new(&frame.y, &frame.u, &frame.v),
+            &cfg,
+            &EncodeConfig::new(),
+            30.0,
+            false,
+        )
+        .expect("encode the GOOD key frame");
+
+        let payload = EncodeCell::frame_obu_payload(&authored);
+        assert_eq!(
+            payload.len(),
+            reference.f0_payload.len(),
+            "payload length at {w}x{h}, mono={mono}, cq={cq}, cdef={cdef}, restoration={restoration}, speed={speed}"
+        );
+        let first_difference = authored
+            .iter()
+            .zip(&stream[..authored.len()])
+            .position(|(a, b)| a != b);
+        assert_eq!(
+            first_difference, None,
+            "first differing byte at {w}x{h}, mono={mono}, cq={cq}, cdef={cdef}, restoration={restoration}, speed={speed}"
+        );
+    }
+}
+
+#[test]
+fn good_fast_decode_native_reconstruction_matches_libaom() {
+    use aom_encode::inter_frame::{
+        LowDelayPHeaderParams, RefFrame, TWO_FRAME_P_REF_MAP_IDX, TWO_FRAME_P_REFRESH_FLAGS,
+        derive_lowdelay_p_frame_header, encode_lowdelay_key_with_reference, pack_lowdelay_p,
+    };
+    use aom_encode::key_frame::{EncodeConfig, KeyFrameConfig, KeyFramePlanes};
+    use aom_encode::low_complexity_decode::LowComplexityDecode;
+    use aom_encode::rd::{EncMode, FrameUpdateType};
+    use aom_encode::ref_gop::FrameType;
+
+    for (w, h, speed, bd, postfilters) in [(608, 720, 1, 8, true), (720, 720, 3, 10, false)] {
+        let (clip, checked_key, oracle) =
+            fast_decode_hd_translated_clip(w, h, speed, bd, postfilters, (8, 0), |_| {});
+        let mut cfg = KeyFrameConfig::allintra_speed0(w, h, bd, false, 1, 1, clip.cq_level);
+        cfg.usage = 0;
+        cfg.cpu_used = speed;
+        cfg.sb_size_128 = true;
+        cfg.enable_cdef = postfilters;
+        cfg.enable_restoration = postfilters;
+        let f0 = &clip.frames[0];
+        let (mut stream, key, key_ref) = encode_lowdelay_key_with_reference(
+            KeyFramePlanes::new(&f0.y, &f0.u, &f0.v),
+            &cfg,
+            &EncodeConfig::new(),
+            30.0,
+            true,
+        )
+        .expect("encode key and reconstruct reference");
+        assert_eq!(stream, checked_key);
+        let check_recon = |index, recon: RefFrame, stream: &[u8]| {
+            let decoded = aom_sys_ref::ref_decode_av1_stream_frame(stream, index, w, h);
+            for (plane, (actual, expected)) in [
+                (recon.y, decoded.y),
+                (recon.u, decoded.u),
+                (recon.v, decoded.v),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert_eq!(actual.len(), expected.len(), "frame {index}, plane {plane}");
+                assert_eq!(
+                    actual.iter().zip(&expected).position(|(a, b)| a != b),
+                    None,
+                    "first pixel mismatch at frame {index}, plane {plane}, speed {speed}"
+                );
+            }
+        };
+        let mut p = derive_lowdelay_p_frame_header(
+            &key,
+            &LowDelayPHeaderParams {
+                base_qindex: aom_encode::rc::base_qindex_lowdelay_p_from_cq(clip.cq_level),
+                order_hint: 1,
+                refresh_frame_flags: TWO_FRAME_P_REFRESH_FLAGS,
+                ref_map_idx: TWO_FRAME_P_REF_MAP_IDX,
+                disable_cdf_update: false,
+                reduced_tx_set_used: false,
+                interp_filter: 0,
+                loopfilter: key.loopfilter,
+                cdef: key.cdef,
+            },
+        );
+        let f1 = &clip.frames[1];
+        let mode = LowComplexityDecode::for_encoder(true, EncMode::Good, speed, w, h, 0)
+            .unwrap()
+            .for_frame(w, h, FrameType::Inter, FrameUpdateType::Lf, 1);
+        let (tile, p_ref) = pack_lowdelay_p(
+            KeyFramePlanes::new(&f1.y, &f1.u, &f1.v),
+            (w, h),
+            (1, 1),
+            bd,
+            &key_ref,
+            &mut p,
+            true,
+            true,
+            &key.loopfilter,
+            speed,
+            false,
+            true,
+            Some(&mode),
+            true,
+            None,
+        )
+        .expect("encode P and reconstruct reference");
+        stream.extend(aom_encode::key_frame::temporal_delimiter_obu());
+        stream.extend(aom_encode::obu_assemble::assemble_obu_frame_single_tile(
+            &p, 0, &tile, false, 0,
+        ));
+        assert_eq!(stream, oracle);
+        check_recon(0, key_ref, &stream);
+        check_recon(1, p_ref.unwrap(), &stream);
+    }
+}
+
+#[test]
+fn native_good_fast_decode_lowdelay_reference_slots_match_libaom() {
+    let mut frame = base("lowdelay-reference-slots", 608, 720, false, 42);
+    frame.y.fill(66);
+    frame.u.fill(154);
+    frame.v.fill(105);
+    frame.speed = 3;
+    for (frames, postfilters) in [(9, false), (9, true), (42, false)] {
+        let mut clip = MultiFrameEncodeCell::translational(&frame, 0, 0);
+        clip.frames.resize(frames, clip.frames[0].clone());
+        assert_lowdelay_video_matches_libaom(&clip, postfilters, frames as u32, Default::default());
+    }
+}
+
+#[test]
+fn native_good_fast_decode_sharpness_three_is_disabled() {
+    let mut frame = base("lowdelay-sharpness", 608, 720, false, 42);
+    frame.speed = 3;
+    frame.y.fill(66);
+    frame.u.fill(154);
+    frame.v.fill(105);
+    let clip = MultiFrameEncodeCell::translational(&frame, 0, 0);
+    let normal = assert_lowdelay_video_matches_libaom(
+        &clip,
+        true,
+        4,
+        LowDelayTestTools {
+            sharpness: 3,
+            temporal_mvs: true,
+            fast_decode: false,
+            ..Default::default()
+        },
+    );
+    let requested = assert_lowdelay_video_matches_libaom(
+        &clip,
+        true,
+        4,
+        LowDelayTestTools {
+            sharpness: 3,
+            temporal_mvs: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(requested, normal);
+    assert!(
+        parse_inter_2frame_reference(&requested.concat())
+            .real_f1
+            .allow_ref_frame_mvs
+    );
+}
+
+#[test]
+fn native_good_fast_decode_adaptive_luma_deblock_matches_libaom() {
+    let mut frame = base("lowdelay-adaptive-luma-deblock", 608, 720, false, 24);
+    frame.y.fill(128);
+    frame.u.fill(128);
+    frame.v.fill(128);
+    frame.speed = 3;
+    let mut clip = MultiFrameEncodeCell::translational(&frame, 0, 0);
+    let second = &mut clip.frames[1];
+    for (samples, width, height) in [
+        (&mut second.y, frame.w, frame.h),
+        (&mut second.u, frame.w / 2, frame.h / 2),
+        (&mut second.v, frame.w / 2, frame.h / 2),
+    ] {
+        for row in 0..height / 2 {
+            for col in 0..width / 2 {
+                samples[row * width + col] = if (row / 8 + col / 8) % 2 == 0 {
+                    96
+                } else {
+                    160
+                };
+            }
+        }
+    }
+    clip.frames.push(clip.frames[1].clone());
+    // With a nine-frame limit, frame 2 has pyramid level 3. Libaom picks
+    // [4, 4, 4, 4] in the LPF search and its adaptive rule clears both Y levels.
+    assert_lowdelay_video_matches_libaom(&clip, false, 9, Default::default());
+}
+
+#[test]
+fn native_good_fast_decode_reference_and_motion_tools_match_libaom() {
+    for (width, temporal_mvs, warped_motion, global_motion) in [
+        (608, true, false, false),
+        (720, false, false, false),
+        (720, true, false, false),
+        (720, true, true, false),
+        (720, true, false, true),
+    ] {
+        let mut frame = base("lowdelay-reference-mvs", width, 720, false, 42);
+        frame.speed = 3;
+        let clip = if width == 720 {
+            // Accumulate eight luma pixels of motion per frame so subsequent
+            // blocks can use the projected nonzero reference vectors.
+            frame.bd = 10;
+            for sample in frame.y.iter_mut().chain(&mut frame.u).chain(&mut frame.v) {
+                *sample <<= 2;
+            }
+            let mut clip = MultiFrameEncodeCell::translational(&frame, 8, 0);
+            for dx in [16, 24] {
+                let shifted = MultiFrameEncodeCell::translational(&frame, dx, 0);
+                clip.frames.push(shifted.frames.into_iter().nth(1).unwrap());
+            }
+            clip
+        } else {
+            frame.y.fill(66);
+            frame.u.fill(154);
+            frame.v.fill(105);
+            let mut clip = MultiFrameEncodeCell::translational(&frame, 0, 0);
+            clip.frames.resize(4, clip.frames[0].clone());
+            clip
+        };
+        let stream = assert_lowdelay_video_matches_libaom(
+            &clip,
+            false,
+            4,
+            LowDelayTestTools {
+                temporal_mvs,
+                warped_motion,
+                global_motion,
+                ..Default::default()
+            },
+        );
+        let oracle =
+            parse_inter_2frame_reference(&[stream[0].as_slice(), stream[1].as_slice()].concat());
+        assert_eq!(oracle.real_f1.might_allow_ref_frame_mvs, temporal_mvs);
+        assert_eq!(
+            oracle.real_f1.allow_ref_frame_mvs,
+            temporal_mvs && width == 720
+        );
+        assert_eq!(oracle.real_f1.might_allow_warped_motion, warped_motion);
+        assert_eq!(oracle.real_f1.allow_warped_motion, warped_motion);
+        assert_eq!(oracle.real_f1.switchable_motion_mode, warped_motion);
+    }
+}
+
+#[test]
+fn native_good_fast_decode_warp_and_obmc_blocks_match_libaom() {
+    let mut source = base("lowdelay-warped-motion", 720, 720, false, 42);
+    source.speed = 3;
+    source.bd = 10;
+    for sample in source
+        .y
+        .iter_mut()
+        .chain(&mut source.u)
+        .chain(&mut source.v)
+    {
+        *sample <<= 2;
+    }
+    let mut clip = MultiFrameEncodeCell::translational(&source, 8, 0);
+    let second = &mut clip.frames[1];
+    // An eight-pixel translation with a small horizontal shear. At speed 3,
+    // libaom reports eight warped blocks with only warp enabled and 19 OBMC
+    // blocks with only OBMC enabled.
+    for (reference, target, width, shift) in [
+        (&source.y, &mut second.y, 720, 8),
+        (&source.u, &mut second.u, 360, 4),
+        (&source.v, &mut second.v, 360, 4),
+    ] {
+        for (row, (source_row, target_row)) in reference
+            .chunks_exact(width)
+            .zip(target.chunks_exact_mut(width))
+            .enumerate()
+        {
+            let shear = (row as i32 - width as i32 / 2) / 16;
+            for (col, sample) in target_row.iter_mut().enumerate() {
+                let x = (col as i32 - shift) * 64 + shear;
+                let integer = x.div_euclid(64);
+                let frac = x.rem_euclid(64);
+                let get = |p: i32| i32::from(source_row[p.clamp(0, width as i32 - 1) as usize]);
+                *sample = (((64 - frac) * get(integer) + frac * get(integer + 1) + 32) >> 6) as u16;
+            }
+        }
+    }
+    for (speed, warped_motion, obmc, expected_bytes) in [
+        (1, false, true, 53),
+        (1, true, true, 58),
+        (2, false, true, 50),
+        (2, true, true, 54),
+        (3, true, false, 46),
+        (3, false, true, 50),
+        (3, true, true, 54),
+    ] {
+        clip.speed = speed;
+        let units = assert_lowdelay_video_matches_libaom(
+            &clip,
+            false,
+            4,
+            LowDelayTestTools {
+                temporal_mvs: false,
+                warped_motion,
+                obmc,
+                ..Default::default()
+            },
+        );
+        assert_eq!(units[1].len(), expected_bytes);
+    }
+}
+
+#[test]
+fn native_good_fast_decode_global_motion_models_match_libaom() {
+    for (width, fast_decode, luma_drift, expect_model) in [
+        (720, true, 0, true),
+        (720, true, 4, false),
+        (720, false, 4, true),
+        (608, true, 0, false),
+        (608, false, 0, true),
+    ] {
+        let mut source = base("lowdelay-global-motion", width, 720, false, 42);
+        source.speed = 3;
+        source.bd = 10;
+        source.u.fill(512);
+        source.v.fill(512);
+        let sample = |x: i32, y: i32| {
+            let x = x.clamp(0, width as i32 - 1);
+            let y = y.clamp(0, 719);
+            let luma = if (5..24).contains(&(x % 48)) && (5..26).contains(&(y % 48)) {
+                164 + (x / 48 * 11 + y / 48 * 7) % 64
+            } else {
+                42 + (x / 48 * 3 + y / 48 * 5) % 22
+            };
+            luma << 2
+        };
+        source.y = (0..720)
+            .flat_map(|y| (0..width as i32).map(move |x| sample(x, y) as u16))
+            .collect();
+        let mut clip = MultiFrameEncodeCell::translational(&source, 0, 0);
+        if width == 720 && fast_decode && luma_drift == 0 {
+            // Exercise coded global prediction with models inherited from prior frames.
+            clip.frames.resize(4, clip.frames[0].clone());
+        }
+        // Rotate around the image center and add a one-pixel translation.
+        for (index, frame) in clip.frames.iter_mut().enumerate().skip(1) {
+            let step = index as i32;
+            for (y, row) in frame.y.chunks_exact_mut(width).enumerate() {
+                for (x, value) in row.iter_mut().enumerate() {
+                    let x0 = x as i32 * 256 + step * ((y as i32 - 360) * 2 - 256);
+                    let y0 = y as i32 * 256 - step * ((x as i32 - width as i32 / 2) * 2 + 256);
+                    let (x, y) = (x0.div_euclid(256), y0.div_euclid(256));
+                    let (fx, fy) = (x0.rem_euclid(256), y0.rem_euclid(256));
+                    let top = (256 - fx) * sample(x, y) + fx * sample(x + 1, y);
+                    let bottom = (256 - fx) * sample(x, y + 1) + fx * sample(x + 1, y + 1);
+                    *value = ((((256 - fy) * top + fy * bottom + 32768) >> 16) as u16) + luma_drift;
+                }
+            }
+        }
+        let tools = LowDelayTestTools {
+            global_motion: true,
+            fast_decode,
+            ..Default::default()
+        };
+        let oracle = libaom_lowdelay_fast_decode(&clip, false, 4, tools);
+        let native = native_lowdelay_video(&clip, false, 4, tools);
+        let c = parse_inter_2frame_reference(&oracle[..2].concat())
+            .real_f1
+            .global_motion;
+        let rust = parse_inter_2frame_reference(&native[..2].concat())
+            .real_f1
+            .global_motion;
+        assert_eq!(c.iter().any(|model| model.wmtype == 2), expect_model);
+        assert_eq!(
+            rust.map(|model| (model.wmtype, model.wmmat)),
+            c.map(|model| (model.wmtype, model.wmmat)),
+            "{width}x720, fast_decode={fast_decode}, luma_drift={luma_drift}"
+        );
+        let last = aom_sys_ref::ref_decode_av1_stream_frame(
+            &native.concat(),
+            clip.frames.len() - 1,
+            width,
+            720,
+        );
+        assert_eq!(last.info[0], 10);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LowDelayTestTools {
+    temporal_mvs: bool,
+    warped_motion: bool,
+    obmc: bool,
+    global_motion: bool,
+    fast_decode: bool,
+    sharpness: i32,
+}
+
+impl Default for LowDelayTestTools {
+    fn default() -> Self {
+        Self {
+            temporal_mvs: false,
+            warped_motion: false,
+            obmc: false,
+            global_motion: false,
+            fast_decode: true,
+            sharpness: 0,
+        }
+    }
+}
+
+fn assert_lowdelay_video_matches_libaom(
+    clip: &MultiFrameEncodeCell,
+    postfilters: bool,
+    frame_limit: u32,
+    tools: LowDelayTestTools,
+) -> Vec<Vec<u8>> {
+    let oracle = libaom_lowdelay_fast_decode(clip, postfilters, frame_limit as usize, tools);
+    let stream = native_lowdelay_video(clip, postfilters, frame_limit, tools);
+    for (index, (unit, expected)) in stream.iter().zip(&oracle).enumerate() {
+        assert_eq!(
+            unit, expected,
+            "speed {}, frame {index}/{frame_limit}, postfilters={postfilters}, tools={tools:?}",
+            clip.speed,
+        );
+    }
+    let last = aom_sys_ref::ref_decode_av1_stream_frame(
+        &stream.concat(),
+        clip.frames.len() - 1,
+        clip.w,
+        clip.h,
+    );
+    let source = clip.frames.last().unwrap();
+    assert_eq!(
+        (last.y.len(), last.u.len(), last.v.len()),
+        (source.y.len(), source.u.len(), source.v.len())
+    );
+    oracle
+}
+
+fn native_lowdelay_video(
+    clip: &MultiFrameEncodeCell,
+    postfilters: bool,
+    frame_limit: u32,
+    tools: LowDelayTestTools,
+) -> Vec<Vec<u8>> {
+    use aom_encode::key_frame::{EncodeConfig, KeyFrameConfig, KeyFramePlanes};
+    use aom_encode::video::LowDelayGoodEncoder;
+
+    let mut cfg = KeyFrameConfig::allintra_speed0(
+        clip.w,
+        clip.h,
+        clip.bd,
+        clip.mono,
+        clip.ss_x,
+        clip.ss_y,
+        clip.cq_level,
+    );
+    cfg.cpu_used = clip.speed;
+    cfg.sb_size_128 = true;
+    cfg.enable_cdef = postfilters;
+    cfg.enable_restoration = postfilters;
+    cfg.quality.sharpness = tools.sharpness;
+    let mut encoder = LowDelayGoodEncoder::new(
+        cfg,
+        30.0,
+        tools.fast_decode,
+        std::num::NonZeroU32::new(frame_limit),
+    )
+    .unwrap();
+    encoder.set_reference_frame_mvs(tools.temporal_mvs).unwrap();
+    encoder.set_warped_motion(tools.warped_motion).unwrap();
+    encoder.set_obmc(tools.obmc).unwrap();
+    encoder.set_global_motion(tools.global_motion).unwrap();
+    let opts = EncodeConfig::new();
+    clip.frames
+        .iter()
+        .map(|source| {
+            encoder
+                .encode(KeyFramePlanes::new(&source.y, &source.u, &source.v), &opts)
+                .expect("encode the next temporal unit")
+        })
+        .collect()
+}
+
+#[test]
+fn native_good_fast_decode_hd_key_matches_libaom() {
+    for (width, height, speed) in [(608, 720, 1), (608, 720, 2), (720, 720, 3)] {
+        fast_decode_hd_key_case(width, height, speed, 8, true);
+    }
+}
+
+#[test]
+fn good_fast_decode_hd_p_matches_with_native_reference() {
+    for (width, height, speed) in [(608, 720, 1), (608, 720, 2), (720, 720, 3)] {
+        for postfilters in [false, true] {
+            assert_fast_decode_hd_clip(width, height, speed, 8, postfilters);
+        }
+    }
+}
+
+#[test]
+fn good_fast_decode_hd_highbd_matches_with_native_reference() {
+    for bit_depth in [10, 12] {
+        for speed in [1, 2] {
+            assert_fast_decode_hd_clip(608, 720, speed, bit_depth, true);
+        }
+        assert_fast_decode_hd_clip(720, 720, 3, bit_depth, true);
+    }
+}
+
+#[test]
+fn good_fast_decode_hd_inter_coefficients_match_libaom() {
+    for (postfilters, payload_len) in [(false, 30), (true, 33)] {
+        let (clip, authored, reference) =
+            fast_decode_hd_translated_clip(720, 720, 3, 10, postfilters, (0, 0), |p| {
+                for row in 256..384 {
+                    for sample in &mut p.y[row * 720..row * 720 + 128] {
+                        *sample += 52;
+                    }
+                }
+            });
+        let oracle = parse_inter_2frame_reference(&reference);
+        assert!(!oracle.real_f1.tx_mode_select);
+        assert_eq!(oracle.f1_payload.len(), payload_len);
+
+        let port_p = clip.port_encode_inter_p_from_reference(&authored, true);
+        assert_eq!(
+            port_p,
+            &reference[authored.len()..],
+            "postfilters={postfilters}"
+        );
+    }
+}
+
+#[test]
+fn good_fast_decode_hd_moving_inter_matches_libaom() {
+    for (width, speed, payload_len) in [(608, 1, 21), (608, 2, 21), (720, 3, 22)] {
+        for postfilters in [false, true] {
+            let (clip, authored, reference) =
+                fast_decode_hd_translated_clip(width, 720, speed, 10, postfilters, (8, 0), |_| {});
+            let oracle = parse_inter_2frame_reference(&reference);
+            assert!(!oracle.real_f1.tx_mode_select);
+            if !postfilters {
+                assert_eq!(oracle.f1_payload.len(), payload_len);
+            }
+            let port_p = clip.port_encode_inter_p_from_reference(&authored, true);
+            assert_eq!(
+                port_p,
+                &reference[authored.len()..],
+                "speed={speed}, postfilters={postfilters}"
+            );
+        }
+    }
+}
+
+#[test]
+fn good_fast_decode_hd_fractional_motion_matches_libaom() {
+    use aom_dsp::inter::{build_inter_predictor, scale::ScaleFactors};
+
+    const SIZE: usize = 720;
+    const SHIFT_EIGHTH_PEL: i32 = -68;
+    let shift = |source: &[u16], subsampling| {
+        let size = SIZE >> subsampling;
+        let samples = size as i32;
+        let scale = ScaleFactors::for_frame(samples, samples, samples, samples);
+        let mut shifted = vec![0; source.len()];
+        build_inter_predictor(
+            source,
+            size,
+            size,
+            size,
+            &mut shifted,
+            0,
+            size,
+            0,
+            0,
+            size,
+            size,
+            0,
+            SHIFT_EIGHTH_PEL,
+            0,
+            SHIFT_EIGHTH_PEL,
+            subsampling,
+            subsampling,
+            0,
+            0,
+            10,
+            &scale,
+        );
+        shifted
+    };
+    for postfilters in [false, true] {
+        let (clip, authored, reference) =
+            fast_decode_hd_translated_clip(SIZE, SIZE, 3, 10, postfilters, (0, 0), |p| {
+                p.y = shift(&p.y, 0);
+                p.u = shift(&p.u, 1);
+                p.v = shift(&p.v, 1);
+            });
+        let oracle = parse_inter_2frame_reference(&reference);
+        assert!(!oracle.real_f1.tx_mode_select);
+        if !postfilters {
+            assert_eq!(oracle.f1_payload.len(), 36);
+        }
+        let port_p = clip.port_encode_inter_p_from_reference(&authored, true);
+        assert_eq!(
+            port_p,
+            &reference[authored.len()..],
+            "postfilters={postfilters}"
+        );
+    }
+}
+
+#[test]
+fn good_fast_decode_hd_luma_motion_with_chroma_residual_matches_libaom() {
+    const SHIFT: usize = 8;
+    // Exercise aligned superblocks and cropped blocks at the right and bottom.
+    for (width, height, speed, payload_lengths) in [
+        (768, 768, 3, [Some(6095), None]),
+        (720, 720, 3, [Some(5414), None]),
+        (608, 720, 1, [Some(4642), Some(4629)]),
+        (608, 720, 2, [Some(4583), Some(4569)]),
+    ] {
+        for (postfilters, payload_len) in [false, true].into_iter().zip(payload_lengths) {
+            let (clip, authored, reference) = fast_decode_hd_translated_clip(
+                width,
+                height,
+                speed,
+                10,
+                postfilters,
+                (0, 0),
+                |p| {
+                    for row in p.y.chunks_exact_mut(width) {
+                        let edge = row[0];
+                        row.copy_within(..width - SHIFT, SHIFT);
+                        row[..SHIFT].fill(edge);
+                    }
+                },
+            );
+            let oracle = parse_inter_2frame_reference(&reference);
+            assert_eq!(oracle.real_f1.tx_mode_select, speed == 1 && postfilters);
+            if let Some(payload_len) = payload_len {
+                assert_eq!(oracle.f1_payload.len(), payload_len);
+            }
+            let port_p = clip.port_encode_inter_p_from_reference(&authored, true);
+            let reference_p = &reference[authored.len()..];
+            assert_eq!(
+                port_p.len(),
+                reference_p.len(),
+                "{width}x{height}, speed={speed}, postfilters={postfilters}"
+            );
+            assert_eq!(
+                port_p.iter().zip(reference_p).position(|(a, b)| a != b),
+                None,
+                "{width}x{height}, speed={speed}, postfilters={postfilters}"
+            );
+        }
+    }
+}
+
+#[test]
+fn good_fast_decode_hd_inter_transform_splits_match_libaom() {
+    // Vary the residual in 4x4 patches so that both split and unsplit luma
+    // transforms win inside inter blocks.
+    for (width, speed, payload_lengths) in [
+        (608, 1, [464, 458]),
+        (608, 2, [451, 458]),
+        (720, 3, [428, 410]),
+    ] {
+        for (postfilters, payload_len) in [false, true].into_iter().zip(payload_lengths) {
+            let (clip, authored, reference) =
+                fast_decode_hd_translated_clip(width, 720, speed, 10, postfilters, (0, 0), |p| {
+                    for row in 256..352 {
+                        for col in 256..352 {
+                            let offset = row * width + col;
+                            let wave = ((row / 4 * 11 + col / 4 * 13) % 9) as i32 - 4;
+                            p.y[offset] =
+                                (i32::from(p.y[offset]) + 32 * wave).clamp(0, 1023) as u16;
+                        }
+                    }
+                });
+            let oracle = parse_inter_2frame_reference(&reference);
+            assert!(oracle.real_f1.tx_mode_select);
+            assert_eq!(oracle.f1_payload.len(), payload_len);
+            let port_p = clip.port_encode_inter_p_from_reference(&authored, true);
+            assert_eq!(
+                port_p,
+                &reference[authored.len()..],
+                "speed={speed}, postfilters={postfilters}"
+            );
+        }
+    }
+}
+
+fn assert_fast_decode_hd_clip(
+    width: usize,
+    height: usize,
+    speed: i32,
+    bit_depth: u8,
+    postfilters: bool,
+) {
+    let (clip, authored, reference) =
+        fast_decode_hd_key_case(width, height, speed, bit_depth, postfilters);
+    if postfilters && speed == 1 && bit_depth == 8 {
+        use aom_dsp::entropy::lr::{RESTORE_NONE, RESTORE_SWITCHABLE};
+        let expected = parse_inter_2frame_reference(&reference);
+        assert_eq!(
+            expected.real_f1.restoration.frame_restoration_type,
+            [RESTORE_NONE, RESTORE_NONE, RESTORE_SWITCHABLE]
+        );
+        assert_eq!(expected.real_f1.restoration.restoration_unit_size[0], 128);
+    }
+    let port_p = clip.port_encode_inter_p_from_reference(&authored, true);
+    let reference_p = &reference[authored.len()..];
+    let first_difference = port_p
+        .iter()
+        .zip(reference_p)
+        .position(|(port, c)| port != c);
+    assert_eq!(
+        (first_difference, port_p.len()),
+        (None, reference_p.len()),
+        "{width}x{height} {bit_depth}-bit speed {speed} fast-decode P-frame temporal unit, postfilters={postfilters}"
+    );
+}
+
+fn fast_decode_hd_key_case(
+    width: usize,
+    height: usize,
+    speed: i32,
+    bit_depth: u8,
+    postfilters: bool,
+) -> (MultiFrameEncodeCell, Vec<u8>, Vec<u8>) {
+    fast_decode_hd_translated_clip(width, height, speed, bit_depth, postfilters, (0, 0), |_| {})
+}
+
+fn fast_decode_hd_translated_clip(
+    width: usize,
+    height: usize,
+    speed: i32,
+    bit_depth: u8,
+    postfilters: bool,
+    (dx, dy): (i32, i32),
+    modify_p: impl FnOnce(&mut FramePlanes),
+) -> (MultiFrameEncodeCell, Vec<u8>, Vec<u8>) {
+    use aom_encode::key_frame::{
+        EncodeConfig, KeyFrameConfig, KeyFramePlanes, encode_lowdelay_good_key_frame,
+    };
+
+    let mut frame = base("native_good_fast_decode_hd", width, height, false, 42);
+    frame.speed = speed;
+    frame.bd = bit_depth;
+    for sample in frame.y.iter_mut().chain(&mut frame.u).chain(&mut frame.v) {
+        *sample <<= bit_depth - 8;
+    }
+    let mut clip = MultiFrameEncodeCell::translational(&frame, dx, dy);
+    modify_p(&mut clip.frames[1]);
+    let reference =
+        libaom_lowdelay_fast_decode(&clip, postfilters, clip.frames.len(), Default::default());
+
+    let mut cfg = KeyFrameConfig::allintra_speed0(frame.w, frame.h, bit_depth, false, 1, 1, 42);
+    cfg.usage = 0;
+    cfg.cpu_used = speed;
+    cfg.sb_size_128 = true;
+    cfg.enable_cdef = postfilters;
+    cfg.enable_restoration = postfilters;
+    let authored = encode_lowdelay_good_key_frame(
+        KeyFramePlanes::new(&frame.y, &frame.u, &frame.v),
+        &cfg,
+        &EncodeConfig::new(),
+        30.0,
+        true,
+    )
+    .expect("encode the GOOD fast-decode key frame");
+    let reference_key = &reference[0];
+    assert_eq!(
+        authored.len(),
+        reference_key.len(),
+        "{width}x{height} {bit_depth}-bit speed {speed} temporal unit length"
+    );
+    assert_eq!(
+        authored.iter().zip(reference_key).position(|(a, b)| a != b),
+        None,
+        "first differing byte of the {width}x{height} {bit_depth}-bit speed {speed} key-frame temporal unit"
+    );
+
+    (clip, authored, reference.concat())
+}
+
+fn libaom_lowdelay_fast_decode(
+    clip: &MultiFrameEncodeCell,
+    postfilters: bool,
+    frame_limit: usize,
+    tools: LowDelayTestTools,
+) -> Vec<Vec<u8>> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let (width, height, speed, bit_depth) = (clip.w, clip.h, clip.speed, clip.bd);
+    let raw_frames = clip.frames.iter().map(|frame| {
+        let pixels = frame.y.iter().chain(&frame.u).chain(&frame.v);
+        if bit_depth == 8 {
+            pixels.map(|&sample| sample as u8).collect::<Vec<_>>()
+        } else {
+            pixels.flat_map(|&sample| sample.to_le_bytes()).collect()
+        }
+    });
+    let mut child = Command::new(env!("ZENAV1_AOMENC"))
+        .args([
+            "--quiet",
+            "--good",
+            "--passes=1",
+            "--lag-in-frames=0",
+            "--end-usage=q",
+            "--fps=30/1",
+            "--timebase=1/30",
+            "--threads=1",
+            "--i420",
+            "--ivf",
+            "--enable-interintra-comp=0",
+            "--enable-masked-comp=0",
+            "--enable-diff-wtd-comp=0",
+            "--enable-dual-filter=0",
+        ])
+        .arg(format!("--limit={frame_limit}"))
+        .arg(format!(
+            "--enable-ref-frame-mvs={}",
+            u8::from(tools.temporal_mvs)
+        ))
+        .arg(format!(
+            "--enable-warped-motion={}",
+            u8::from(tools.warped_motion)
+        ))
+        .arg(format!("--enable-obmc={}", u8::from(tools.obmc)))
+        .arg(format!(
+            "--enable-global-motion={}",
+            u8::from(tools.global_motion)
+        ))
+        .arg(format!(
+            "--enable-low-complexity-decode={}",
+            u8::from(tools.fast_decode)
+        ))
+        .arg(format!("--cq-level={}", clip.cq_level))
+        .arg(format!("--sharpness={}", tools.sharpness))
+        .arg(format!("--cpu-used={speed}"))
+        .arg(format!("--width={width}"))
+        .arg(format!("--height={height}"))
+        .arg(format!("--bit-depth={bit_depth}"))
+        .arg(format!("--input-bit-depth={bit_depth}"))
+        .arg(format!("--enable-cdef={}", u8::from(postfilters)))
+        .arg(format!("--enable-restoration={}", u8::from(postfilters)))
+        .args(["--output=-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start the pinned aomenc");
+    let mut stdin = child.stdin.take().expect("aomenc stdin pipe");
+    let output = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            for raw_frame in raw_frames {
+                stdin.write_all(&raw_frame)?;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        let output = child.wait_with_output().expect("read aomenc output");
+        assert!(
+            output.status.success(),
+            "aomenc failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        writer.join().unwrap().expect("write source frames");
+        output
+    });
+    let reference = aom_bench::ivf_temporal_units(&output.stdout);
+    assert_eq!(reference.len(), clip.frames.len());
+    reference
+}
+
+/// GOOD uses a different chroma trellis table from ALLINTRA. This fixture
+/// exercises the GOOD key-frame search before checking both frame payloads.
+#[test]
+fn good_usage_key_and_p_frames_byte_exact() {
     let cell =
         MultiFrameEncodeCell::translational(&base("interp_f0_good", 64, 64, false, 60), 0, 0);
     let stream = cell.c_encode_inter(false, false);
     let r = parse_inter_2frame_reference(&stream);
     let port_f0 = cell.frame0_cell().port_encode(&stream);
-    assert_ne!(
-        port_f0, r.f0_payload,
-        "GOOD-usage KEY frame 0 NOW BYTE-MATCHES — promote this pin to a real \
-         byte-identity gate and assert full-stream identity in run_cell"
+    assert_eq!(port_f0, r.f0_payload, "GOOD key-frame payload");
+    let port_f1 = cell.port_encode_inter_p(&stream);
+    let port_stream = substitute_frame_payloads(&stream, &[&port_f0, &port_f1]);
+    assert_eq!(port_stream, stream, "GOOD key and P frame payloads");
+    assert_eq!(
+        decode_both(&port_stream, &stream, 64).expect("both streams decode"),
+        None
     );
 }
 

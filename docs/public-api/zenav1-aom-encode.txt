@@ -6,28 +6,28 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenav1-aom-encode.txt 289 lines (supported surface) | zenav1-aom-encode.features.txt 0 added (features: avx512,census,rayon,trace-env) | zenav1-aom-encode.internal.txt 4999 lines (339 hidden + 7838 excluded-feature)
+# files: zenav1-aom-encode.txt 298 lines (supported surface) | zenav1-aom-encode.features.txt 0 added (features: avx512,census,rayon,trace-env) | zenav1-aom-encode.internal.txt 5118 lines (347 hidden + 8056 excluded-feature)
 # arch-unique surface: (none — portable on every target)
 
 ## summary
 #
-#   pub modules                                 2
-#   pub types (struct/enum/trait/alias)        28
+#   pub modules                                 3
+#   pub types (struct/enum/trait/alias)        29
 #   pub consts/statics                         11
 #   free functions                             24
-#   inherent methods                           28
+#   inherent methods                           35
 #   struct fields                             139
 #   enum variants                              25
 #   re-exports                                  1
 #   trait roster entries (type × trait)       131
-#   auto-trait-complete types                  27
+#   auto-trait-complete types                  28
 #   auto-trait exceptions                       1
 #
 # per-module pub lines:
 #   (root)                            7
-#   aom_encode                      251
+#   aom_encode                      260
 
-## items (258 lines)
+## items (267 lines)
 
 pub mod aom_encode
 pub use aom_encode::reconstruct_txb
@@ -193,6 +193,15 @@ pub fn aom_encode::key_frame::encode_key_frame_with(aom_encode::key_frame::KeyFr
 pub fn aom_encode::key_frame::sequence_header_obu(&aom_dsp::entropy::header::SequenceHeaderObu) -> alloc::vec::Vec<u8>
 pub fn aom_encode::key_frame::temporal_delimiter_obu() -> alloc::vec::Vec<u8>
 pub fn aom_encode::key_frame::txb_split_count(&[aom_encode::encode_sb::SbTree], i32, i32, i32, i32, usize) -> u32
+pub mod aom_encode::video
+pub struct aom_encode::video::LowDelayGoodEncoder
+pub fn aom_encode::video::LowDelayGoodEncoder::encode(&mut self, aom_encode::key_frame::KeyFramePlanes<'_>, &aom_encode::key_frame::EncodeConfig<'_>) -> core::result::Result<alloc::vec::Vec<u8>, whereat::at::At<aom_encode::key_frame::KeyFrameError>>
+pub fn aom_encode::video::LowDelayGoodEncoder::estimate(&self) -> aom_encode::key_frame::EncodeEstimate
+pub fn aom_encode::video::LowDelayGoodEncoder::new(aom_encode::key_frame::KeyFrameConfig, f64, bool, core::option::Option<core::num::nonzero::NonZeroU32>) -> core::result::Result<Self, whereat::at::At<aom_encode::key_frame::KeyFrameError>>
+pub fn aom_encode::video::LowDelayGoodEncoder::set_global_motion(&mut self, bool) -> core::result::Result<(), whereat::at::At<aom_encode::key_frame::KeyFrameError>>
+pub fn aom_encode::video::LowDelayGoodEncoder::set_obmc(&mut self, bool) -> core::result::Result<(), whereat::at::At<aom_encode::key_frame::KeyFrameError>>
+pub fn aom_encode::video::LowDelayGoodEncoder::set_reference_frame_mvs(&mut self, bool) -> core::result::Result<(), whereat::at::At<aom_encode::key_frame::KeyFrameError>>
+pub fn aom_encode::video::LowDelayGoodEncoder::set_warped_motion(&mut self, bool) -> core::result::Result<(), whereat::at::At<aom_encode::key_frame::KeyFrameError>>
 pub enum aom_encode::QuantKind
 pub aom_encode::QuantKind::B
 pub aom_encode::QuantKind::Dc
@@ -322,5 +331,5 @@ aom_encode::key_frame::Tune: Clone, Copy, Debug, Default, Eq, PartialEq
 
 ## auto traits
 
-27 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+28 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 aom_encode::key_frame::EncodeConfig<'a>: !RefUnwindSafe !UnwindSafe

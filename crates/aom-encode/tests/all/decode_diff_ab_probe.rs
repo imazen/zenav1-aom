@@ -474,6 +474,7 @@ fn run_one(name: &str, content: impl Fn(usize, usize) -> u8) {
 
     let env = SbEncodeEnv {
         ref_frame: None,
+        do_border_pad: false,
         sb_size: SB,
         mi_rows,
         mi_cols,

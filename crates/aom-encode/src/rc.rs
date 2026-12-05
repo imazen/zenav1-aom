@@ -144,6 +144,42 @@ pub fn base_qindex_lowdelay_p_from_cq(cq: i32) -> i32 {
     quantizer_to_qindex(cq)
 }
 
+/// Constant-quality key-frame qindex for the one-pass low-delay clip.
+///
+/// This is the first key frame of a clip whose next frame is inter-coded.
+/// LibAOM starts the group with DEFAULT_KF_BOOST and sets active worst
+/// quality to the configured CQ qindex in the no-stats rate strategy.
+pub(crate) fn base_qindex_lowdelay_key_from_cq(
+    cq: i32,
+    frame: &super::ratectrl::FrameQParams,
+) -> i32 {
+    use super::ratectrl::{RcMode, RcState, pick_q_and_bounds_q_mode};
+    use super::ref_gop::FrameUpdateType;
+
+    const DEFAULT_KF_BOOST: i32 = 2300;
+    let qindex = quantizer_to_qindex(cq);
+    let state = RcState {
+        kf_boost: DEFAULT_KF_BOOST,
+        frames_to_key: 2,
+        best_quality: 0,
+        worst_quality: 255,
+        ..Default::default()
+    };
+    pick_q_and_bounds_q_mode(
+        frame,
+        &state,
+        RcMode::Q,
+        qindex,
+        qindex,
+        true,
+        FrameUpdateType::Kf,
+        0,
+        0,
+        0,
+    )
+    .q
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

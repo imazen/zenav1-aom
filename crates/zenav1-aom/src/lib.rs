@@ -1,4 +1,4 @@
-//! `zenav1-aom` — a pure-Rust, bit-exact reimplementation of libaom v3.14.1.
+//! `zenav1-aom` — a pure-Rust AV1 codec tested against libaom v3.15.3.
 //!
 //! This is a thin facade that re-exports the workspace's published crates as a
 //! single dependency:

@@ -55,6 +55,8 @@ fn to_c_mask(mask: &ModeSkipMask) -> cref::ModeSkipMaskFlat {
 
 fn rand_costs(rng: &mut Rng) -> InterModeCosts {
     let mut c = InterModeCosts {
+        single_comp_mode_cost: None,
+        motion_mode: None,
         intra_inter_cost: [[0; 2]; INTRA_INTER_CONTEXTS],
         single_ref_cost: [[[0; 2]; SINGLE_REF_BITS]; REF_CONTEXTS],
         newmv_mode_cost: [[0; 2]; NEWMV_MODE_CONTEXTS],

@@ -5092,10 +5092,11 @@ Was: `vgrad 256×256 cq32` (base_qindex 128) diverged at byte 5, never re-conver
   (`MODELRD_TYPE_INTERP_FILTER = MODELRD_CURVFIT`, model_rd.h:31 — NOT the ported lapndz) +
   `av1_get_pred_context_switchable_interp` + switchable-interp costs + the reduced zero-MV interp
   compare; then rs joins every inter leaf's mode_rate (C's 64×64 leaves pay 109 each too).
-- **PINNED (`good_usage_key_frame0_pinned_divergent`) — GOOD-usage (usage=0) KEY encode is NOT
-  byte-exact** (64² cq60: header 2 bytes longer + mid-tile divergence). Every landed KEY byte
-  gate is ALLINTRA; chunk-0's "frame-0 control" was decode-side. A GOOD-vs-ALLINTRA speed-feature/
-  header gap, independent of the inter wiring; blocks full-STREAM identity of the 2-frame clip.
+- **CLOSED (`good_usage_key_and_p_frames_byte_exact`) — GOOD speed-0 KEY and P** at
+  64² CQ 60. The frame header now preserves the dimensions when read and reserialized.
+  The GOOD key-frame search uses the same chroma trellis multiplier table as libaom's GOOD
+  mode, which restores the tile and loop filter decisions on this fixture. The harness
+  supplies the decoded reference and P-frame filter parameters from libaom.
 - **Correction: TX_MODE_LARGEST is a POST-encode demotion** (`txb_split_count==0`); the SEARCH
   runs TX_MODE_SELECT, so a coeff-arm rung needs the var-tx machinery even under a LARGEST header.
 - **INTERP-RATE MODEL LANDED (same session)** — `crates/aom-encode/src/interp_rd.rs`: the

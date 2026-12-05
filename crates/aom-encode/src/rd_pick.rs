@@ -80,7 +80,7 @@ use crate::encode_intra::{
     EncodeIntraPlaneOutcome, EncodeIntraYEnv, TrellisOptType, encode_intra_block_plane_y,
     update_txk_array,
 };
-use crate::intra_rd::{Block4x4VarInfo, IntraSbyBest, IntraSbySearchCfg, rd_pick_intra_sby_mode_y};
+use crate::intra_rd::{Block4x4VarInfo, IntraSbyBest, IntraSbySearchCfg};
 use crate::intra_uv_rd::{
     UvLoopPolicy, UvModeResult, UvModeVisit, UvRdEnv, av1_get_tx_size_uv, rd_pick_intra_sbuv_mode,
 };
@@ -206,6 +206,8 @@ pub struct RdPickIntraBest {
     pub dv_ref_col: i32,
     /// `mbmi->skip_txfm` on the intrabc arm (the min(skip,coeff) winner).
     pub skip_txfm: bool,
+    /// The initial prediction-mode search found only zero coefficients.
+    pub skippable: bool,
     /// `mbmi->inter_tx_size[16]` when the intrabc COEFF arm won
     /// (`use_intrabc && !skip_txfm`); `[0; 16]` otherwise. Drives the
     /// re-encode's `encode_block_inter` recursion + the pack's
@@ -228,9 +230,13 @@ pub struct RdPickIntraBest {
     /// The `mode_context` the inter mode rate was priced against — frozen so
     /// the pack writes on the same CDF context slices.
     pub inter_mode_context: i32,
+    /// Motion syntax captured with the prediction mode.
+    pub motion: Option<crate::inter_pack::InterMotionSyntax>,
     /// `mbmi->interp_filters` (non-dual) on the inter arm — see
     /// [`crate::inter_rd::InterBest::interp_filter`].
     pub interp_filter: u8,
+    /// Switchable motion mode attached to the winning inter prediction.
+    pub motion_mode: crate::inter_rd::BlockMotionMode,
 }
 
 /// The [`rd_pick_intra_mode_sb`] outcome: `best: None` models the
@@ -311,7 +317,11 @@ pub fn winner_tx_type_map(
     if crate::tx_search::tx_dbg_target().is_some_and(|(r, c)| r == mi_row && c == mi_col) {
         aom_dsp::trace_out!(
             "[wmap] mi({},{}) bs{} tx={} mbw={} winners={:?} -> map={:?}",
-            mi_row, mi_col, bsize, y.tx_size, mbw,
+            mi_row,
+            mi_col,
+            bsize,
+            y.tx_size,
+            mbw,
             y.winners.iter().map(|w| w.tx_type).collect::<Vec<_>>(),
             map,
         );
@@ -335,7 +345,7 @@ pub fn rd_pick_intra_mode_sb(
     re: ReencodeParams,
     mut uv: Option<RdPickUvArgs>,
     intrabc: Option<&crate::intrabc_search::IntrabcLeafArgs>,
-    inter: Option<&crate::inter_rd::InterLeafArgs>,
+    inter: Option<&[crate::inter_rd::InterLeafArgs<'_>]>,
 ) -> RdPickIntraOutcome {
     // A leaf is either a KEY/intra-frame leaf (may carry intrabc) or a P-frame
     // leaf (carries the inter arm) — never both (`allow_intrabc` is an
@@ -344,10 +354,47 @@ pub fn rd_pick_intra_mode_sb(
         intrabc.is_none() || inter.is_none(),
         "intrabc and inter arms are mutually exclusive by frame type"
     );
-    // (2) the luma search.
-    let outcome = rd_pick_intra_sby_mode_y(y_env, recon_y, sby_cfg, var_cache, best_rd);
+    let inter_best =
+        inter.and_then(|candidates| crate::inter_rd::rd_pick_inter_modes(candidates, best_rd));
+    let inter_best_args = inter
+        .zip(inter_best.as_ref())
+        .and_then(|(candidates, winner)| {
+            candidates
+                .iter()
+                .find(|a| a.ref_frame_id == winner.ref_frame0)
+        });
+    let inter = inter.and_then(|candidates| candidates.first());
+    // `search_intra_modes_in_interframe` compares intra luma to the luma RD
+    // of the winning inter mode before spending any work on chroma.
+    let inter_intra = inter.map(|a| {
+        let ref_cost = crate::inter_costs::ref_cost_intra_in_inter(a.costs, a.intra_inter_ctx);
+        let full_tx_search = a
+            .transform_search
+            .as_ref()
+            .is_some_and(|tx| tx.cpu_used <= 2);
+        (ref_cost, full_tx_search)
+    });
+    let full_inter_rd = inter.is_some_and(|a| a.transform_search.is_some());
+    let intra_budget = if full_inter_rd {
+        inter_best.as_ref().map_or(best_rd, |w| w.rdcost)
+    } else {
+        best_rd
+    };
+    let outcome = crate::intra_rd::rd_pick_intra_sby_mode_y_with_ref_cost(
+        y_env,
+        recon_y,
+        sby_cfg,
+        var_cache,
+        intra_budget,
+        inter_intra,
+    );
     let rd_table = outcome.intra_modes_rd_cost;
-    let Some(y) = outcome.best else {
+    let Some(y) = outcome.best.filter(|y| {
+        !full_inter_rd
+            || inter_best
+                .as_ref()
+                .is_none_or(|w| y.best_rd < w.luma_rdcost)
+    }) else {
         // `intra_yrd >= best_rd` (rdopt.c:3661): C sets `rd_cost->rate =
         // INT_MAX` and skips the uv search + the assembly — but it does NOT
         // return. `rd_pick_intrabc_mode_sb` STILL runs (:3688), with `best_rd`
@@ -409,6 +456,7 @@ pub fn rd_pick_intra_mode_sb(
                     dv_ref_row: w.dv_ref_row,
                     dv_ref_col: w.dv_ref_col,
                     skip_txfm: w.skip_txfm,
+                    skippable: w.skip_txfm,
                     inter_tx_size: w.inter_tx_size,
                     is_inter: false,
                     ref_frame0: 0,
@@ -416,7 +464,9 @@ pub fn rd_pick_intra_mode_sb(
                     mv_row: 0,
                     mv_col: 0,
                     inter_mode_context: 0,
+                    motion: None,
                     interp_filter: 0,
+                    motion_mode: Default::default(),
                 });
             }
         }
@@ -424,50 +474,52 @@ pub fn rd_pick_intra_mode_sb(
         // (`av1_rd_pick_inter_mode_sb`) evaluates the inter modes regardless of
         // whether any intra candidate fit the budget — an intra miss must not
         // drop the inter candidates.
-        if let Some(a) = inter {
-            if let Some(w) = crate::inter_rd::rd_pick_inter_mode_sb(a, best_rd) {
-                best = Some(RdPickIntraBest {
-                    // Dead intra state (C's `*mbmi = best_mbmi` overwrites the
-                    // y/uv modes); `tx_size` is the one live field on the SKIP
-                    // arm: `set_skip_txfm` (tx_search.c:250-253) stamps
-                    // `max_txsize_rect_lookup[bsize]`.
-                    y: IntraSbyBest {
-                        mode: 0,
-                        angle_delta: 0,
-                        tx_size: crate::tx_search::MAX_TXSIZE_RECT_LOOKUP[y_env.bsize],
-                        winners: crate::tx_search::TxbWinners::new(),
-                        rate: i32::MAX,
-                        rate_tokenonly: 0,
-                        dist: 0,
-                        skippable: false,
-                        best_rd: i64::MAX,
-                        use_filter_intra: false,
-                        filter_intra_mode: 0,
-                        palette_y: None,
-                    },
-                    uv: RdPickUvOutcome::Monochrome,
-                    store_y: false,
-                    reencode: None,
-                    tx_type_map: Vec::new(),
-                    rate: w.rate,
-                    dist: w.dist,
-                    rdcost: w.rdcost,
-                    use_intrabc: false,
-                    dv_row: 0,
-                    dv_col: 0,
-                    dv_ref_row: 0,
-                    dv_ref_col: 0,
-                    skip_txfm: w.skip_txfm,
-                    inter_tx_size: [0; 16],
-                    is_inter: true,
-                    ref_frame0: w.ref_frame0,
-                    inter_mode: w.mode,
-                    mv_row: w.mv_row,
-                    mv_col: w.mv_col,
-                    inter_mode_context: w.mode_context,
-                    interp_filter: w.interp_filter,
-                });
-            }
+        if let (Some(mut w), Some(a)) = (inter_best, inter_best_args) {
+            crate::inter_rd::refine_inter_winner(a, &mut w);
+            best = Some(RdPickIntraBest {
+                // Dead intra state (C's `*mbmi = best_mbmi` overwrites the
+                // y/uv modes); `tx_size` is the one live field on the SKIP
+                // arm: `set_skip_txfm` (tx_search.c:250-253) stamps
+                // `max_txsize_rect_lookup[bsize]`.
+                y: IntraSbyBest {
+                    mode: 0,
+                    angle_delta: 0,
+                    tx_size: crate::tx_search::MAX_TXSIZE_RECT_LOOKUP[y_env.bsize],
+                    winners: crate::tx_search::TxbWinners::new(),
+                    rate: i32::MAX,
+                    rate_tokenonly: 0,
+                    dist: 0,
+                    skippable: false,
+                    best_rd: i64::MAX,
+                    use_filter_intra: false,
+                    filter_intra_mode: 0,
+                    palette_y: None,
+                },
+                uv: RdPickUvOutcome::Monochrome,
+                store_y: false,
+                reencode: None,
+                tx_type_map: w.tx_type_map,
+                rate: w.rate,
+                dist: w.dist,
+                rdcost: w.rdcost,
+                use_intrabc: false,
+                dv_row: 0,
+                dv_col: 0,
+                dv_ref_row: 0,
+                dv_ref_col: 0,
+                skip_txfm: w.skip_txfm,
+                skippable: w.skippable,
+                inter_tx_size: w.inter_tx_size,
+                is_inter: true,
+                ref_frame0: w.ref_frame0,
+                inter_mode: w.mode,
+                mv_row: w.mv_row,
+                mv_col: w.mv_col,
+                inter_mode_context: w.mode_context,
+                motion: w.motion,
+                interp_filter: w.interp_filter,
+                motion_mode: w.motion_mode,
+            });
         }
         return RdPickIntraOutcome {
             best,
@@ -597,16 +649,8 @@ pub fn rd_pick_intra_mode_sb(
         }
     };
 
-    // (5) assembly: intra is always coded non-skip. In a P frame the intra
-    // candidate additionally pays `ref_costs_single[INTRA_FRAME]` — the
-    // `is_inter == 0` symbol (`estimate_ref_frame_costs`, rdopt.c:1009; added
-    // to the intra candidate's rate in `handle_intra_mode`). KEY frames code
-    // no is_inter symbol, so the term is inter-frame-only.
-    let mut rate = y.rate + uv_outcome.rate() + y_env.skip_costs[y_env.skip_ctx][0];
-    if let Some(a) = inter {
-        rate += crate::inter_costs::ref_cost_intra_in_inter(a.costs, a.intra_inter_ctx);
-    }
-    let rate = rate;
+    // In a P frame the luma mode cost already includes `is_inter=0`.
+    let rate = y.rate + uv_outcome.rate() + y_env.skip_costs[y_env.skip_ctx][0];
     let dist = y.dist + uv_outcome.dist();
     let rd = rdcost(y_env.rdmult, rate, dist);
 
@@ -640,7 +684,8 @@ pub fn rd_pick_intra_mode_sb(
     // tuple is overwritten wholesale, including the luma `tx_type_map` restore
     // at :3624 (the var-tx search's map on the COEFF arm; untouched/dead on the
     // skip arm, which codes no coefficients).
-    let (dv_row, dv_col, dv_ref_row, dv_ref_col, ibc_skip, out_rate, out_dist, out_rd) = match &ibc {
+    let (dv_row, dv_col, dv_ref_row, dv_ref_col, ibc_skip, out_rate, out_dist, out_rd) = match &ibc
+    {
         Some(w) => (
             w.dv_row,
             w.dv_col,
@@ -661,21 +706,10 @@ pub fn rd_pick_intra_mode_sb(
         _ => tx_type_map,
     };
 
-    // (6b) the INTER arm (P/B frames — INTER-ENCODE chunk 2): the sibling of
-    // the intrabc arm. C's `av1_rd_pick_inter_mode_sb` evaluated the inter
-    // modes BEFORE its intra candidates (`av1_default_mode_order`) and a later
-    // intra candidate replaces the incumbent only when STRICTLY better — so
-    // the port's later-run inter arm takes the leaf on an exact RD tie (`<=`).
-    // The search budget stays the CALLER's `best_rd` (not min with the intra
-    // rd) so a tying candidate isn't pruned by the arm's internal strict-`<`
-    // budget check.
-    let mut inter_win: Option<crate::inter_rd::InterBest> = None;
-    if let Some(a) = inter {
-        if let Some(w) = crate::inter_rd::rd_pick_inter_mode_sb(a, best_rd) {
-            if w.rdcost <= rd {
-                inter_win = Some(w);
-            }
-        }
+    // Inter modes run before intra, so an exact RD tie keeps the inter mode.
+    let mut inter_win = inter_best.filter(|w| w.rdcost <= rd);
+    if let (Some(w), Some(a)) = (&mut inter_win, inter_best_args) {
+        crate::inter_rd::refine_inter_winner(a, w);
     }
     let (is_inter, ifields, out_rate, out_dist, out_rd, out_skip) = match &inter_win {
         Some(w) => (
@@ -688,6 +722,25 @@ pub fn rd_pick_intra_mode_sb(
         ),
         None => (false, (0, 0, 0, 0, 0), out_rate, out_dist, out_rd, ibc_skip),
     };
+    let interp_filter = inter_win.as_ref().map_or(0, |w| w.interp_filter);
+    let motion_mode = inter_win
+        .as_ref()
+        .map_or_else(Default::default, |w| w.motion_mode.clone());
+    let motion = inter_win.as_ref().and_then(|w| w.motion);
+    let skippable = inter_win.as_ref().map_or_else(
+        || {
+            y.skippable
+                && match &uv_outcome {
+                    RdPickUvOutcome::Searched(w, _) => w.skippable,
+                    _ => true,
+                }
+        },
+        |w| w.skippable,
+    );
+    let (inter_tx_size, tx_type_map) = match inter_win {
+        Some(w) => (w.inter_tx_size, w.tx_type_map),
+        None => (inter_tx_size, tx_type_map),
+    };
 
     // (7) ctx->mic / ctx->tx_type_map: the returned winner state.
     RdPickIntraOutcome {
@@ -696,9 +749,7 @@ pub fn rd_pick_intra_mode_sb(
             uv: uv_outcome,
             store_y,
             reencode,
-            // An inter-SKIP winner codes no coefficients — the intra winner's
-            // map is dead state (C's `*mbmi = best_mbmi` overwrite).
-            tx_type_map: if is_inter { Vec::new() } else { tx_type_map },
+            tx_type_map,
             rate: out_rate,
             dist: out_dist,
             rdcost: out_rd,
@@ -708,6 +759,7 @@ pub fn rd_pick_intra_mode_sb(
             dv_ref_row,
             dv_ref_col,
             skip_txfm: out_skip,
+            skippable,
             inter_tx_size,
             is_inter,
             ref_frame0: ifields.0,
@@ -715,7 +767,9 @@ pub fn rd_pick_intra_mode_sb(
             mv_row: ifields.2,
             mv_col: ifields.3,
             inter_mode_context: ifields.4,
-            interp_filter: inter_win.as_ref().map_or(0, |w| w.interp_filter),
+            motion,
+            interp_filter,
+            motion_mode,
         }),
         intra_modes_rd_cost: rd_table,
     }

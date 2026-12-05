@@ -19893,6 +19893,17 @@ pub fn ref_highbd_convolve_2d_scale(
 
 extern "C" {
     fn shim_get_intra_cost_penalty(qindex: i32, qdelta: i32, bit_depth: i32) -> i32;
+    fn shim_low_complexity_decode_speed_features(
+        speed: i32,
+        width: i32,
+        height: i32,
+        frame_type: i32,
+        update_type: i32,
+        pyramid_level: i32,
+        enabled: i32,
+        levels: *mut i32,
+        bias_pct: *mut f32,
+    ) -> i32;
     fn shim_hash_is_horizontal_perfect(
         plane: *const u16,
         stride: i32,
@@ -19924,6 +19935,40 @@ extern "C" {
 pub fn ref_get_intra_cost_penalty(qindex: i32, qdelta: i32, bit_depth: u8) -> i32 {
     ref_init();
     unsafe { shim_get_intra_cost_penalty(qindex, qdelta, i32::from(bit_depth)) }
+}
+
+/// Read the GOOD speed features affected by low-complexity decode, using
+/// libaom's exported speed-feature setters.
+pub fn ref_low_complexity_decode_speed_features(
+    speed: i32,
+    (width, height): (i32, i32),
+    frame_type: i32,
+    update_type: i32,
+    pyramid_level: i32,
+    enabled: bool,
+) -> ([i32; 13], [f32; 3]) {
+    assert!((1..=3).contains(&speed));
+    assert!((1..=16_384).contains(&width) && (1..=16_384).contains(&height));
+    assert!((0..=3).contains(&frame_type) && (0..=6).contains(&update_type));
+    assert!((0..=6).contains(&pyramid_level));
+    let mut levels = [0; 13];
+    let mut bias_pct = [0.0; 3];
+    // SAFETY: both arrays are writable and match the shim's fixed output sizes.
+    let status = unsafe {
+        shim_low_complexity_decode_speed_features(
+            speed,
+            width,
+            height,
+            frame_type,
+            update_type,
+            pyramid_level,
+            i32::from(enabled),
+            levels.as_mut_ptr(),
+            bias_pct.as_mut_ptr(),
+        )
+    };
+    assert_eq!(status, 0, "could not allocate the libaom encoder fixture");
+    (levels, bias_pct)
 }
 
 /// Reference libaom `av1_hash_is_horizontal_perfect` (encoder/hash_motion.c),

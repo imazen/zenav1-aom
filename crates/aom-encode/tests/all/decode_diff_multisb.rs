@@ -362,6 +362,7 @@ fn localize(w: usize, h: usize, cq_level: i32, content: impl Fn(usize, usize) ->
 
     let env = SbEncodeEnv {
         ref_frame: None,
+        do_border_pad: false,
         sb_size: SB,
         mi_rows,
         mi_cols,

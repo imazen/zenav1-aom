@@ -22,9 +22,9 @@
 >   symlink that gave every fresh worktree ~10 phantom conformance failures. Use the
 >   `upstream/` submodule and `python3 xtask/conformance.py --fetch --scope intra`.
 >
-> Pins that are still LIVE (verified in tree): `good_usage_key_frame0_pinned_divergent` and
-> `zero_mv_p_low_cq_term_none_prune_pinned_divergent`, both
-> `crates/aom-bench/tests/inter_e2e_search.rs`. Pins that PROMOTED:
+> The inter search pin still open is `zero_mv_p_low_cq_term_none_prune_pinned_divergent`
+> in `crates/aom-bench/tests/all/inter_e2e_search.rs`. Promoted to byte equality:
+> `good_usage_key_and_p_frames_byte_exact`,
 > `zero_mv_p_own_search_64x128_cropped_sb128_*` (now `_byte_exact`) and the two-superblock
 > tile pin (gone; tombstone at `crates/aom-bench/tests/inter_pack_tile_diff.rs:548`).
 >
@@ -288,12 +288,137 @@ removed) — TWO findings, one fixed, one pinned:**
    children pay 109 each) — the single-SB cells matched because no decision there was near a tie;
    for C-exact partition RD the rs model is required everywhere.
 
-**Also DISCOVERED + PINNED (`good_usage_key_frame0_pinned_divergent`):** the port's KEY encode
-of frame 0 at GOOD usage (`usage=0`, the §3 inter context) is NOT byte-exact (header 2 bytes
-longer + mid-tile divergence at 64² cq60) — every landed KEY byte gate is ALLINTRA; the chunk-0
-"frame-0 control" was decode-side only. A GOOD-vs-ALLINTRA speed-feature/header-derivation gap,
-independent of the inter wiring (`PickFrameCfg::inter` is None there). Closing it is required for
-full-STREAM byte identity of the 2-frame clip (the frame-1 payload gates are unaffected).
+The GOOD key-frame header now round-trips through the Rust reader and writer
+(`good_usage_key_frame_header_round_trips`). At 64² CQ 60, both headers occupy 62 bits.
+The GOOD key-frame search now uses libaom's GOOD chroma trellis table for mode
+selection and final encoding. This also brings the chosen partitions and loop filter
+levels into parity on this fixture. `good_usage_key_and_p_frames_byte_exact` requires
+both frame payloads and the decoded samples to match libaom at GOOD speed 0.
+The native key-frame path derives the GOOD key-frame qindex with the one-pass
+rate controller and uses libaom's qindex-dependent rectangular pruning level.
+`native_good_key_temporal_unit_matches_libaom` checks five speed-0 cases, including
+a cropped superblock, plus six 64×64 cases at speeds 1–3, with CDEF and restoration
+on and off. The HD cases check 608×720 at speeds 1 and 2 and 720×720 at speed 3,
+with both filters on. Those cases exercise the GOOD framesize-dependent square
+partition threshold and transform-type statistics pruning.
+GOOD uses intra CNN partition pruning from speed 1 and selects 64×64 superblocks
+up to 480p at those speeds. GOOD speed 3 reevaluates one winning luma mode and uses the reduced
+CDEF strength set below 720p. The legacy P-frame harness decodes its reference
+reconstruction from the libaom key frame.
+
+`native_good_fast_decode_hd_key_matches_libaom` runs the pinned `aomenc` with
+fast-decode enabled at GOOD speeds 1–3 on those HD cases. The native key frame
+uses the fast-decode chroma CDEF search and size-dependent restoration policy.
+The test compares the complete key-frame temporal unit.
+
+`good_fast_decode_hd_p_matches_with_native_reference` checks P-frame temporal units
+at the same three speeds with CDEF and restoration both enabled and both
+disabled. The Rust reconstruction supplies the deblocking, CDEF, and
+restoration searches. The deblocking search starts at the key-frame levels
+and uses a coarser step threshold at speed 3. The 608×720 speed-1 case checks
+switchable V-plane restoration with a luma-scale unit size of 128, including
+the tile's interleaved unit parameters. The frame interpolation filter is
+derived from the winning blocks. The P fixture reads the sequence settings
+and reconstructs its reference from the Rust key-frame stream. These fixtures
+code skip-only inter blocks at pyramid level 1. Speed 3 weights the combined
+U/V skip distortion by 15/16 in the inter RD comparison. High-bit-depth
+chroma SSE is normalized per transform block before applying the weight.
+The 10-bit and 12-bit fixtures compare both frames at 608×720 at speeds 1
+and 2 and 720×720 at speed 3, with both postfilters enabled. GOOD speed 3
+now runs the uniform luma and chroma transform searches after a miss in
+the early skip predictor. On these clips the 128×128 result can select
+skip and end partition search under GOOD's distortion and rate
+thresholds. This closes the speed-3 split and V deblocking differences
+at high bit depth.
+
+A coefficient witness uses the 720×720 10-bit CQ 42 speed-3 cell above.
+Add 52 to P-frame luma in rows 256–383 and columns 0–127. With CDEF and
+restoration disabled, libaom writes a 30-byte P payload with TX_MODE_LARGEST.
+Its decoder reports four 64×64 non-skip NEARESTMV blocks in that region,
+all referencing LAST with zero motion. This fixture isolates coefficient
+coding from fractional prediction and transform-size signaling.
+`good_fast_decode_hd_inter_coefficients_match_libaom` now matches the full
+P temporal unit on this fixture with CDEF and restoration both off and both
+on. The 128×128 max-partition model chooses the four 64×64 blocks. Search
+retains the luma transform types, and the shared inter coefficient walk
+reconstructs and writes each winner. This covers zero-motion inter with a
+uniform transform size.
+
+`good_fast_decode_hd_moving_inter_matches_libaom` translates all planes by
+eight luma pixels to the right with edge replication. The 10-bit fixtures
+cover 608×720 at speeds 1 and 2 and 720×720 at speed 3. Both complete temporal
+units match with CDEF and restoration enabled and disabled. With the filters
+disabled, the P payloads are 21, 21, and 22 bytes, respectively. The first
+128×128 block selects NEWMV `(0, -64)` in eighth-pel units and skips the
+transform. The next blocks use the propagated vector. GOOD speeds 1 and 2
+use their full-pel search method, four-tap subpel estimation, and partition
+model. GOOD speed 3 uses diamond and pruned subpel estimation.
+
+The 608×720 luma-only shift matches at speeds 1 and 2 with both postfilters
+enabled and disabled. The P temporal units are 4,634 and 4,647 bytes at
+speed 1 and 4,574 and 4,588 bytes at speed 2, respectively. The partition
+search uses the GOOD block-size threshold
+for rectangles, the post-SPLIT model, and libaom's final RD bound before
+passing the rectangle costs to AB pruning. A NEARMV candidate with a
+one-entry reference stack uses the global vector; libaom's interpolation
+and transform RD gates decide whether to continue evaluating it. When a
+chroma block covers several inter luma blocks, prediction uses each
+covering block's motion vector and interpolation filter.
+
+With both postfilters enabled at speed 1, three 8×8 intra blocks in the P
+frame select 4×4 luma transforms. The encoder derives `TX_MODE_SELECT`
+from the partition tree and writes the per-block transform-size symbols.
+Inter blocks in this test retain their largest luma transform size.
+
+`good_fast_decode_hd_inter_transform_splits_match_libaom` varies the luma
+residual in 4×4 patches inside a 96×96 region of a 10-bit frame.
+Both temporal units match with postfilters enabled and disabled at speeds
+1 and 2 on 608×720 and speed 3 on 720×720. The P payloads are 458, 458,
+and 410 bytes with postfilters enabled and 464, 451, and 428 bytes with
+them disabled. Inter search keeps the chosen transform quadtree, and
+the tile writer codes it using the same transform-size contexts as
+libaom. The speed-3 winner re-evaluation searches the full transform
+types allowed by the frame's transform set.
+
+`good_fast_decode_hd_luma_motion_with_chroma_residual_matches_libaom` checks
+768×768 and 720×720 at 10-bit, CQ 42, and speed 3. It translates luma eight
+pixels to the right and leaves chroma in place. The key and P temporal units
+match with CDEF and restoration enabled and disabled. With both filters
+disabled, the P payloads are 6,095 and 5,414 bytes, respectively. At 768×768
+libaom codes 36 unsplit 128×128 blocks, using non-skip
+NEWMV `(0, -64)` for the first block and NEARESTMV for the rest. The GOOD
+search costs include the single-reference symbol in `REFERENCE_MODE_SELECT`
+before the frame finalizes `SINGLE_REFERENCE`. The per-superblock motion
+probes drive both the pre-search split model and the classifier after NONE.
+Chroma coefficient costs follow the encoder's U-then-V tokenization order.
+The tile writer interleaves the two planes by 64×64 luma unit.
+
+At 720×720 the rectangular motion classifier prunes VERT on the cropped
+32×32 node at mi `(8, 176)`. GOOD uses LF_UPDATE transform probabilities
+and the speed-3 transform-skip predicate. During transform search, chroma
+uses the remaining RD budget after luma. The selected inter mode is
+re-evaluated in the pixel domain with the winner's coefficient optimization
+threshold. Partially visible transforms use the GOOD residual fill in
+both search and coefficient generation. At mi `(176, 0)` the port matches
+libaom's vertical split with an inter and an intra leaf. With filters enabled,
+the all-zero NONE transform at mi `(116, 176)` prunes the remaining
+rectangular partitions.
+
+Intra blocks in P frames now write the intra/inter flag and use the block
+size's Y-mode CDF. The inter winner's luma RD bounds the intra luma
+candidate before chroma search. The mode-info roundtrip covers directional,
+CfL, and filter-intra symbols. A 768×768 luma-motion clip with a new 64×64
+high-contrast patch decodes with intra leaves in both streams. The streams
+still choose different partitions in the patch.
+
+`good_fast_decode_hd_fractional_motion_matches_libaom` translates all planes
+by 8.5 luma pixels using the regular AV1 predictor on the 720×720 fixture.
+Both complete temporal units match with CDEF and restoration enabled and
+disabled. The P payload contains 36 bytes with both filters disabled and
+40 bytes with both enabled. The first leaf selects 32×32 NEWMV `(-2, -66)`.
+At mi `(4, 4)` the unsuccessful NONE and SPLIT searches end that partition
+candidate. The maximum-partition predictor uses the row's updated MV costs.
+With filtering enabled these costs select four 64×64 leaves at mi `(32, 128)`.
 
 **SAME-SESSION FOLLOW-UP — the interp-rate model LANDED and the 64x128 cell is BYTE-EXACT.**
 `crates/aom-encode/src/interp_rd.rs`: `av1_model_rd_curvfit` (bit-exact vs the REAL exported C

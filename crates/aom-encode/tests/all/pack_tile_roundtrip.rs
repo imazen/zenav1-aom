@@ -684,6 +684,7 @@ fn run_pack_roundtrip_case(ss_x: usize, ss_y: usize, allintra: bool, qindex: usi
 
         let env = SbEncodeEnv {
             ref_frame: None,
+            do_border_pad: false,
             sb_size: SB,
             mi_rows,
             mi_cols,
@@ -1190,6 +1191,7 @@ fn pack_tile_roundtrips_with_real_costs() {
 
         let env = SbEncodeEnv {
             ref_frame: None,
+            do_border_pad: false,
             sb_size: SB,
             mi_rows,
             mi_cols,

@@ -19,8 +19,9 @@
 //! The context constants come from `av1/common/enums.h:482-516`.
 
 use aom_dsp::entropy::default_cdfs::{
-    DEFAULT_DRL, DEFAULT_INTRA_INTER, DEFAULT_NEWMV, DEFAULT_REFMV, DEFAULT_SINGLE_REF,
-    DEFAULT_ZEROMV,
+    DEFAULT_COMP_INTER, DEFAULT_DRL, DEFAULT_INTRA_INTER, DEFAULT_MOTION_MODE, DEFAULT_NEWMV,
+    DEFAULT_NMV_COMPS, DEFAULT_NMV_JOINTS, DEFAULT_OBMC, DEFAULT_REFMV, DEFAULT_SINGLE_REF,
+    DEFAULT_SWITCHABLE_INTERP, DEFAULT_Y_MODE, DEFAULT_ZEROMV,
 };
 use aom_dsp::txb::cost_tokens_from_cdf;
 
@@ -90,6 +91,17 @@ pub struct InterFrameCdfs {
     pub refmv: [[u16; 3]; REFMV_MODE_CONTEXTS],
     /// `fc->drl_cdf[DRL_MODE_CONTEXTS]`.
     pub drl: [[u16; 3]; DRL_MODE_CONTEXTS],
+    /// Motion-vector joint and component CDFs.
+    pub nmv_joints: [u16; 5],
+    pub nmv_components: [[u16; 69]; 2],
+    pub(crate) switchable_interp: [[u16; 4]; 16],
+    pub(crate) write_interp_filter: bool,
+    pub(crate) comp_inter: Option<[[u16; 3]; 5]>,
+    pub(crate) chroma_coeff: Option<Vec<u16>>,
+    pub(crate) intra_y: [[u16; 14]; 4],
+    pub(crate) motion_mode: [[u16; 4]; 22],
+    pub(crate) obmc: [[u16; 3]; 22],
+    pub(crate) switchable_motion_mode: bool,
 }
 
 impl Default for InterFrameCdfs {
@@ -109,7 +121,71 @@ impl InterFrameCdfs {
             zeromv: DEFAULT_ZEROMV,
             refmv: DEFAULT_REFMV,
             drl: DEFAULT_DRL,
+            nmv_joints: DEFAULT_NMV_JOINTS,
+            nmv_components: DEFAULT_NMV_COMPS,
+            switchable_interp: DEFAULT_SWITCHABLE_INTERP,
+            write_interp_filter: false,
+            comp_inter: None,
+            chroma_coeff: None,
+            intra_y: DEFAULT_Y_MODE,
+            motion_mode: DEFAULT_MOTION_MODE,
+            obmc: DEFAULT_OBMC,
+            switchable_motion_mode: false,
         }
+    }
+
+    pub(crate) fn with_interp_symbols(mut self, write: bool) -> Self {
+        self.write_interp_filter = write;
+        self
+    }
+
+    /// GOOD prices single-reference candidates while searching with
+    /// `REFERENCE_MODE_SELECT`, then writes the frame as `SINGLE_REFERENCE`.
+    pub(crate) fn search_reference_modes(mut self) -> Self {
+        self.comp_inter.get_or_insert(DEFAULT_COMP_INTER);
+        self
+    }
+
+    pub(crate) fn reset_cdf_counters(&mut self) {
+        use aom_dsp::entropy::partition::reset_nmv_comp_counters;
+
+        for row in self
+            .intra_inter
+            .iter_mut()
+            .chain(self.single_ref.iter_mut().flatten())
+            .chain(self.newmv.iter_mut())
+            .chain(self.zeromv.iter_mut())
+            .chain(self.refmv.iter_mut())
+            .chain(self.drl.iter_mut())
+            .chain(self.comp_inter.iter_mut().flatten())
+        {
+            row[2] = 0;
+        }
+        for row in &mut self.switchable_interp {
+            row[3] = 0;
+        }
+        for row in &mut self.intra_y {
+            row[13] = 0;
+        }
+        for row in &mut self.motion_mode {
+            row[3] = 0;
+        }
+        for row in &mut self.obmc {
+            row[2] = 0;
+        }
+        self.nmv_joints[4] = 0;
+        for comp in &mut self.nmv_components {
+            reset_nmv_comp_counters(comp);
+        }
+    }
+
+    pub(crate) fn mv_costs(&self, precision: i32) -> crate::intrabc_search::DvCosts {
+        crate::intrabc_search::fill_nmv_costs(
+            precision,
+            &self.nmv_joints,
+            &self.nmv_components[0],
+            &self.nmv_components[1],
+        )
     }
 
     /// Gather the 16-slot CDF blob `aom_dsp::entropy::partition::write_ref_frames`
@@ -201,6 +277,17 @@ pub struct InterModeCosts {
     pub refmv_mode_cost: [[i32; 2]; REFMV_MODE_CONTEXTS],
     /// `mode_costs->drl_mode_cost0[ctx][bit]`.
     pub drl_mode_cost0: [[i32; 2]; DRL_MODE_CONTEXTS],
+    /// Rate of `comp_inter=0` in a search that allows mode selection.
+    pub single_comp_mode_cost: Option<[i32; 5]>,
+    /// Motion-mode symbol costs when the frame enables switchable modes.
+    pub motion_mode: Option<MotionModeCosts>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+/// Costs for the 3-way warp syntax and its two-way OBMC subset.
+pub struct MotionModeCosts {
+    pub(crate) warp: [[i32; 3]; 22],
+    pub(crate) obmc: [[i32; 2]; 22],
 }
 
 /// `av1_fill_mode_rates`' inter arm (`rd.c:220-285`): every inter cost row is
@@ -213,6 +300,25 @@ pub fn derive_inter_mode_costs(cdfs: &InterFrameCdfs) -> InterModeCosts {
         zeromv_mode_cost: [[0; 2]; GLOBALMV_MODE_CONTEXTS],
         refmv_mode_cost: [[0; 2]; REFMV_MODE_CONTEXTS],
         drl_mode_cost0: [[0; 2]; DRL_MODE_CONTEXTS],
+        single_comp_mode_cost: cdfs.comp_inter.map(|rows| {
+            rows.map(|cdf| {
+                let mut cost = [0; 2];
+                cost_tokens_from_cdf(&mut cost, &cdf, None);
+                cost[0]
+            })
+        }),
+        motion_mode: cdfs.switchable_motion_mode.then(|| MotionModeCosts {
+            warp: cdfs.motion_mode.map(|cdf| {
+                let mut costs = [0; 3];
+                cost_tokens_from_cdf(&mut costs, &cdf, None);
+                costs
+            }),
+            obmc: cdfs.obmc.map(|cdf| {
+                let mut costs = [0; 2];
+                cost_tokens_from_cdf(&mut costs, &cdf, None);
+                costs
+            }),
+        }),
     };
     for i in 0..INTRA_INTER_CONTEXTS {
         cost_tokens_from_cdf(&mut out.intra_inter_cost[i], &cdfs.intra_inter[i], None);
@@ -235,6 +341,41 @@ pub fn derive_inter_mode_costs(cdfs: &InterFrameCdfs) -> InterModeCosts {
         cost_tokens_from_cdf(&mut out.drl_mode_cost0[i], &cdfs.drl[i], None);
     }
     out
+}
+
+/// Context of the single/compound decision for blocks with both dimensions at least 8.
+pub(crate) fn comp_mode_context(
+    bsize: usize,
+    above: Option<&crate::intrabc_search::DvCell>,
+    left: Option<&crate::intrabc_search::DvCell>,
+) -> Option<usize> {
+    if crate::tx_search::BLK_W_B[bsize].min(crate::tx_search::BLK_H_B[bsize]) < 8 {
+        return None;
+    }
+    let (a0, a1, ai) = above.map_or((0, -1, false), |d| {
+        (
+            i32::from(d.ref_frame0),
+            i32::from(d.ref_frame1),
+            d.use_intrabc,
+        )
+    });
+    let (l0, l1, li) = left.map_or((0, -1, false), |d| {
+        (
+            i32::from(d.ref_frame0),
+            i32::from(d.ref_frame1),
+            d.use_intrabc,
+        )
+    });
+    Some(aom_dsp::entropy::partition::get_reference_mode_context(
+        above.is_some(),
+        a0,
+        a1,
+        ai,
+        left.is_some(),
+        l0,
+        l1,
+        li,
+    ) as usize)
 }
 
 /// `cost_mv_ref` (`av1/encoder/rdopt.c:958`), single-reference arm: the rate of
@@ -275,10 +416,34 @@ pub fn ref_cost_single_last(
     intra_inter_ctx: i32,
     ctx: &SingleRefCtx,
 ) -> i32 {
-    costs.intra_inter_cost[intra_inter_ctx as usize][1]
-        + costs.single_ref_cost[ctx.p1 as usize][0][0]
-        + costs.single_ref_cost[ctx.p3 as usize][2][0]
-        + costs.single_ref_cost[ctx.p4 as usize][3][0]
+    ref_cost_single(costs, intra_inter_ctx, ctx, LAST_FRAME as i8)
+}
+
+pub(crate) fn ref_cost_single(
+    costs: &InterModeCosts,
+    intra_inter_ctx: i32,
+    ctx: &SingleRefCtx,
+    reference: i8,
+) -> i32 {
+    let rows = &costs.single_ref_cost;
+    let start = costs.intra_inter_cost[intra_inter_ctx as usize][1];
+    if reference <= 4 {
+        start
+            + rows[ctx.p1 as usize][0][0]
+            + if reference <= 2 {
+                rows[ctx.p3 as usize][2][0] + rows[ctx.p4 as usize][3][(reference - 1) as usize]
+            } else {
+                rows[ctx.p3 as usize][2][1] + rows[ctx.p5 as usize][4][(reference - 3) as usize]
+            }
+    } else {
+        start
+            + rows[ctx.p1 as usize][0][1]
+            + if reference == 7 {
+                rows[ctx.p2 as usize][1][1]
+            } else {
+                rows[ctx.p2 as usize][1][0] + rows[ctx.p6 as usize][5][(reference - 5) as usize]
+            }
+    }
 }
 
 /// `ref_costs_single[INTRA_FRAME]` (`rdopt.c:1009`): the cost of signalling an

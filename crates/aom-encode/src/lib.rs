@@ -50,17 +50,14 @@
 #![cfg_attr(not(feature = "__internals"), warn(missing_docs))]
 #![forbid(unsafe_code)]
 
+whereat::define_at_crate_info!();
+
 // ---------------------------------------------------------------------------
-// PUBLIC API SURFACE. The only thing an external consumer needs from this crate
-// is `key_frame` -- zenavif, the sole external consumer, uses exactly
-// `encode_key_frame`, `KeyFrameConfig`, `KeyFramePlanes` and `ColorDescription`
-// (measured 2026-09-10). The 76 modules below are implementation detail that
-// in-workspace crates and this crate's own harness reach into, so they are
-// `pub` only under `__internals` -- the same pattern aom-decode already uses;
-// see that feature's doc comment in Cargo.toml for why a never-disabled feature
-// is worse than no feature at all.
+// The still and video entry points are always available. The implementation
+// modules are public under `__internals` for workspace consumers and tests.
 // ---------------------------------------------------------------------------
 pub mod key_frame;
+pub mod video;
 
 #[cfg(feature = "__internals")]
 macro_rules! impl_mods { ($($m:ident),* $(,)?) => { $(pub mod $m;)* }; }
@@ -95,8 +92,10 @@ impl_mods!(
     interp_rd,
     inter_me,
     inter_pack,
+    inter_partition,
     inter_pred_enc,
     lf_search,
+    low_complexity_decode,
     mode_costs,
     noise_fft,
     noise_model,
@@ -146,6 +145,8 @@ impl_mods!(
     prune_tx_2d_nn_weights,
     prune_tx_2d,
 );
+
+mod inter_partition_weights;
 
 use aom_dsp::entropy::dec::OdEcDec;
 use aom_dsp::entropy::enc::OdEcEnc;

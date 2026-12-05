@@ -211,3 +211,58 @@ int shim_update_rd_thresh_fact(int sb_size, int32_t *factor_buf,
 int shim_c_cast_double_to_int(double d) { return (int)d; }
 
 int64_t shim_c_cast_double_to_int64(double d) { return (int64_t)d; }
+
+// Drive libaom's exported GOOD speed-feature setters on one synthetic frame.
+// The caller passes the effective enable flag after encoder-config validation.
+int shim_low_complexity_decode_speed_features(int speed, int width, int height,
+                                             int frame_type, int update_type,
+                                             int pyramid_level, int enabled,
+                                             int *levels, float *bias_pct) {
+  AV1_COMP *cpi = calloc(1, sizeof(*cpi));
+  AV1_PRIMARY *ppi = calloc(1, sizeof(*ppi));
+  if (cpi == NULL || ppi == NULL) {
+    free(cpi);
+    free(ppi);
+    return -1;
+  }
+  cpi->ppi = ppi;
+  ppi->seq_params_locked = 1;
+  cpi->common.seq_params = &ppi->seq_params;
+  ppi->seq_params.bit_depth = AOM_BITS_8;
+  ppi->seq_params.sb_size = BLOCK_128X128;
+  cpi->oxcf.mode = GOOD;
+  cpi->oxcf.speed = speed;
+  cpi->oxcf.enable_low_complexity_decode = enabled;
+  cpi->oxcf.txfm_cfg.enable_tx_size_search = 1;
+  cpi->common.width = width;
+  cpi->common.height = height;
+  cpi->common.current_frame.frame_type = (FRAME_TYPE)frame_type;
+  cpi->common.current_frame.pyramid_level = pyramid_level;
+  cpi->common.quant_params.base_qindex = 130;
+  ppi->gf_group.update_type[0] = (FRAME_UPDATE_TYPE)update_type;
+
+  av1_set_speed_features_framesize_independent(cpi, speed);
+  av1_set_speed_features_framesize_dependent(cpi, speed);
+  av1_set_speed_features_qindex_dependent(cpi, speed);
+
+  const SPEED_FEATURES *sf = &cpi->sf;
+  levels[0] = sf->interp_sf.use_more_sharp_interp;
+  levels[1] = sf->lpf_sf.adaptive_luma_loop_filter_skip;
+  levels[2] = sf->hl_sf.weighted_chroma_distortion;
+  levels[3] = sf->gm_sf.gm_search_type == GM_DISABLE_SEARCH;
+  levels[4] = sf->gm_sf.gm_erroradv_tr_level;
+  levels[5] = sf->hl_sf.ref_frame_mvs_lvl;
+  levels[6] = sf->lpf_sf.adaptive_cdef_mode;
+  levels[7] = sf->lpf_sf.dual_sgr_penalty_level;
+  levels[8] = sf->lpf_sf.switchable_lr_with_bias_level;
+  levels[9] = sf->lpf_sf.skip_loop_filter_using_filt_error;
+  levels[10] = sf->part_sf.split_partition_penalty_level;
+  levels[11] = sf->lpf_sf.min_lr_unit_size;
+  levels[12] = sf->lpf_sf.max_lr_unit_size;
+  bias_pct[0] = sf->inter_sf.bias_warp_mode_rd_scale_pct;
+  bias_pct[1] = sf->inter_sf.bias_obmc_mode_rd_scale_pct;
+  bias_pct[2] = sf->inter_sf.bias_gm_mode_rd_scale_pct;
+  free(cpi);
+  free(ppi);
+  return 0;
+}

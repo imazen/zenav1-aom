@@ -20,7 +20,7 @@ pub use scan::{iscan, scan, SCAN_ORDERS};
 mod write;
 pub(crate) use write::reset_arena_cdf_counters;
 pub(crate) use write::txsize_entropy_ctx;
-pub use write::{write_coeffs_txb, write_coeffs_txb_full, CDF_ARENA_LEN};
+pub use write::{adapt_chroma_coeffs_txb, write_coeffs_txb, write_coeffs_txb_full, CDF_ARENA_LEN};
 mod read;
 pub use read::{dequant_txb, read_coeffs_txb, read_coeffs_txb_full, tx_scale};
 mod cost;

@@ -6,29 +6,31 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenav1-aom-decode.txt 265 lines (supported surface) | zenav1-aom-decode.features.txt 2 added (features: avx512,experimental-video,trace-env,whereat) | zenav1-aom-decode.internal.txt 52 lines (23 hidden + 61 excluded-feature)
+# files: zenav1-aom-decode.txt 261 lines (supported surface) | zenav1-aom-decode.features.txt 2 added (features: avx512,experimental-video,trace-env,whereat) | zenav1-aom-decode.internal.txt 51 lines (22 hidden + 61 excluded-feature)
 # arch-unique surface: (none — portable on every target)
 
 ## summary
 #
 #   pub modules                                 2
-#   pub types (struct/enum/trait/alias)        16
+#   pub types (struct/enum/trait/alias)        15
 #   pub consts/statics                         28
 #   free functions                             20
 #   inherent methods                           15
-#   struct fields                             149
+#   struct fields                             146
 #   enum variants                              16
-#   trait roster entries (type × trait)        61
-#   auto-trait-complete types                  15
+#   re-exports                                  1
+#   trait roster entries (type × trait)        57
+#   auto-trait-complete types                  14
 #   auto-trait exceptions                       1
 #
 # per-module pub lines:
 #   (root)                            2
-#   aom_decode                      244
+#   aom_decode                      241
 
-## items (246 lines)
+## items (243 lines)
 
 pub mod aom_decode
+pub use aom_decode::MvRefCell
 pub mod aom_decode::frame
 pub struct aom_decode::frame::FrameDecode
 pub aom_decode::frame::FrameDecode::base_qindex: i32
@@ -194,7 +196,7 @@ pub struct aom_decode::KfTileDecode
 pub aom_decode::KfTileDecode::blocks: alloc::vec::Vec<aom_decode::DecodedBlockKf>
 pub aom_decode::KfTileDecode::cancelled: core::option::Option<enough::reason::StopReason>
 pub aom_decode::KfTileDecode::corrupt: core::option::Option<alloc::string::String>
-pub aom_decode::KfTileDecode::frame_mvs: alloc::vec::Vec<aom_decode::MvRefCell>
+pub aom_decode::KfTileDecode::frame_mvs: alloc::vec::Vec<aom_dsp::entropy::motion_field::MvRefCell>
 pub aom_decode::KfTileDecode::height: usize
 pub aom_decode::KfTileDecode::height_uv: usize
 pub aom_decode::KfTileDecode::lr_units: [alloc::vec::Vec<aom_dsp::entropy::lr::LrUnitInfo>; 3]
@@ -208,10 +210,6 @@ pub aom_decode::KfTileDecode::tree: alloc::vec::Vec<i8>
 pub aom_decode::KfTileDecode::unsupported: core::option::Option<&'static str>
 pub aom_decode::KfTileDecode::width: usize
 pub aom_decode::KfTileDecode::width_uv: usize
-pub struct aom_decode::MvRefCell
-pub aom_decode::MvRefCell::col: i16
-pub aom_decode::MvRefCell::ref_frame: i8
-pub aom_decode::MvRefCell::row: i16
 pub struct aom_decode::RefFrame
 pub aom_decode::RefFrame::height: usize
 pub aom_decode::RefFrame::height_uv: usize
@@ -275,7 +273,7 @@ pub fn aom_decode::plane_dequants(&aom_decode::KfTileConfig, i32) -> [[i16; 2]; 
 pub fn aom_decode::scale_chroma_bsize(usize, usize, usize) -> usize
 pub fn aom_decode::uv_tx_type(i32, usize, bool) -> usize
 
-## trait impls (17 types)
+## trait impls (16 types)
 
 aom_decode::AllocMode: Clone, Copy, Debug, Default, Eq, PartialEq
 aom_decode::DecodeConfig<'_>: Debug
@@ -288,7 +286,6 @@ aom_decode::InterFrameCfg<'r>: Clone, Copy
 aom_decode::KfTileConfig: Clone, Debug
 aom_decode::KfTileDecode: Clone, Debug
 aom_decode::LimitKind: Clone, Copy, Debug, Eq, PartialEq
-aom_decode::MvRefCell: Clone, Copy, Debug, Default
 aom_decode::ReconPlane: Clone, Debug, Eq, PartialEq
 aom_decode::RefFrame: Clone, Debug
 aom_decode::TileBoundsKf: Clone, Copy, Debug, Eq, PartialEq
@@ -297,5 +294,5 @@ aom_decode::frame::FrameDecode: Clone, Debug
 
 ## auto traits
 
-15 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+14 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 aom_decode::DecodeConfig<'a>: !RefUnwindSafe !UnwindSafe

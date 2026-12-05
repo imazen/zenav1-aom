@@ -107,6 +107,8 @@ pub const TX_TYPE_PRUNE_2: i32 = 2;
 pub const CDEF_FULL_SEARCH: i32 = 0;
 /// `CDEF_FAST_SEARCH_LVL1` — reduced CDEF strength search (speed 1).
 pub const CDEF_FAST_SEARCH_LVL1: i32 = 1;
+/// `CDEF_FAST_SEARCH_LVL2` — reduced CDEF strength search for GOOD below 720p.
+pub const CDEF_FAST_SEARCH_LVL2: i32 = 2;
 /// `CDEF_FAST_SEARCH_LVL3` — reduced CDEF strength search (speed 4).
 pub const CDEF_FAST_SEARCH_LVL3: i32 = 3;
 /// `CDEF_FAST_SEARCH_LVL4` — reduced CDEF strength search (speed 6).
@@ -662,6 +664,23 @@ pub struct SpeedFeatures {
 }
 
 impl SpeedFeatures {
+    /// Apply the GOOD key-frame settings for transform search, IntraBC and CDEF.
+    pub fn apply_good_key_frame_overrides(&mut self, speed: i32, min_dimension: usize) {
+        self.use_chroma_trellis_rd_mult = false;
+        self.prune_tx_type_using_stats = u8::from(speed >= 2 && min_dimension >= 480);
+        if speed == 3 {
+            self.prune_2d_txfm_mode = 3;
+            self.use_rd_based_breakout_for_intra_tx_search = false;
+            self.mv_sf.use_intrabc = false;
+            self.enable_winner_mode_for_coeff_opt = true;
+            self.enable_winner_mode_for_use_tx_domain_dist = true;
+            self.winner_mode_tx_type_pruning = 1;
+            if min_dimension < 720 {
+                self.cdef_pick_method = CDEF_FAST_SEARCH_LVL2;
+            }
+        }
+    }
+
     /// Resolve the all-intra KEY-frame speed features for `speed`, transcribed
     /// from `set_allintra_speed_features_framesize_independent` +
     /// `set_allintra_speed_feature_framesize_dependent`.
@@ -1680,6 +1699,69 @@ pub fn lr_search_sf_allintra(
     sf
 }
 
+/// Loop-restoration search settings for a boosted GOOD key frame.
+/// Includes the GOOD framesize-independent and qindex-dependent settings.
+pub fn lr_search_sf_good(
+    speed: i32,
+    qindex: i32,
+    w: usize,
+    h: usize,
+    allow_screen_content_tools: bool,
+) -> LrSearchSf {
+    let mut sf = LrSearchSf::default();
+    // :1164 — set UNCONDITIONALLY in the GOOD setter (the "speed 0 for all"
+    // prologue, before if(speed>=1)@:1166); GOOD uses the reduced 5-tap
+    // Wiener window at every speed, unlike allintra (speed>=3, :467).
+    sf.reduce_wiener_window_size = true;
+    // :1220-1221 (if speed>=1).
+    if speed >= 1 {
+        sf.dual_sgr_penalty_level = 1;
+        sf.enable_sgr_ep_pruning = 1;
+    }
+    // :1272-1274 (if speed>=2). `boosted` is TRUE for a single KEY frame, so
+    // disable_loop_restoration_chroma = boosted ? 0 : 1 = 0 (false).
+    if speed >= 2 {
+        sf.prune_wiener_based_on_src_var = 1;
+        sf.prune_sgr_based_on_wiener = 1;
+        sf.disable_loop_restoration_chroma = false;
+    }
+    // :1352-1358 (if speed>=3 — inside if(speed>=3)@:1283, before
+    // if(speed>=4)@:1361; the predecessor's `speed>=4` was an off-by-one).
+    if speed >= 3 {
+        sf.prune_sgr_based_on_wiener = if allow_screen_content_tools { 1 } else { 2 };
+        sf.prune_wiener_based_on_src_var = 2;
+        sf.use_downsampled_wiener_stats = true;
+    }
+    // :1452-1453 (if speed>=5).
+    if speed >= 5 {
+        sf.enable_sgr_ep_pruning = 2;
+        sf.disable_wiener_coeff_refine_search = true;
+    }
+    // Unit-size search bounds (qindex-dependent setter, all modes).
+    sf.min_lr_unit_size = 64;
+    sf.max_lr_unit_size = 256;
+    let is_1440p_or_larger = w.min(h) >= 1440;
+    let is_720p_or_larger = w.min(h) >= 720;
+    if speed >= 1 {
+        if is_1440p_or_larger {
+            sf.min_lr_unit_size = 256;
+        } else if is_720p_or_larger {
+            sf.min_lr_unit_size = 128;
+        }
+    }
+    // GOOD arm of `speed >= 3 || (ALLINTRA && speed >= 1)`.
+    if speed >= 3 {
+        if qindex <= 96 && !is_1440p_or_larger {
+            sf.min_lr_unit_size = 128;
+            sf.max_lr_unit_size = 128;
+        } else {
+            sf.min_lr_unit_size = 256;
+            sf.max_lr_unit_size = 256;
+        }
+    }
+    sf
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2650,8 +2732,14 @@ mod tests {
         assert_eq!(off.use_transform_domain_distortion, 0);
         assert!(!off.skip_tx_search);
         assert_eq!(
-            (on.use_transform_domain_distortion, on.tx_domain_dist_threshold),
-            (off.use_transform_domain_distortion, off.tx_domain_dist_threshold),
+            (
+                on.use_transform_domain_distortion,
+                on.tx_domain_dist_threshold
+            ),
+            (
+                off.use_transform_domain_distortion,
+                off.tx_domain_dist_threshold
+            ),
             "the sub-arm's tx-domain-distortion writes are post-snapshot — dead for the policy"
         );
         assert!(

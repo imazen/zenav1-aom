@@ -459,7 +459,11 @@ pub(crate) fn nn_predict_avx2_order(
                 } else if remaining.is_multiple_of(4) {
                     for o in 0..num_out {
                         let mut total = [0.0f32; 4];
-                        total[0] = if bias_is_considered { scratch[o] } else { lb[o] };
+                        total[0] = if bias_is_considered {
+                            scratch[o]
+                        } else {
+                            lb[o]
+                        };
                         let mut inx = processed;
                         while inx < num_inputs {
                             propagate_4to1(
@@ -478,7 +482,11 @@ pub(crate) fn nn_predict_avx2_order(
                 } else {
                     // The scalar-in-SSE tail: plain sequential mul-add.
                     for o in 0..num_out {
-                        let mut v = if bias_is_considered { scratch[o] } else { lb[o] };
+                        let mut v = if bias_is_considered {
+                            scratch[o]
+                        } else {
+                            lb[o]
+                        };
                         for in_node in processed..num_inputs {
                             v += inp[in_node] * lw[num_inputs * o + in_node];
                         }
@@ -556,6 +564,14 @@ pub fn nn_predict_dispatched(
             output,
         );
     }
+}
+
+/// `av1_nn_softmax` (ml.c). Clamp shifted inputs to avoid underflow.
+pub(crate) fn softmax<const N: usize>(input: [f32; N]) -> [f32; N] {
+    let max_input = input.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let out = input.map(|x| (x - max_input).max(-10.0).exp());
+    let sum: f32 = out.iter().sum();
+    out.map(|x| x / sum)
 }
 
 /// Test-only handle on the AVX2-order transcription, so the differential gate

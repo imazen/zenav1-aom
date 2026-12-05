@@ -5,11 +5,8 @@
 //! `do_border_pad` is set per frame in `av1_encode` (`encoder.c`) only for
 //! `mode == GOOD && deltaq_mode == DELTA_Q_OBJECTIVE && enable_tpl_model &&
 //! aq_mode == NO_AQ && !seg.enabled && !roi.enabled && !sb_qp_sweep &&
-//! !use_ducky_encode && sharpness != 3`. **`encode_key_frame` refuses any usage
-//! other than ALLINTRA (`key_frame.rs`, `usage: only AOM_USAGE_ALL_INTRA (2) is
-//! gated`), so no encode this port can produce reaches the `true` arm** — this
-//! module is the kernel layer for when GOOD-usage lands, gated now against the
-//! real exported `av1_subtract_block` so it is not carried unmeasured.
+//! !use_ducky_encode && sharpness != 3`. The low-delay GOOD inter path
+//! applies the fill during transform search and coefficient generation.
 //!
 //! | Rust | C |
 //! |---|---|
@@ -46,8 +43,16 @@ pub fn set_pixels_to_frame_edge(
     frame_height: i32,
     do_border_pad: bool,
 ) -> (i32, i32) {
-    let boundary_w = if do_border_pad { frame_width } else { mi_cols << 2 };
-    let boundary_h = if do_border_pad { frame_height } else { mi_rows << 2 };
+    let boundary_w = if do_border_pad {
+        frame_width
+    } else {
+        mi_cols << 2
+    };
+    let boundary_h = if do_border_pad {
+        frame_height
+    } else {
+        mi_rows << 2
+    };
     (
         boundary_h - ((mi_row + bh_mi) << 2),
         boundary_w - ((mi_col + bw_mi) << 2),
@@ -101,7 +106,11 @@ pub fn get_visible_dimensions(
 
 /// `DIVIDE_AND_ROUND_SIGNED(n, d)` (`mem.h:76`), `d > 0`; C's `/` truncates.
 const fn div_round_signed(n: i32, d: i32) -> i32 {
-    if n < 0 { (n - d / 2) / d } else { (n + d / 2) / d }
+    if n < 0 {
+        (n - d / 2) / d
+    } else {
+        (n + d / 2) / d
+    }
 }
 
 /// `avg_wxh_block_c`: the rounded mean of the `w x h` block, `0` when empty.
@@ -112,7 +121,11 @@ fn avg_wxh(diff: &[i16], stride: usize, w: usize, h: usize) -> i16 {
             sum += i32::from(diff[r * stride + c]);
         }
     }
-    if w * h > 0 { div_round_signed(sum, (w * h) as i32) as i16 } else { 0 }
+    if w * h > 0 {
+        div_round_signed(sum, (w * h) as i32) as i16
+    } else {
+        0
+    }
 }
 
 /// `fill_residue_outside_frame` (`encodemb.c:80`): overwrite the part of a

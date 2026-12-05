@@ -464,6 +464,7 @@ fn port_encode_superres(cell: &EncodeCell, denom: i32, bootstrap: &[u8]) -> Vec<
     let sf = SpeedFeatures::set_allintra(speed, p.allow_screen_content_tools, false);
     let env = SbEncodeEnv {
         ref_frame: None,
+        do_border_pad: false,
         sb_size: SB,
         mi_rows,
         mi_cols,

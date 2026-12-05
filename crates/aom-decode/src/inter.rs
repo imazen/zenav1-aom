@@ -164,34 +164,18 @@ impl<'c> TileKf<'c> {
         refs: [i32; 2],
         mvs: [(i32, i32); 2],
     ) {
-        const REFMVS_LIMIT: i32 = (1 << 12) - 1;
-        let stride = ((self.cfg.mi_cols + 1) >> 1) as usize;
-        let x_mis = ((MI_SIZE_WIDE[bsize].min(self.cfg.mi_cols - mi_col) + 1) >> 1) as usize;
-        let y_mis = ((MI_SIZE_HIGH[bsize].min(self.cfg.mi_rows - mi_row) + 1) >> 1) as usize;
-        let mut cell = MvRefCell::default();
-        for idx in 0..2 {
-            let rf = refs[idx];
-            if rf > 0 {
-                if inter.ref_frame_side[rf as usize] != 0 {
-                    continue;
-                }
-                let (mr, mc) = mvs[idx];
-                if mr.abs() > REFMVS_LIMIT || mc.abs() > REFMVS_LIMIT {
-                    continue;
-                }
-                cell = MvRefCell {
-                    row: mr as i16,
-                    col: mc as i16,
-                    ref_frame: rf as i8,
-                };
-            }
-        }
-        let base_row = (mi_row >> 1) as usize;
-        let base_col = (mi_col >> 1) as usize;
-        for r in 0..y_mis {
-            let b = (base_row + r) * stride + base_col;
-            self.frame_mvs[b..b + x_mis].fill(cell);
-        }
+        aom_dsp::entropy::motion_field::store_frame_mvs(
+            &mut self.frame_mvs,
+            self.cfg.mi_cols,
+            (mi_row, mi_col),
+            (
+                MI_SIZE_HIGH[bsize].min(self.cfg.mi_rows - mi_row),
+                MI_SIZE_WIDE[bsize].min(self.cfg.mi_cols - mi_col),
+            ),
+            refs,
+            mvs,
+            &inter.ref_frame_side,
+        );
     }
 
     /// `foreach_overlappable_nb_above` (obmc.h): walk the mi row above the block

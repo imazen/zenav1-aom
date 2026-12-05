@@ -874,8 +874,7 @@ pub fn apply_variance_factor(rd: i64, factor: f64) -> i64 {
 
 use crate::mode_costs::{block_signals_txsize, tx_size_cost};
 use crate::tx_search::{
-    TxTypeSearchPolicy, TxfmYrdEnv, intra_model_rd_y,
-    pick_uniform_tx_size_type_yrd_intra,
+    TxTypeSearchPolicy, TxfmYrdEnv, intra_model_rd_y, pick_uniform_tx_size_type_yrd_intra,
 };
 
 /// The configuration/state inputs of [`rd_pick_intra_sby_mode_y`] beyond the
@@ -1184,12 +1183,28 @@ pub fn rd_pick_intra_sby_mode_y(
     var_cache: &mut [Block4x4VarInfo],
     best_rd_in: i64,
 ) -> IntraSbyOutcome {
+    rd_pick_intra_sby_mode_y_with_ref_cost(env, recon, cfg, var_cache, best_rd_in, None)
+}
+
+pub(crate) fn rd_pick_intra_sby_mode_y_with_ref_cost(
+    env: &mut TxfmYrdEnv,
+    recon: &mut [u16],
+    cfg: &IntraSbySearchCfg,
+    var_cache: &mut [Block4x4VarInfo],
+    best_rd_in: i64,
+    inter_intra: Option<(i32, bool)>,
+) -> IntraSbyOutcome {
     let bsize = env.bsize;
     env.use_filter_intra = false;
     env.filter_intra_mode = 0;
 
     let (above_ctx, left_ctx) = get_y_mode_ctx(cfg.above_mode, cfg.left_mode);
-    let bmode_costs = &cfg.mode_costs.y_mode_costs[above_ctx][left_ctx];
+    let bmode_costs = if let Some((ref_cost, _)) = inter_intra {
+        let size_group = crate::mode_costs::SIZE_GROUP_LOOKUP[bsize];
+        cfg.mode_costs.mbmode_cost[size_group].map(|cost| cost + ref_cost)
+    } else {
+        cfg.mode_costs.y_mode_costs[above_ctx][left_ctx]
+    };
 
     // Per-pass eval params (set_mode_eval_params, rdopt_utils.h:546): the
     // candidate loop + filter-intra search run under MODE_EVAL when the
@@ -1200,10 +1215,9 @@ pub fn rd_pick_intra_sby_mode_y(
     let select_default = env.tx_mode_is_select;
     let (pass_pol, pass_method) = match cfg.winner_mode {
         Some(wm) => (wm.mode_eval_pol, wm.mode_eval_tx_size_method),
-        // `--enable-tx-size-search=0` forces tx_size_search_level 3 →
-        // USE_LARGESTALL even on the single-pass (speed 0..=3) arm
-        // (speed_features.c:2726; tx_size_search_methods row 3).
-        None if !cfg.pol.enable_tx_size_search => {
+        None if inter_intra.is_some_and(|(_, full_tx_search)| !full_tx_search)
+            || !cfg.pol.enable_tx_size_search =>
+        {
             (cfg.pol, crate::tx_search::USE_LARGESTALL)
         }
         None => (cfg.pol, crate::tx_search::USE_FULL_RD),
@@ -1254,7 +1268,12 @@ pub fn rd_pick_intra_sby_mode_y(
         {
             aom_dsp::trace_out!(
                 "[pmrd] mi({},{}) bs{} part{} mode={} ad={} model_rd={}",
-                env.mi_row, env.mi_col, bsize, env.partition, mode, luma_delta_angle,
+                env.mi_row,
+                env.mi_col,
+                bsize,
+                env.partition,
+                mode,
+                luma_delta_angle,
                 this_model_rd
             );
         }
@@ -1353,8 +1372,16 @@ pub fn rd_pick_intra_sby_mode_y(
             {
                 aom_dsp::trace_out!(
                     "[vf] mi({},{}) bs{} part{} mode={} ad={} base_rd={} factor={} rate={} dist={}",
-                    env.mi_row, env.mi_col, bsize, env.partition, mode, luma_delta_angle,
-                    this_rd, factor, this_rate, this_distortion
+                    env.mi_row,
+                    env.mi_col,
+                    bsize,
+                    env.partition,
+                    mode,
+                    luma_delta_angle,
+                    this_rd,
+                    factor,
+                    this_rate,
+                    this_distortion
                 );
             }
             this_rd = apply_variance_factor(this_rd, factor);
@@ -1453,6 +1480,7 @@ pub fn rd_pick_intra_sby_mode_y(
             cfg,
             var_cache,
             mode_cost_dc,
+            inter_intra.map(|(ref_cost, _)| ref_cost),
             best_mode_so_far,
             &mut best_rd,
             &mut best_model_rd,
@@ -1708,6 +1736,7 @@ pub fn rd_pick_filter_intra_sby_y(
     cfg: &IntraSbySearchCfg,
     var_cache: &mut [Block4x4VarInfo],
     mode_cost_dc: i32,
+    ref_cost: Option<i32>,
     best_mode_so_far: usize,
     best_rd: &mut i64,
     best_model_rd: &mut i64,
@@ -1767,11 +1796,13 @@ pub fn rd_pick_filter_intra_sby_y(
             continue; // rate == INT_MAX
         };
 
-        let (above_ctx, left_ctx) = get_y_mode_ctx(cfg.above_mode, cfg.left_mode);
-        debug_assert_eq!(
-            mode_cost_dc, cfg.mode_costs.y_mode_costs[above_ctx][left_ctx][0],
-            "mode_cost is bmode_costs[DC_PRED]",
-        );
+        let expected_dc_cost = if let Some(ref_cost) = ref_cost {
+            cfg.mode_costs.mbmode_cost[crate::mode_costs::SIZE_GROUP_LOOKUP[bsize]][0] + ref_cost
+        } else {
+            let (above_ctx, left_ctx) = get_y_mode_ctx(cfg.above_mode, cfg.left_mode);
+            cfg.mode_costs.y_mode_costs[above_ctx][left_ctx][0]
+        };
+        debug_assert_eq!(mode_cost_dc, expected_dc_cost, "DC_PRED cost");
         let this_rate = choice.stats.rate
             + intra_mode_info_cost_y(
                 cfg.mode_costs,

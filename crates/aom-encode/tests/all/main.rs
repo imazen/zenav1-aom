@@ -97,6 +97,7 @@ mod kb5_lossless_block_roundtrip;
 mod kb5_lossless_localize;
 mod kb6_real_rd_localize;
 mod kb7_rd_localize;
+mod low_complexity_decode_diff;
 mod min_max_q_diff;
 mod model_rd_diff;
 mod nmv_cost_table_diff;

@@ -92,13 +92,13 @@ use crate::encode_intra::{
     EncodeIntraPlaneOutcome, EncodeIntraYEnv, TrellisOptType, UvEncodeParams, UvWinner,
     encode_intra_block_plane_uv, encode_intra_block_plane_y,
 };
-use crate::intra_uv_rd::{
-    UV_CFL_PRED, UvRdEnv, av1_get_tx_size_uv, is_chroma_reference,
-};
-use crate::partition::PartRdStats;
 use crate::encode_intra::{TxbEncode, TxbsVec};
+use crate::intra_uv_rd::{UV_CFL_PRED, UvRdEnv, av1_get_tx_size_uv, is_chroma_reference};
+use crate::partition::PartRdStats;
 use crate::tx_search::{MI_SIZE_HIGH_B, MI_SIZE_WIDE_B, TXS_H, TXS_W, max_block_units};
-use aom_dsp::entropy::partition::{PALATTE_BSIZE_CTXS, PALETTE_Y_MODE_CONTEXTS, get_plane_block_size, update_ext_partition_context};
+use aom_dsp::entropy::partition::{
+    PALATTE_BSIZE_CTXS, PALETTE_Y_MODE_CONTEXTS, get_plane_block_size, update_ext_partition_context,
+};
 use aom_dsp::intra::cfl::CflCtx;
 use aom_dsp::txb::{CoeffCostSet, get_txb_ctx, txb_entropy_context};
 
@@ -304,19 +304,17 @@ pub struct LeafWinner {
     /// `mbmi->skip_txfm` (0 throughout the KEY intra path; may be 1 on an
     /// intrabc leaf whose RD picked the skip arm).
     pub skip_txfm: bool,
+    /// `ctx->skippable` from the prediction-mode search, used by partition pruning.
+    pub skippable: bool,
     /// `mbmi->use_intrabc` — the leaf is an intra-block-copy block (screen
     /// content only, gated on `allow_intrabc`). When set, `mode`/`uv_mode` are
     /// DC_PRED/UV_DC_PRED (dead) and the block copies from the recon at the DV.
     pub use_intrabc: bool,
-    /// `mbmi->inter_tx_size[16]` — the var-tx quadtree the intrabc COEFF arm
-    /// picked (`av1_pick_recursive_tx_size_type_yrd` →
-    /// [`crate::var_tx::VarTxResult::inter_tx_size`]). Read ONLY when
-    /// `use_intrabc && !skip_txfm`: it drives both the re-encode walk
+    /// `mbmi->inter_tx_size[16]` for a coded inter or IntraBC residual
+    /// ([`crate::var_tx::VarTxResult::inter_tx_size`]). It drives the re-encode walk
     /// (`encode_block_inter`'s recursion, encodemb.c:495-533, which compares
     /// the walk's `tx_size` against `inter_tx_size[get_txb_size_index(..)]`)
-    /// and the pack's `write_tx_size_vartx` (bitstream.c:1542-1552). Every
-    /// other winner leaves it at `[0; 16]` (dead — the intra path signals a
-    /// UNIFORM `tx_size` instead).
+    /// and the pack's `write_tx_size_vartx` (bitstream.c:1542-1552).
     pub inter_tx_size: [usize; 16],
     /// `mbmi->mv[0]` (1/8-pel, full-pel multiples of 8): the winning DV.
     pub dv_row: i32,
@@ -350,11 +348,17 @@ pub struct LeafWinner {
     /// context slices the RD priced — the search has the neighbour grid live,
     /// the pack re-walk does not.
     pub inter_mode_context: i32,
+    /// Motion syntax captured with the prediction mode.
+    pub motion: Option<crate::inter_pack::InterMotionSyntax>,
     /// `mbmi->interp_filters` (non-dual) for an inter leaf — the SEARCH-time
     /// switchable-filter winner ([`crate::interp_rd`]); never coded in the §3
     /// bitstream but stamped on the neighbour grid for later blocks'
     /// switchable-interp context. 0 on non-inter leaves.
     pub interp_filter: u8,
+    /// The block's switchable motion mode, with the model for warped blocks.
+    pub motion_mode: crate::inter_rd::BlockMotionMode,
+    /// Already coded luma neighbors used by a shared sub-8x8 chroma predictor.
+    pub sub8x8_chroma_motion: Option<crate::inter_rd::Sub8x8ChromaMotion>,
     /// `ctx->rd_stats` (the PICK_MODE_CONTEXT's own raw mode-search RD,
     /// BEFORE any enclosing stage adds its partition-type `pt_cost` —
     /// `leaf_pick_sb_modes`'s own returned [`PartRdStats`], unconditionally
@@ -416,6 +420,7 @@ impl LeafWinner {
             palette_y: None,
             palette_uv: None,
             skip_txfm: false,
+            skippable: false,
             use_intrabc: false,
             inter_tx_size: [0; 16],
             dv_row: 0,
@@ -429,7 +434,10 @@ impl LeafWinner {
             mv_row: 0,
             mv_col: 0,
             inter_mode_context: 0,
+            motion: None,
             interp_filter: 0,
+            motion_mode: Default::default(),
+            sub8x8_chroma_motion: None,
             raw_rdstats: PartRdStats::invalid(),
             replay: None,
         }
@@ -584,7 +592,9 @@ pub struct SbEncodeEnv<'a> {
     /// `PickFrameCfg::inter` is `Some` (the inter leaf search predicts from
     /// it, and [`encode_b_intra_dry`]'s inter arm reconstructs from it).
     /// `None` on every KEY/intra envelope — byte-inert by construction.
-    pub ref_frame: Option<&'a crate::inter_frame::RefFrame>,
+    pub ref_frame: Option<&'a crate::inter_frame::PredictionReferences<'a>>,
+    /// Extend partially visible GOOD inter transforms using their residuals.
+    pub do_border_pad: bool,
 }
 
 impl SbEncodeEnv<'_> {
@@ -611,10 +621,28 @@ impl SbEncodeEnv<'_> {
         )
     }
 
-    /// `AOMMIN(cm->width, cm->height)` — the input to every `is_480p_or_larger`
-    /// / `is_720p_or_larger` framesize predicate. See
-    /// [`frame_width`](Self::frame_width) for why this is not `min(mi_cols,
-    /// mi_rows) * 4`.
+    /// Visible plane pixels from this block's origin when border padding is enabled.
+    pub(crate) fn pixels_to_frame_edge(
+        &self,
+        mi_row: i32,
+        mi_col: i32,
+        chroma: bool,
+    ) -> Option<(usize, usize)> {
+        self.do_border_pad.then(|| {
+            let (sx, sy) = if chroma {
+                (self.ss_x, self.ss_y)
+            } else {
+                (0, 0)
+            };
+            let w = (self.frame_width as usize).div_ceil(1 << sx);
+            let h = (self.frame_height as usize).div_ceil(1 << sy);
+            let x = (mi_col as usize >> sx) * 4;
+            let y = (mi_row as usize >> sy) * 4;
+            (w.saturating_sub(x), h.saturating_sub(y))
+        })
+    }
+
+    /// `AOMMIN(cm->width, cm->height)`, based on the true frame crop.
     #[inline]
     pub fn frame_min_dim(&self) -> i32 {
         self.frame_width.min(self.frame_height)
@@ -654,7 +682,10 @@ impl SbEncodeEnv<'_> {
     /// `(bsize, mi_row, mi_col)`. Cheap — every field is a reference or
     /// scalar. Identity when [`ssim`](Self::ssim) is `None`.
     pub fn node_env(&self, bsize: usize, mi_row: i32, mi_col: i32) -> Self {
-        SbEncodeEnv { rdmult: self.node_rdmult(bsize, mi_row, mi_col), ..*self }
+        SbEncodeEnv {
+            rdmult: self.node_rdmult(bsize, mi_row, mi_col),
+            ..*self
+        }
     }
 
     /// `cm->width * cm->height` — `set_vbp_thresholds`' `num_pixels`
@@ -1015,29 +1046,30 @@ impl RetainedLeaf {
         out.is_chroma_ref = self.is_chroma_ref;
         out.store_y = self.store_y;
         let mut wide = [0i32; 1024];
-        let mut fill = |plane: &mut EncodeIntraPlaneOutcome, hdrs: &[RetainedTxb], q: &RetainedSlab| {
-            plane.txbs.clear();
-            plane.txbs.reserve(hdrs.len());
-            for h in hdrs {
-                let n = h.n as usize;
-                let coeffs = if h.eob > 0 {
-                    q.read_into(h.q_off as usize, n, &mut wide);
-                    coeff_pair(&wide[..n], &ZEROS[..n])
-                } else {
-                    Default::default()
-                };
-                plane.txbs.push(TxbEncode {
-                    tx_type: h.tx_type as usize,
-                    eob: h.eob,
-                    txb_entropy_ctx: h.txb_entropy_ctx,
-                    coeffs,
-                    txb_skip_ctx: h.txb_skip_ctx as usize,
-                    dc_sign_ctx: h.dc_sign_ctx as usize,
-                });
-            }
-            plane.ta = [0; 32];
-            plane.tl = [0; 32];
-        };
+        let mut fill =
+            |plane: &mut EncodeIntraPlaneOutcome, hdrs: &[RetainedTxb], q: &RetainedSlab| {
+                plane.txbs.clear();
+                plane.txbs.reserve(hdrs.len());
+                for h in hdrs {
+                    let n = h.n as usize;
+                    let coeffs = if h.eob > 0 {
+                        q.read_into(h.q_off as usize, n, &mut wide);
+                        coeff_pair(&wide[..n], &ZEROS[..n])
+                    } else {
+                        Default::default()
+                    };
+                    plane.txbs.push(TxbEncode {
+                        tx_type: h.tx_type as usize,
+                        eob: h.eob,
+                        txb_entropy_ctx: h.txb_entropy_ctx,
+                        coeffs,
+                        txb_skip_ctx: h.txb_skip_ctx as usize,
+                        dc_sign_ctx: h.dc_sign_ctx as usize,
+                    });
+                }
+                plane.ta = [0; 32];
+                plane.tl = [0; 32];
+            };
         let (ny, nu, nv) = (self.ny as usize, self.nu as usize, self.nv as usize);
         fill(&mut out.y, &self.txbs[..ny], &self.q);
         if self.has_uv {
@@ -1318,25 +1350,19 @@ pub fn encode_b_intra_dry(
     }
     let is_chroma_ref = is_chroma_reference(mi_row, mi_col, bsize, env.ss_x, env.ss_y);
 
-    // INTER leaf (P/B frame, INTER-ENCODE chunk 2): predict from the stored
-    // REFERENCE frame — at zero MV, `av1_enc_build_inter_predictor` is a plain
-    // co-located copy — then (SKIP arm, the only inter regime rung 1 codes)
-    // reset the coeff entropy context and stamp the skip txfm context, exactly
-    // like the intrabc skip arm below. C: encode_superblock's inter path +
-    // av1_reset_entropy_context (skip) + set_txfm_ctxs(skip).
+    // Rebuild the inter predictor from the stored reference before coding the
+    // residual and stamping the entropy contexts.
     if winner.is_inter {
-        assert!(
-            winner.skip_txfm,
-            "inter COEFF arm is a later rung (the RD arm only emits skip winners)"
-        );
-        assert_eq!(
-            (winner.mv_row, winner.mv_col),
-            (0, 0),
-            "rung 1 codes the zero-MV predictor only (a nonzero MV needs the MC path)"
-        );
+        let obmc = winner
+            .motion_mode
+            .obmc
+            .as_ref()
+            .map(|neighbors| neighbors.predict(env));
+        let mv = (winner.mv_row, winner.mv_col);
         let rf = env
             .ref_frame
-            .expect("an inter leaf needs SbEncodeEnv::ref_frame");
+            .and_then(|refs| refs[(winner.ref_frame0 - 1) as usize])
+            .expect("an inter leaf needs its prediction reference");
         let bw = crate::tx_search::BLK_W_B[bsize];
         let bh = crate::tx_search::BLK_H_B[bsize];
         let ref_off_y = env.y_off(mi_row, mi_col);
@@ -1347,18 +1373,55 @@ pub fn encode_b_intra_dry(
         // border-extended reference C's MC reads).
         let px_x = mi_col as usize * 4;
         let px_y = mi_row as usize * 4;
-        let wy = bw.min((env.mi_cols as usize * 4).saturating_sub(px_x));
-        let hy = bh.min((env.mi_rows as usize * 4).saturating_sub(px_y));
+        let (wy, hy) = if winner.skip_txfm {
+            (
+                bw.min((env.mi_cols as usize * 4).saturating_sub(px_x)),
+                bh.min((env.mi_rows as usize * 4).saturating_sub(px_y)),
+            )
+        } else {
+            (bw, bh)
+        };
         {
             let mut pred = vec![0u16; bw * bh];
-            crate::inter_rd::copy_colocated(
-                &rf.y, rf.stride, rf.width, rf.height, px_x, px_y, wy, hy, &mut pred, bw,
+            crate::inter_rd::predict_inter_plane_with_warp(
+                rf,
+                0,
+                (px_x, px_y),
+                (bw, bh),
+                mv,
+                (0, 0),
+                winner.interp_filter,
+                env.bd,
+                winner.motion_mode.warp.as_ref(),
+                &mut pred,
+                bw,
             );
+            if let Some(obmc) = &obmc {
+                obmc.blend(0, &mut pred, bw);
+            }
             for r in 0..hy {
                 recon_y[ref_off_y + r * env.stride..ref_off_y + r * env.stride + wy]
                     .copy_from_slice(&pred[r * bw..r * bw + wy]);
             }
         }
+        if !winner.skip_txfm {
+            let out = encode_b_inter_coeff(
+                env,
+                state,
+                recon_y,
+                recon_u,
+                recon_v,
+                winner,
+                mi_row,
+                mi_col,
+                is_chroma_ref,
+                output_enabled,
+                obmc.as_ref(),
+            );
+            cfl_store_block_for_inter(env, cfl, recon_y, ref_off_y, winner, mi_row, mi_col);
+            return out;
+        }
+
         // Reset luma coeff entropy context (skip → cul 0).
         state.above_ectx[0][a0..a0 + mi_w].fill(0);
         state.left_ectx[0][l0..l0 + mi_h].fill(0);
@@ -1381,23 +1444,25 @@ pub fn encode_b_intra_dry(
             let chv = ch.min(((env.mi_rows as usize * 4) >> env.ss_y).saturating_sub(cpx_y));
             let au = (mi_col >> env.ss_x) as usize;
             let lu = ((mi_row & 31) >> env.ss_y) as usize;
-            for (plane, plane_ref, recon) in [
-                (1usize, &rf.u, &mut *recon_u),
-                (2usize, &rf.v, &mut *recon_v),
-            ] {
+            for (plane, recon) in [(1usize, &mut *recon_u), (2usize, &mut *recon_v)] {
                 let mut cpred = vec![0u16; cw * ch];
-                crate::inter_rd::copy_colocated(
-                    plane_ref,
-                    rf.stride_uv,
-                    rf.width_uv,
-                    rf.height_uv,
-                    cpx_x,
-                    cpx_y,
-                    cwv,
-                    chv,
+                crate::inter_rd::predict_inter_chroma(
+                    rf,
+                    env.ref_frame,
+                    plane,
+                    (cpx_x, cpx_y),
+                    (cw, ch),
+                    mv,
+                    (env.ss_x, env.ss_y),
+                    winner.interp_filter,
+                    env.bd,
+                    winner.sub8x8_chroma_motion,
+                    winner.motion_mode.warp.as_ref(),
                     &mut cpred,
-                    cw,
                 );
+                if let Some(obmc) = &obmc {
+                    obmc.blend(plane, &mut cpred, cw);
+                }
                 for r in 0..chv {
                     recon[ref_off_uv + r * env.stride..ref_off_uv + r * env.stride + cwv]
                         .copy_from_slice(&cpred[r * cw..r * cw + cwv]);
@@ -1465,7 +1530,7 @@ pub fn encode_b_intra_dry(
         //     recurses on `inter_tx_size`, chroma is uniform; both reconstruct
         //     into the recon planes and stamp the real entropy contexts.
         if !winner.skip_txfm {
-            let out = encode_b_intrabc_coeff(
+            let out = encode_b_inter_coeff(
                 env,
                 state,
                 recon_y,
@@ -1476,6 +1541,7 @@ pub fn encode_b_intra_dry(
                 mi_col,
                 is_chroma_ref,
                 output_enabled,
+                None,
             );
             cfl_store_block_for_inter(env, cfl, recon_y, ref_off_y, winner, mi_row, mi_col);
             return out;
@@ -1496,7 +1562,7 @@ pub fn encode_b_intra_dry(
             // covers the full 4x4 chroma, not a 2x4 strip. Sizing by `bw >> ss_x`
             // left the right chroma columns unwritten (the "128 default" island),
             // corrupting the DC-pred of the CfL block below it. Mirror the COEFF
-            // arm (`encode_b_intrabc_coeff`), which already uses `plane_bsize`.
+            // arm (`encode_b_inter_coeff`), which already uses `plane_bsize`.
             let (cw, ch) = (
                 crate::tx_search::BLK_W_B[plane_bsize],
                 crate::tx_search::BLK_H_B[plane_bsize],
@@ -1506,8 +1572,18 @@ pub fn encode_b_intra_dry(
             for (plane, recon) in [(1usize, &mut *recon_u), (2usize, &mut *recon_v)] {
                 let mut cpred = vec![0u16; cw * ch];
                 crate::intrabc_search::intrabc_predict_chroma(
-                    recon, ref_off_uv, env.stride, winner.dv_row, winner.dv_col, env.ss_x, env.ss_y,
-                    &mut cpred, cw, cw, ch, i32::from(env.bd),
+                    recon,
+                    ref_off_uv,
+                    env.stride,
+                    winner.dv_row,
+                    winner.dv_col,
+                    env.ss_x,
+                    env.ss_y,
+                    &mut cpred,
+                    cw,
+                    cw,
+                    ch,
+                    i32::from(env.bd),
                 );
                 for r in 0..ch {
                     recon[ref_off_uv + r * env.stride..ref_off_uv + r * env.stride + cw]
@@ -1564,7 +1640,14 @@ pub fn encode_b_intra_dry(
         if (mi_row, mi_col) == dbg {
             aom_dsp::trace_out!(
                 "[pseed] mi({},{}) bs{} a0={} l0={} above={:?} left={:?} oe={}",
-                mi_row, mi_col, bsize, a0, l0, above_y, left_y, output_enabled as u8,
+                mi_row,
+                mi_col,
+                bsize,
+                a0,
+                l0,
+                above_y,
+                left_y,
+                output_enabled as u8,
             );
         }
     }
@@ -1632,8 +1715,13 @@ pub fn encode_b_intra_dry(
         tune: env.tune,
     };
     if crate::tx_search::tx_dbg_target().is_some_and(|(r, c)| r == mi_row && c == mi_col) {
-        aom_dsp::trace_out!("[pcommit-pre] mi({},{}) bs{} ttm_pre={:?}", mi_row, mi_col, bsize,
-            winner.tx_type_map);
+        aom_dsp::trace_out!(
+            "[pcommit-pre] mi({},{}) bs{} ttm_pre={:?}",
+            mi_row,
+            mi_col,
+            bsize,
+            winner.tx_type_map
+        );
     }
     let y_out = if output_enabled {
         // OUTPUT_ENABLED: the eob-0 -> DCT_DCT resets land in the frame-map
@@ -1669,9 +1757,21 @@ pub fn encode_b_intra_dry(
         }
         aom_dsp::trace_out!(
             "[pcommit] mi({},{}) bs{} mode={} tx={} out={} rh={:x} rcol:{} ay={:?} ly={:?} ttm={:?} rdm={} ad={} fi={} ef={}",
-            mi_row, mi_col, bsize, winner.mode, winner.tx_size, output_enabled as u8, rh, col,
-            above_y, left_y, winner.tx_type_map, env.rdmult, winner.angle_delta_y,
-            winner.use_filter_intra as u8, winner.luma_edge_filter_type
+            mi_row,
+            mi_col,
+            bsize,
+            winner.mode,
+            winner.tx_size,
+            output_enabled as u8,
+            rh,
+            col,
+            above_y,
+            left_y,
+            winner.tx_type_map,
+            env.rdmult,
+            winner.angle_delta_y,
+            winner.use_filter_intra as u8,
+            winner.luma_edge_filter_type
         );
     }
 
@@ -1867,98 +1967,107 @@ pub(crate) fn stamp_leaf_ctx(
                 while blk_row < unit_h {
                     let mut blk_col = chunk_c;
                     while blk_col < unit_w {
-                let tt = crate::encode_intra::get_tx_type_y(
-                    env.lossless,
-                    winner.tx_size,
-                    &winner.tx_type_map,
-                    map_stride,
-                    blk_row,
-                    blk_col,
-                );
-                // C's tokenize (`av1_update_and_record_txb_context`,
-                // encodetxb.c, OUTPUT_ENABLED arm) derives the WRITE-side
-                // `(txb_skip_ctx, dc_sign_ctx)` from the PERSISTENT
-                // above/left entropy arrays — whose within-leaf state at this
-                // point carries the earlier txbs' edge-CLIPPED
-                // `av1_set_entropy_contexts` stamps — and caches it in
-                // `cb_coef_buff->entropy_ctx` for `av1_write_coeffs_txb`. The
-                // encode walk's local ta/tl (full-footprint
-                // `av1_set_txb_context` stamps) feed ONLY the trellis. For
-                // interior txbs the two derivations agree (no clip); at a
-                // frame-edge txb whose within-leaf neighbour footprint spans
-                // the visible boundary they can differ — the tail-zeroed
-                // cells drop out of the dc-sign SUM (and the skip-ctx OR).
-                // KB-6 196² cq48: txb blk(8,0) of the mi(0,48) 32×64 leaf read
-                // dc_sign = left(-4) + above(+4 full-stamp) = 0 → ctx 0 in the
-                // port vs C's left(-4) + above(+2 clipped) = -2 → ctx 1 — the
-                // DC-sign symbol went to a different cdf row, diverging the
-                // bits mid-tile with IDENTICAL search decisions. Overwrite the
-                // cached pair with the tokenize-derived one; the pack writes
-                // with these rows (pack.rs `pack_plane_coeffs`).
-                let (tok_tsc, tok_dsc) = get_txb_ctx(
-                    bsize,
-                    winner.tx_size,
-                    0,
-                    &state.above_ectx[0][a0 + blk_col..],
-                    &state.left_ectx[0][l0 + blk_row..],
-                );
-                {
-                    let t = &mut y_out.txbs[k];
-                    t.txb_skip_ctx = tok_tsc as usize;
-                    // C caches dc_sign_ctx only when the DC (tcoeff[0]) is
-                    // nonzero (`entropy_ctx[block] |= dc_sign_ctx << 4`);
-                    // otherwise the cached field stays 0 (and the writer
-                    // never reads it — no DC sign symbol is coded).
-                    t.dc_sign_ctx = if t.qcoeff().first().copied().unwrap_or(0) != 0 {
-                        tok_dsc as usize
-                    } else {
-                        0
-                    };
-                }
-                let txb = &y_out.txbs[k];
-                let cul = txb_entropy_context(txb.qcoeff(), winner.tx_size, tt, txb.eob as usize);
-                // The recompute equals the encode walk's stored ctx: eob==0
-                // gives 0 under any scan, and eob>0 txbs kept their map type
-                // (only eob-0 origins reset to DCT).
-                debug_assert_eq!(cul, txb.txb_entropy_ctx, "tokenize cul == encode ctx");
-                // av1_set_entropy_contexts (blockd.c:29): interior txbs memset
-                // the FULL tx footprint with the cul; at a frame edge the
-                // beyond-visible TAIL of the footprint is memset to ZERO
-                // (`memset(a + above_contexts, 0, txs_wide - above_contexts)`,
-                // both the mb_to_right_edge/above and mb_to_bottom_edge/left
-                // arms — with cul==0 the else arm zeroes the full width, same
-                // result). Stamping the cul across the tail instead poisons
-                // out-of-frame columns/rows that a LATER edge block's
-                // full-footprint `get_txb_ctx` read ORs in, flipping its
-                // txb_skip_ctx (KB-6 196x196: phantom cul at mi cols 50-51
-                // shifted SB(32,48)'s skip ctx 1->3, +3 bits, stream desync).
-                let vis_w = txw_u.min(bwv - blk_col);
-                let vis_h = txh_u.min(bhv - blk_row);
-                for (i, x) in state.above_ectx[0][a0 + blk_col..a0 + blk_col + txw_u]
-                    .iter_mut()
-                    .enumerate()
-                {
-                    *x = if i < vis_w { cul as i8 } else { 0 };
-                }
-                for (i, x) in state.left_ectx[0][l0 + blk_row..l0 + blk_row + txh_u]
-                    .iter_mut()
-                    .enumerate()
-                {
-                    *x = if i < vis_h { cul as i8 } else { 0 };
-                }
-                if let Some(dbg) = crate::tx_search::tx_dbg_target() {
-                    if (mi_row, mi_col) == dbg {
-                        aom_dsp::trace_out!(
-                            "[pectxw] mi({},{}) blk({},{}) cul={} -> a[{}..{}] l[{}..{}] vish={} visw={} oe={}",
-                            mi_row, mi_col, blk_row, blk_col, cul,
-                            a0 + blk_col, a0 + blk_col + txw_u,
-                            l0 + blk_row, l0 + blk_row + txh_u,
-                            vis_h, vis_w, output_enabled as u8,
+                        let tt = crate::encode_intra::get_tx_type_y(
+                            env.lossless,
+                            winner.tx_size,
+                            &winner.tx_type_map,
+                            map_stride,
+                            blk_row,
+                            blk_col,
                         );
-                    }
-                }
-                k += 1;
-                blk_col += txw_u;
+                        // C's tokenize (`av1_update_and_record_txb_context`,
+                        // encodetxb.c, OUTPUT_ENABLED arm) derives the WRITE-side
+                        // `(txb_skip_ctx, dc_sign_ctx)` from the PERSISTENT
+                        // above/left entropy arrays — whose within-leaf state at this
+                        // point carries the earlier txbs' edge-CLIPPED
+                        // `av1_set_entropy_contexts` stamps — and caches it in
+                        // `cb_coef_buff->entropy_ctx` for `av1_write_coeffs_txb`. The
+                        // encode walk's local ta/tl (full-footprint
+                        // `av1_set_txb_context` stamps) feed ONLY the trellis. For
+                        // interior txbs the two derivations agree (no clip); at a
+                        // frame-edge txb whose within-leaf neighbour footprint spans
+                        // the visible boundary they can differ — the tail-zeroed
+                        // cells drop out of the dc-sign SUM (and the skip-ctx OR).
+                        // KB-6 196² cq48: txb blk(8,0) of the mi(0,48) 32×64 leaf read
+                        // dc_sign = left(-4) + above(+4 full-stamp) = 0 → ctx 0 in the
+                        // port vs C's left(-4) + above(+2 clipped) = -2 → ctx 1 — the
+                        // DC-sign symbol went to a different cdf row, diverging the
+                        // bits mid-tile with IDENTICAL search decisions. Overwrite the
+                        // cached pair with the tokenize-derived one; the pack writes
+                        // with these rows (pack.rs `pack_plane_coeffs`).
+                        let (tok_tsc, tok_dsc) = get_txb_ctx(
+                            bsize,
+                            winner.tx_size,
+                            0,
+                            &state.above_ectx[0][a0 + blk_col..],
+                            &state.left_ectx[0][l0 + blk_row..],
+                        );
+                        {
+                            let t = &mut y_out.txbs[k];
+                            t.txb_skip_ctx = tok_tsc as usize;
+                            // C caches dc_sign_ctx only when the DC (tcoeff[0]) is
+                            // nonzero (`entropy_ctx[block] |= dc_sign_ctx << 4`);
+                            // otherwise the cached field stays 0 (and the writer
+                            // never reads it — no DC sign symbol is coded).
+                            t.dc_sign_ctx = if t.qcoeff().first().copied().unwrap_or(0) != 0 {
+                                tok_dsc as usize
+                            } else {
+                                0
+                            };
+                        }
+                        let txb = &y_out.txbs[k];
+                        let cul =
+                            txb_entropy_context(txb.qcoeff(), winner.tx_size, tt, txb.eob as usize);
+                        // The recompute equals the encode walk's stored ctx: eob==0
+                        // gives 0 under any scan, and eob>0 txbs kept their map type
+                        // (only eob-0 origins reset to DCT).
+                        debug_assert_eq!(cul, txb.txb_entropy_ctx, "tokenize cul == encode ctx");
+                        // av1_set_entropy_contexts (blockd.c:29): interior txbs memset
+                        // the FULL tx footprint with the cul; at a frame edge the
+                        // beyond-visible TAIL of the footprint is memset to ZERO
+                        // (`memset(a + above_contexts, 0, txs_wide - above_contexts)`,
+                        // both the mb_to_right_edge/above and mb_to_bottom_edge/left
+                        // arms — with cul==0 the else arm zeroes the full width, same
+                        // result). Stamping the cul across the tail instead poisons
+                        // out-of-frame columns/rows that a LATER edge block's
+                        // full-footprint `get_txb_ctx` read ORs in, flipping its
+                        // txb_skip_ctx (KB-6 196x196: phantom cul at mi cols 50-51
+                        // shifted SB(32,48)'s skip ctx 1->3, +3 bits, stream desync).
+                        let vis_w = txw_u.min(bwv - blk_col);
+                        let vis_h = txh_u.min(bhv - blk_row);
+                        for (i, x) in state.above_ectx[0][a0 + blk_col..a0 + blk_col + txw_u]
+                            .iter_mut()
+                            .enumerate()
+                        {
+                            *x = if i < vis_w { cul as i8 } else { 0 };
+                        }
+                        for (i, x) in state.left_ectx[0][l0 + blk_row..l0 + blk_row + txh_u]
+                            .iter_mut()
+                            .enumerate()
+                        {
+                            *x = if i < vis_h { cul as i8 } else { 0 };
+                        }
+                        if let Some(dbg) = crate::tx_search::tx_dbg_target() {
+                            if (mi_row, mi_col) == dbg {
+                                aom_dsp::trace_out!(
+                                    "[pectxw] mi({},{}) blk({},{}) cul={} -> a[{}..{}] l[{}..{}] vish={} visw={} oe={}",
+                                    mi_row,
+                                    mi_col,
+                                    blk_row,
+                                    blk_col,
+                                    cul,
+                                    a0 + blk_col,
+                                    a0 + blk_col + txw_u,
+                                    l0 + blk_row,
+                                    l0 + blk_row + txh_u,
+                                    vis_h,
+                                    vis_w,
+                                    output_enabled as u8,
+                                );
+                            }
+                        }
+                        k += 1;
+                        blk_col += txw_u;
                     }
                     blk_row += txh_u;
                 }
@@ -2014,51 +2123,62 @@ pub(crate) fn stamp_leaf_ctx(
                         let unit_w = (chunk_c + cmu_w).min(pmw);
                         let mut blk_row = chunk_r;
                         while blk_row < unit_h {
-                        let mut blk_col = chunk_c;
-                        while blk_col < unit_w {
-                        // Tokenize-derived WRITE ctx from the persistent
-                        // (clipped-stamp) arrays — see the plane-0 stamp
-                        // above for the C mapping + KB-6 mechanism.
-                        let (tok_tsc, tok_dsc) = get_txb_ctx(
-                            plane_bsize,
-                            uv_tx,
-                            plane,
-                            &state.above_ectx[plane][au + blk_col..],
-                            &state.left_ectx[plane][lu + blk_row..],
-                        );
-                        {
-                            let t = &mut out.txbs[k];
-                            t.txb_skip_ctx = tok_tsc as usize;
-                            t.dc_sign_ctx = if t.qcoeff().first().copied().unwrap_or(0) != 0 {
-                                tok_dsc as usize
-                            } else {
-                                0
-                            };
-                        }
-                        let txb = &out.txbs[k];
-                        let cul = txb_entropy_context(txb.qcoeff(), uv_tx, uv_tt, txb.eob as usize);
-                        debug_assert_eq!(cul, txb.txb_entropy_ctx, "uv tokenize cul == encode ctx");
-                        // av1_set_entropy_contexts edge arms (see the luma
-                        // stamp above): the beyond-visible tail of the tx
-                        // footprint is ZERO, not the cul.
-                        let vis_w = ptxw_u.min(pmw - blk_col);
-                        let vis_h = ptxh_u.min(pmh - blk_row);
-                        for (i, x) in state.above_ectx[plane][au + blk_col..au + blk_col + ptxw_u]
-                            .iter_mut()
-                            .enumerate()
-                        {
-                            *x = if i < vis_w { cul as i8 } else { 0 };
-                        }
-                        for (i, x) in state.left_ectx[plane][lu + blk_row..lu + blk_row + ptxh_u]
-                            .iter_mut()
-                            .enumerate()
-                        {
-                            *x = if i < vis_h { cul as i8 } else { 0 };
-                        }
-                        k += 1;
-                        blk_col += ptxw_u;
-                        }
-                        blk_row += ptxh_u;
+                            let mut blk_col = chunk_c;
+                            while blk_col < unit_w {
+                                // Tokenize-derived WRITE ctx from the persistent
+                                // (clipped-stamp) arrays — see the plane-0 stamp
+                                // above for the C mapping + KB-6 mechanism.
+                                let (tok_tsc, tok_dsc) = get_txb_ctx(
+                                    plane_bsize,
+                                    uv_tx,
+                                    plane,
+                                    &state.above_ectx[plane][au + blk_col..],
+                                    &state.left_ectx[plane][lu + blk_row..],
+                                );
+                                {
+                                    let t = &mut out.txbs[k];
+                                    t.txb_skip_ctx = tok_tsc as usize;
+                                    t.dc_sign_ctx = if t.qcoeff().first().copied().unwrap_or(0) != 0
+                                    {
+                                        tok_dsc as usize
+                                    } else {
+                                        0
+                                    };
+                                }
+                                let txb = &out.txbs[k];
+                                let cul = txb_entropy_context(
+                                    txb.qcoeff(),
+                                    uv_tx,
+                                    uv_tt,
+                                    txb.eob as usize,
+                                );
+                                debug_assert_eq!(
+                                    cul, txb.txb_entropy_ctx,
+                                    "uv tokenize cul == encode ctx"
+                                );
+                                // av1_set_entropy_contexts edge arms (see the luma
+                                // stamp above): the beyond-visible tail of the tx
+                                // footprint is ZERO, not the cul.
+                                let vis_w = ptxw_u.min(pmw - blk_col);
+                                let vis_h = ptxh_u.min(pmh - blk_row);
+                                for (i, x) in state.above_ectx[plane]
+                                    [au + blk_col..au + blk_col + ptxw_u]
+                                    .iter_mut()
+                                    .enumerate()
+                                {
+                                    *x = if i < vis_w { cul as i8 } else { 0 };
+                                }
+                                for (i, x) in state.left_ectx[plane]
+                                    [lu + blk_row..lu + blk_row + ptxh_u]
+                                    .iter_mut()
+                                    .enumerate()
+                                {
+                                    *x = if i < vis_h { cul as i8 } else { 0 };
+                                }
+                                k += 1;
+                                blk_col += ptxw_u;
+                            }
+                            blk_row += ptxh_u;
                         }
                         chunk_c += cmu_w;
                     }
@@ -2194,7 +2314,7 @@ pub fn encode_sb_dry(
                 mi_col,
                 PARTITION_NONE as usize,
                 output_enabled,
-                true
+                true,
             );
             finish_leaf_out(out, w, leaves, output_enabled);
         }
@@ -2235,7 +2355,7 @@ pub fn encode_sb_dry(
                 mi_col,
                 PARTITION_HORZ as usize,
                 output_enabled,
-                true
+                true,
             );
             finish_leaf_out(out, s0, leaves, output_enabled);
             if mi_row + hbs < env.mi_rows {
@@ -2252,7 +2372,7 @@ pub fn encode_sb_dry(
                     mi_col,
                     PARTITION_HORZ as usize,
                     output_enabled,
-                true
+                    true,
                 );
                 finish_leaf_out(out, s1, leaves, output_enabled);
             }
@@ -2274,7 +2394,7 @@ pub fn encode_sb_dry(
                 mi_col,
                 PARTITION_VERT as usize,
                 output_enabled,
-                true
+                true,
             );
             finish_leaf_out(out, s0, leaves, output_enabled);
             if mi_col + hbs < env.mi_cols {
@@ -2291,7 +2411,7 @@ pub fn encode_sb_dry(
                     mi_col + hbs,
                     PARTITION_VERT as usize,
                     output_enabled,
-                true
+                    true,
                 );
                 finish_leaf_out(out, s1, leaves, output_enabled);
             }
@@ -2321,7 +2441,7 @@ pub fn encode_sb_dry(
                     mi_col,
                     PARTITION_HORZ_4 as usize,
                     output_enabled,
-                true
+                    true,
                 );
                 finish_leaf_out(out, s, leaves, output_enabled);
             }
@@ -2351,7 +2471,7 @@ pub fn encode_sb_dry(
                     this_mi_col,
                     PARTITION_VERT_4 as usize,
                     output_enabled,
-                true
+                    true,
                 );
                 finish_leaf_out(out, s, leaves, output_enabled);
             }
@@ -2375,7 +2495,7 @@ pub fn encode_sb_dry(
                 mi_col,
                 PARTITION_HORZ_A as usize,
                 output_enabled,
-                true
+                true,
             );
             finish_leaf_out(out, s0, leaves, output_enabled);
             debug_assert_eq!(s1.bsize, bsize2);
@@ -2391,7 +2511,7 @@ pub fn encode_sb_dry(
                 mi_col + hbs,
                 PARTITION_HORZ_A as usize,
                 output_enabled,
-                true
+                true,
             );
             finish_leaf_out(out, s1, leaves, output_enabled);
             debug_assert_eq!(s2.bsize, subsize);
@@ -2407,7 +2527,7 @@ pub fn encode_sb_dry(
                 mi_col,
                 PARTITION_HORZ_A as usize,
                 output_enabled,
-                true
+                true,
             );
             finish_leaf_out(out, s2, leaves, output_enabled);
         }
@@ -2427,7 +2547,7 @@ pub fn encode_sb_dry(
                 mi_col,
                 PARTITION_HORZ_B as usize,
                 output_enabled,
-                true
+                true,
             );
             debug_assert_eq!(s0.bsize, subsize);
             finish_leaf_out(out, s0, leaves, output_enabled);
@@ -2443,7 +2563,7 @@ pub fn encode_sb_dry(
                 mi_col,
                 PARTITION_HORZ_B as usize,
                 output_enabled,
-                true
+                true,
             );
             debug_assert_eq!(s1.bsize, bsize2);
             finish_leaf_out(out, s1, leaves, output_enabled);
@@ -2459,7 +2579,7 @@ pub fn encode_sb_dry(
                 mi_col + hbs,
                 PARTITION_HORZ_B as usize,
                 output_enabled,
-                true
+                true,
             );
             debug_assert_eq!(s2.bsize, bsize2);
             finish_leaf_out(out, s2, leaves, output_enabled);
@@ -2481,7 +2601,7 @@ pub fn encode_sb_dry(
                 mi_col,
                 PARTITION_VERT_A as usize,
                 output_enabled,
-                true
+                true,
             );
             debug_assert_eq!(s0.bsize, bsize2);
             finish_leaf_out(out, s0, leaves, output_enabled);
@@ -2497,7 +2617,7 @@ pub fn encode_sb_dry(
                 mi_col,
                 PARTITION_VERT_A as usize,
                 output_enabled,
-                true
+                true,
             );
             debug_assert_eq!(s1.bsize, bsize2);
             finish_leaf_out(out, s1, leaves, output_enabled);
@@ -2513,7 +2633,7 @@ pub fn encode_sb_dry(
                 mi_col + hbs,
                 PARTITION_VERT_A as usize,
                 output_enabled,
-                true
+                true,
             );
             debug_assert_eq!(s2.bsize, subsize);
             finish_leaf_out(out, s2, leaves, output_enabled);
@@ -2535,7 +2655,7 @@ pub fn encode_sb_dry(
                 mi_col,
                 PARTITION_VERT_B as usize,
                 output_enabled,
-                true
+                true,
             );
             debug_assert_eq!(s0.bsize, subsize);
             finish_leaf_out(out, s0, leaves, output_enabled);
@@ -2551,7 +2671,7 @@ pub fn encode_sb_dry(
                 mi_col + hbs,
                 PARTITION_VERT_B as usize,
                 output_enabled,
-                true
+                true,
             );
             debug_assert_eq!(s1.bsize, bsize2);
             finish_leaf_out(out, s1, leaves, output_enabled);
@@ -2567,7 +2687,7 @@ pub fn encode_sb_dry(
                 mi_col + hbs,
                 PARTITION_VERT_B as usize,
                 output_enabled,
-                true
+                true,
             );
             debug_assert_eq!(s2.bsize, bsize2);
             finish_leaf_out(out, s2, leaves, output_enabled);
@@ -2598,6 +2718,7 @@ pub fn encode_sb_dry(
 
 /// Shared per-txb state for the intrabc coeff-arm re-encode.
 struct IbcTxbCtx<'a> {
+    pixels_to_frame_edge: Option<(usize, usize)>,
     plane: usize,
     plane_bsize: usize,
     tx_size_uniform_uv: usize,
@@ -2612,6 +2733,7 @@ struct IbcTxbCtx<'a> {
     rdmult: i32,
     sharpness: i32,
     iq_tuning: bool,
+    use_chroma_trellis_rd_mult: bool,
     qm_level: Option<usize>,
     use_trellis: bool,
     max_blocks_wide: usize,
@@ -2654,6 +2776,22 @@ fn ibc_encode_txb(
         }
     }
 
+    if let Some((w, h)) = c.pixels_to_frame_edge {
+        let vw = txw.min(w.saturating_sub(blk_col * 4));
+        let vh = txh.min(h.saturating_sub(blk_row * 4));
+        if vw < txw || vh < txh {
+            crate::border_pad::fill_residue_outside_frame(
+                &mut residual,
+                txw,
+                txw,
+                txh,
+                vw,
+                vh,
+                tx_type,
+            );
+        }
+    }
+
     let kind = if c.use_trellis {
         crate::QuantKind::Fp
     } else {
@@ -2674,10 +2812,14 @@ fn ibc_encode_txb(
         };
         let opt = crate::OptimizeInputs {
             cost: &tables,
-            // The INTER trellis rd-mult rows (encodetxb.h:266-273): luma 16,
-            // chroma 10 under the allintra `use_chroma_trellis_rd_mult`.
             rdmult: if c.plane > 0 {
-                crate::var_tx::trellis_rdmult_inter_uv(c.rdmult, c.sharpness, c.bd, c.iq_tuning)
+                crate::var_tx::trellis_rdmult_inter_uv(
+                    c.rdmult,
+                    c.sharpness,
+                    c.bd,
+                    c.iq_tuning,
+                    c.use_chroma_trellis_rd_mult,
+                )
             } else {
                 crate::var_tx::trellis_rdmult_inter_y(c.rdmult, c.sharpness, c.bd, c.iq_tuning)
             },
@@ -2832,10 +2974,8 @@ fn ibc_encode_block_inter_y(
     let sub_txs = crate::var_tx::SUB_TX_SIZE_MAP[tx_size];
     let bsw = crate::var_tx::TX_SIZE_WIDE_UNIT[sub_txs];
     let bsh = crate::var_tx::TX_SIZE_HIGH_UNIT[sub_txs];
-    let row_end =
-        crate::var_tx::TX_SIZE_HIGH_UNIT[tx_size].min(c.max_blocks_high - blk_row);
-    let col_end =
-        crate::var_tx::TX_SIZE_WIDE_UNIT[tx_size].min(c.max_blocks_wide - blk_col);
+    let row_end = crate::var_tx::TX_SIZE_HIGH_UNIT[tx_size].min(c.max_blocks_high - blk_row);
+    let col_end = crate::var_tx::TX_SIZE_WIDE_UNIT[tx_size].min(c.max_blocks_wide - blk_col);
     let mut row = 0usize;
     while row < row_end {
         let mut col = 0usize;
@@ -2860,7 +3000,6 @@ fn ibc_encode_block_inter_y(
         row += bsh;
     }
 }
-
 
 /// `av1_set_entropy_contexts` (blockd.c:29) for ONE txb: stamp the cul across
 /// the tx footprint, but ZERO the portion beyond the block's visible extent
@@ -2893,13 +3032,11 @@ fn ibc_stamp_persistent(
     }
 }
 
-/// The intrabc COEFF-arm leaf re-encode (`av1_encode_sb`'s inter path,
-/// encodemb.c:636). Called from [`encode_b_intra_dry`]'s intrabc arm AFTER the
-/// luma DV prediction is committed to `recon_y`; builds the chroma DV
-/// prediction itself, then walks Y (var-tx recursion) / U / V (uniform) in C's
-/// plane-outer, mu-64-chunked order.
+/// Encode inter and IntraBC transform blocks after the luma prediction has
+/// been written to `recon_y`. The chroma prediction and each plane's residual
+/// are processed in libaom's plane-outer, 64×64 chunk order.
 #[allow(clippy::too_many_arguments)]
-fn encode_b_intrabc_coeff(
+fn encode_b_inter_coeff(
     env: &SbEncodeEnv,
     state: &mut TileCtxState,
     recon_y: &mut [u16],
@@ -2910,6 +3047,7 @@ fn encode_b_intrabc_coeff(
     mi_col: i32,
     is_chroma_ref: bool,
     output_enabled: bool,
+    obmc: Option<&crate::rdopt_obmc::ObmcPrediction>,
 ) -> LeafEncodeOut {
     let bsize = winner.bsize;
     let mi_w = MI_SIZE_WIDE_B[bsize];
@@ -2945,6 +3083,7 @@ fn encode_b_intrabc_coeff(
     crate::tx_search::copy_ctx(&mut pers_a, &state.above_ectx[0][a0..], mi_w);
     crate::tx_search::copy_ctx(&mut pers_l, &state.left_ectx[0][l0..], mi_h);
     let yc = IbcTxbCtx {
+        pixels_to_frame_edge: env.pixels_to_frame_edge(mi_row, mi_col, false),
         plane: 0,
         plane_bsize: bsize,
         tx_size_uniform_uv: 0,
@@ -2959,6 +3098,7 @@ fn encode_b_intrabc_coeff(
         rdmult: env.rdmult,
         sharpness: env.sharpness,
         iq_tuning: env.tune.iq_tuning,
+        use_chroma_trellis_rd_mult: !winner.is_inter || env.use_chroma_trellis_rd_mult,
         qm_level: env.qm_levels.map(|l| l[0]),
         use_trellis,
         max_blocks_wide: bwv,
@@ -3061,23 +3201,47 @@ fn encode_b_intrabc_coeff(
             .into_iter()
             .enumerate()
         {
-            // av1_enc_build_inter_predictor (rdopt.c:3601) already built this
-            // in the SEARCH; the re-encode rebuilds it from the recon at the DV.
             let mut cpred = vec![0u16; cw * ch];
-            crate::intrabc_search::intrabc_predict_chroma(
-                recon,
-                ref_off_uv,
-                env.stride,
-                winner.dv_row,
-                winner.dv_col,
-                env.ss_x,
-                env.ss_y,
-                &mut cpred,
-                cw,
-                cw,
-                ch,
-                i32::from(env.bd),
-            );
+            if winner.is_inter {
+                let rf = env
+                    .ref_frame
+                    .and_then(|refs| refs[(winner.ref_frame0 - 1) as usize])
+                    .expect("an inter leaf needs its prediction reference");
+                let x = (((mi_col - (mi_col & env.ss_x as i32)) as usize) * 4) >> env.ss_x;
+                let y = (((mi_row - (mi_row & env.ss_y as i32)) as usize) * 4) >> env.ss_y;
+                crate::inter_rd::predict_inter_chroma(
+                    rf,
+                    env.ref_frame,
+                    plane,
+                    (x, y),
+                    (cw, ch),
+                    (winner.mv_row, winner.mv_col),
+                    (env.ss_x, env.ss_y),
+                    winner.interp_filter,
+                    env.bd,
+                    winner.sub8x8_chroma_motion,
+                    winner.motion_mode.warp.as_ref(),
+                    &mut cpred,
+                );
+                if let Some(obmc) = obmc {
+                    obmc.blend(plane, &mut cpred, cw);
+                }
+            } else {
+                crate::intrabc_search::intrabc_predict_chroma(
+                    recon,
+                    ref_off_uv,
+                    env.stride,
+                    winner.dv_row,
+                    winner.dv_col,
+                    env.ss_x,
+                    env.ss_y,
+                    &mut cpred,
+                    cw,
+                    cw,
+                    ch,
+                    i32::from(env.bd),
+                );
+            }
             for r in 0..ch {
                 recon[ref_off_uv + r * env.stride..ref_off_uv + r * env.stride + cw]
                     .copy_from_slice(&cpred[r * cw..r * cw + cw]);
@@ -3091,6 +3255,7 @@ fn encode_b_intrabc_coeff(
             let mut cpers_a = cta;
             let mut cpers_l = ctl;
             let cc = IbcTxbCtx {
+                pixels_to_frame_edge: env.pixels_to_frame_edge(mi_row, mi_col, true),
                 plane,
                 plane_bsize,
                 tx_size_uniform_uv: uv_tx,
@@ -3105,6 +3270,7 @@ fn encode_b_intrabc_coeff(
                 rdmult: env.rdmult,
                 sharpness: env.sharpness,
                 iq_tuning: env.tune.iq_tuning,
+                use_chroma_trellis_rd_mult: !winner.is_inter || env.use_chroma_trellis_rd_mult,
                 qm_level: env.qm_levels.map(|l| l[plane]),
                 use_trellis,
                 max_blocks_wide: cvis_w,
@@ -3144,16 +3310,22 @@ fn encode_b_intrabc_coeff(
                                     &cpers_l[br..pmh],
                                 );
                                 let mut txb = ibc_encode_txb(
-                                    &cc, recon, &mut cta[..pmw], &mut ctl[..pmh],
-                                    br, bc, uv_tx, tt,
+                                    &cc,
+                                    recon,
+                                    &mut cta[..pmw],
+                                    &mut ctl[..pmh],
+                                    br,
+                                    bc,
+                                    uv_tx,
+                                    tt,
                                 );
                                 txb.txb_skip_ctx = tsc as usize;
-                                txb.dc_sign_ctx =
-                                    if txb.qcoeff().first().copied().unwrap_or(0) != 0 {
-                                        dsc as usize
-                                    } else {
-                                        0
-                                    };
+                                txb.dc_sign_ctx = if txb.qcoeff().first().copied().unwrap_or(0) != 0
+                                {
+                                    dsc as usize
+                                } else {
+                                    0
+                                };
                                 ibc_stamp_persistent(
                                     &mut cpers_a[..pmw],
                                     &mut cpers_l[..pmh],
@@ -3201,8 +3373,12 @@ fn encode_b_intrabc_coeff(
     // mutation lands on the winner the pack later writes (KB-41: 1080p cq57 s6
     // mi(18,78) — search skip=0 y_rate 193, encode all-zero → C skip=1).
     let all_zero = y_txbs.iter().all(|t| t.eob == 0)
-        && u_out.as_ref().is_none_or(|o| o.txbs.iter().all(|t| t.eob == 0))
-        && v_out.as_ref().is_none_or(|o| o.txbs.iter().all(|t| t.eob == 0));
+        && u_out
+            .as_ref()
+            .is_none_or(|o| o.txbs.iter().all(|t| t.eob == 0))
+        && v_out
+            .as_ref()
+            .is_none_or(|o| o.txbs.iter().all(|t| t.eob == 0));
     if all_zero {
         winner.skip_txfm = true;
         // tx_size_from_tx_mode(bsize, TX_MODE_SELECT) = max_txsize_rect_lookup
@@ -3269,7 +3445,11 @@ mod retained_leaf_tests {
             tx_type,
             eob,
             txb_entropy_ctx: (seed & 7) as u8,
-            coeffs: if eob > 0 { coeff_pair(&q, &dq) } else { Default::default() },
+            coeffs: if eob > 0 {
+                coeff_pair(&q, &dq)
+            } else {
+                Default::default()
+            },
             txb_skip_ctx: (seed & 3) as usize,
             dc_sign_ctx: (seed & 1) as usize,
         }
@@ -3278,7 +3458,11 @@ mod retained_leaf_tests {
     fn plane(txbs: Vec<TxbEncode>) -> EncodeIntraPlaneOutcome {
         let mut v = TxbsVec::new();
         v.extend(txbs);
-        EncodeIntraPlaneOutcome { txbs: v, ta: [3; 32], tl: [4; 32] }
+        EncodeIntraPlaneOutcome {
+            txbs: v,
+            ta: [3; 32],
+            tl: [4; 32],
+        }
     }
 
     /// Everything the pack reads survives compaction; what it never reads
@@ -3291,7 +3475,11 @@ mod retained_leaf_tests {
             bsize: 9,
             is_chroma_ref: true,
             store_y: true,
-            y: plane(vec![txb(3, 5, 16, 1), txb(0, 0, 16, 2), txb(9, 1024, 1024, 3)]),
+            y: plane(vec![
+                txb(3, 5, 16, 1),
+                txb(0, 0, 16, 2),
+                txb(9, 1024, 1024, 3),
+            ]),
             u: Some(plane(vec![txb(1, 2, 16, 4)])),
             v: Some(plane(vec![txb(1, 0, 16, 5)])),
         };
@@ -3302,12 +3490,30 @@ mod retained_leaf_tests {
         let back = c.inflate();
         assert_eq!((back.mi_row, back.mi_col, back.bsize), (12, 34, 9));
         assert!(back.is_chroma_ref && back.store_y);
-        let planes = [(&out.y, &back.y), (out.u.as_ref().unwrap(), back.u.as_ref().unwrap()), (out.v.as_ref().unwrap(), back.v.as_ref().unwrap())];
+        let planes = [
+            (&out.y, &back.y),
+            (out.u.as_ref().unwrap(), back.u.as_ref().unwrap()),
+            (out.v.as_ref().unwrap(), back.v.as_ref().unwrap()),
+        ];
         for (a, b) in planes {
             assert_eq!(a.txbs.len(), b.txbs.len());
             for (x, y) in a.txbs.iter().zip(b.txbs.iter()) {
-                assert_eq!((x.tx_type, x.eob, x.txb_entropy_ctx, x.txb_skip_ctx, x.dc_sign_ctx),
-                           (y.tx_type, y.eob, y.txb_entropy_ctx, y.txb_skip_ctx, y.dc_sign_ctx));
+                assert_eq!(
+                    (
+                        x.tx_type,
+                        x.eob,
+                        x.txb_entropy_ctx,
+                        x.txb_skip_ctx,
+                        x.dc_sign_ctx
+                    ),
+                    (
+                        y.tx_type,
+                        y.eob,
+                        y.txb_entropy_ctx,
+                        y.txb_skip_ctx,
+                        y.dc_sign_ctx
+                    )
+                );
                 if x.eob > 0 {
                     assert_eq!(x.qcoeff(), y.qcoeff());
                     assert!(y.dqcoeff().iter().all(|&v| v == 0));
@@ -3318,7 +3524,11 @@ mod retained_leaf_tests {
             assert_eq!(b.ta, [0; 32]);
         }
         // Mono: no chroma planes come back.
-        let mono = LeafEncodeOut { u: None, v: None, ..out.clone() };
+        let mono = LeafEncodeOut {
+            u: None,
+            v: None,
+            ..out.clone()
+        };
         let m = RetainedLeaf::compact(&mono).inflate();
         assert!(m.u.is_none() && m.v.is_none());
         // inflate_into reuses a previously populated working form.
@@ -3328,7 +3538,11 @@ mod retained_leaf_tests {
         // A level outside i16 forces the wide slab, and still round-trips.
         let mut wide_out = out.clone();
         let big = coeff_pair(&[40_000, -70_000, 3, 0], &[0, 0, 0, 0]);
-        wide_out.y.txbs[0] = TxbEncode { eob: 2, coeffs: big, ..txb(3, 2, 4, 1) };
+        wide_out.y.txbs[0] = TxbEncode {
+            eob: 2,
+            coeffs: big,
+            ..txb(3, 2, 4, 1)
+        };
         let cw = RetainedLeaf::compact(&wide_out);
         assert!(!cw.is_narrow());
         assert_eq!(cw.inflate().y.txbs[0].qcoeff(), &[40_000, -70_000, 3, 0]);

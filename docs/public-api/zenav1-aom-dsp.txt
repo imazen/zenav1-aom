@@ -6,28 +6,28 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenav1-aom-dsp.txt 1855 lines (supported surface) | zenav1-aom-dsp.features.txt 0 added (features: avx512,census,rayon,trace-env) | zenav1-aom-dsp.internal.txt 130 lines (75 hidden + 89 excluded-feature)
+# files: zenav1-aom-dsp.txt 1873 lines (supported surface) | zenav1-aom-dsp.features.txt 0 added (features: avx512,census,rayon,trace-env) | zenav1-aom-dsp.internal.txt 132 lines (77 hidden + 89 excluded-feature)
 # arch-unique surface: aarch64 5 | x86_64 8
 
 ## summary
 #
-#   pub modules                                56
-#   pub types (struct/enum/trait/alias)        99
+#   pub modules                                57
+#   pub types (struct/enum/trait/alias)       101
 #   pub consts/statics                        212
 #   pub macros                                  4
-#   free functions                            545
+#   free functions                            549
 #   inherent methods                          107
-#   struct fields                             721
+#   struct fields                             730
 #   enum variants                              39
-#   trait roster entries (type × trait)       285
-#   auto-trait-complete types                  88
+#   trait roster entries (type × trait)       291
+#   auto-trait-complete types                  90
 #   auto-trait exceptions                       4
 #
 # per-module pub lines:
 #   (root)                            8
-#   aom_dsp                        1775
+#   aom_dsp                        1791
 
-## items (1774 lines)
+## items (1790 lines)
 
 pub mod aom_dsp
 pub mod aom_dsp::blocksize
@@ -847,6 +847,20 @@ pub fn aom_dsp::entropy::lr::count_wiener_bits(usize, &aom_dsp::entropy::lr::Wie
 pub fn aom_dsp::entropy::lr::lr_corners_in_sb(&aom_dsp::entropy::lr::LrFrameConfig, usize, usize, usize, i32, i32, i32, i32) -> core::option::Option<(i32, i32, i32, i32)>
 pub fn aom_dsp::entropy::lr::read_lr_unit(&mut aom_dsp::entropy::dec::OdEcDec<'_>, u8, usize, &mut aom_dsp::entropy::lr::LrRefState, &mut [u16], &mut [u16], &mut [u16]) -> aom_dsp::entropy::lr::LrUnitInfo
 pub fn aom_dsp::entropy::lr::write_lr_unit(&mut aom_dsp::entropy::enc::OdEcEnc, &aom_dsp::entropy::lr::LrUnitInfo, u8, usize, &mut aom_dsp::entropy::lr::LrRefState, &mut [u16], &mut [u16], &mut [u16], bool)
+pub mod aom_dsp::entropy::motion_field
+pub struct aom_dsp::entropy::motion_field::MotionFieldReference<'a>
+pub aom_dsp::entropy::motion_field::MotionFieldReference::intra_only: bool
+pub aom_dsp::entropy::motion_field::MotionFieldReference::mi_cols: i32
+pub aom_dsp::entropy::motion_field::MotionFieldReference::mi_rows: i32
+pub aom_dsp::entropy::motion_field::MotionFieldReference::mvs: &'a [aom_dsp::entropy::motion_field::MvRefCell]
+pub aom_dsp::entropy::motion_field::MotionFieldReference::order_hint: i32
+pub aom_dsp::entropy::motion_field::MotionFieldReference::ref_order_hints: [i32; 8]
+pub struct aom_dsp::entropy::motion_field::MvRefCell
+pub aom_dsp::entropy::motion_field::MvRefCell::col: i16
+pub aom_dsp::entropy::motion_field::MvRefCell::ref_frame: i8
+pub aom_dsp::entropy::motion_field::MvRefCell::row: i16
+pub fn aom_dsp::entropy::motion_field::setup_motion_field(i32, i32, i32, i32, &[core::option::Option<aom_dsp::entropy::motion_field::MotionFieldReference<'_>>; 7]) -> alloc::vec::Vec<aom_dsp::entropy::dv_ref::TplMvRef>
+pub fn aom_dsp::entropy::motion_field::store_frame_mvs(&mut [aom_dsp::entropy::motion_field::MvRefCell], i32, (i32, i32), (i32, i32), [i32; 2], [(i32, i32); 2], &[i8; 8])
 pub mod aom_dsp::entropy::obu
 pub struct aom_dsp::entropy::obu::ObuHeader
 pub aom_dsp::entropy::obu::ObuHeader::header_len: usize
@@ -1135,6 +1149,7 @@ pub fn aom_dsp::entropy::partition::write_inter_prefix(&mut aom_dsp::entropy::en
 pub fn aom_dsp::entropy::partition::write_inter_segment_id(&mut aom_dsp::entropy::enc::OdEcEnc, bool, bool, bool, bool, bool, i32, &mut [u16], &mut [u16], bool, i32, i32, i32)
 pub fn aom_dsp::entropy::partition::write_inter_txfm_size(&mut aom_dsp::entropy::enc::OdEcEnc, &mut [[u16; 3]], usize, &[usize; 16], i32, i32, &mut [u8], &mut [u8], usize)
 pub fn aom_dsp::entropy::partition::write_interintra_info(&mut aom_dsp::entropy::enc::OdEcEnc, bool, i32, &mut [u16], i32, &mut [u16], bool, i32, &mut [u16], i32, &mut [u16])
+pub fn aom_dsp::entropy::partition::write_intra_block_mode_info_fc(&mut aom_dsp::entropy::enc::OdEcEnc, &aom_dsp::entropy::partition::MbModeInfoKf, &mut aom_dsp::entropy::partition::KfFrameContext, &aom_dsp::entropy::partition::KfBlockState, &mut [u16], bool, bool, bool, core::option::Option<aom_dsp::entropy::partition::PaletteNbrKf>, core::option::Option<aom_dsp::entropy::partition::PaletteNbrKf>)
 pub fn aom_dsp::entropy::partition::write_intra_prediction_modes(&mut aom_dsp::entropy::enc::OdEcEnc, i32, usize, &mut [u16], i32, &mut [u16], bool, bool, i32, bool, i32, i32, i32, &mut [u16], &mut [u16], &mut [[u16; 17]; 6], &mut [u16], bool, i32, [i32; 2], &[u16], i32, bool, &[u16], [i32; 2], bool, &[u16], [i32; 2], &mut [u16], &mut [u16], &mut [u16], &mut [u16], bool, i32, i32, &mut [u16], &mut [u16])
 pub fn aom_dsp::entropy::partition::write_intra_uv_and_angle_delta(&mut aom_dsp::entropy::enc::OdEcEnc, bool, bool, i32, bool, usize, i32, i32, i32, &mut [u16], &mut [u16], &mut [[u16; 17]; 6], &mut [u16])
 pub fn aom_dsp::entropy::partition::write_intra_uv_mode(&mut aom_dsp::entropy::enc::OdEcEnc, &mut [u16], i32, bool)
@@ -1759,6 +1774,7 @@ pub const aom_dsp::txb::TX_PAD_HOR: usize
 pub const aom_dsp::txb::TX_TYPES: usize [also: aom_dsp::transform::txfm2d]
 pub const aom_dsp::txb::TX_TYPE_TO_CLASS: [aom_dsp::txb::TxClass; 16]
 pub static aom_dsp::txb::SCAN_ORDERS: [[(&[i16], &[i16]); 16]; 19]
+pub fn aom_dsp::txb::adapt_chroma_coeffs_txb(&mut [u16], &[i32], usize, usize, usize, usize, usize)
 pub fn aom_dsp::txb::adjusted_tx_size(usize) -> usize
 pub fn aom_dsp::txb::coeff_cost_eob(usize, i32, usize, usize, usize, &aom_dsp::txb::CoeffCostTables<'_>, u32, aom_dsp::txb::TxClass) -> i32
 pub fn aom_dsp::txb::coeff_cost_general(bool, usize, i32, usize, usize, usize, &aom_dsp::txb::CoeffCostTables<'_>, u32, aom_dsp::txb::TxClass, &[u8]) -> i32
@@ -1804,7 +1820,7 @@ pub macro aom_dsp::trace_focus!
 pub macro aom_dsp::trace_on!
 pub macro aom_dsp::trace_out!
 
-## trait impls (76 types)
+## trait impls (78 types)
 
 F: aom_dsp::entropy::dv_ref::DvNbr> aom_dsp::entropy::dv_ref::DvGrid
 aom_dsp::census::Counts: Clone, Debug, Eq, PartialEq
@@ -1842,6 +1858,8 @@ aom_dsp::entropy::lr::LrRefState: Clone, Debug, Default
 aom_dsp::entropy::lr::LrUnitInfo: Clone, Copy, Debug, Default, Eq, PartialEq
 aom_dsp::entropy::lr::SgrprojInfoLr: Clone, Copy, Debug, Default, Eq, PartialEq
 aom_dsp::entropy::lr::WienerInfoLr: Clone, Copy, Debug, Default, Eq, PartialEq
+aom_dsp::entropy::motion_field::MotionFieldReference<'a>: Clone, Copy
+aom_dsp::entropy::motion_field::MvRefCell: Clone, Copy, Debug, Default
 aom_dsp::entropy::obu::ObuHeader: Clone, Copy, Debug, Eq, PartialEq
 aom_dsp::entropy::partition::KfBlockState: Clone, Debug
 aom_dsp::entropy::partition::KfCdfs: Clone, Debug
@@ -1885,7 +1903,7 @@ u8: aom_dsp::cdef::frame::CdefPixel, aom_dsp::restore::pick::LrPixel
 
 ## auto traits
 
-88 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+90 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 aom_dsp::loopfilter::frame::LfFrameBuf<'a>: !UnwindSafe
 aom_dsp::loopfilter::frame::LfFrameBufU8<'a>: !UnwindSafe
 aom_dsp::restore::frame::LrPlaneInput<'a>: !UnwindSafe

@@ -241,6 +241,32 @@ pub fn highbd_upsampled_pred(
     subpel_y_q3: usize,
     bd: u32,
 ) -> Vec<u16> {
+    highbd_upsampled_pred_with_filter(
+        refb,
+        ref_off,
+        ref_stride,
+        w,
+        h,
+        subpel_x_q3,
+        subpel_y_q3,
+        bd,
+        &SUB_PEL_FILTERS_8,
+    )
+}
+
+/// The unscaled predictor accepts a padded interpolation kernel table.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn highbd_upsampled_pred_with_filter(
+    refb: &[u16],
+    ref_off: usize,
+    ref_stride: usize,
+    w: usize,
+    h: usize,
+    subpel_x_q3: usize,
+    subpel_y_q3: usize,
+    bd: u32,
+    filters: &[[i16; 8]; 16],
+) -> Vec<u16> {
     debug_assert!(subpel_x_q3 <= 7 && subpel_y_q3 <= 7);
     let mut dst = vec![0u16; w * h];
     let need_x = subpel_x_q3 != 0;
@@ -252,14 +278,14 @@ pub fn highbd_upsampled_pred(
             dst[y * w..y * w + w].copy_from_slice(&refb[s..s + w]);
         }
     } else if !need_y {
-        let kx = &SUB_PEL_FILTERS_8[subpel_x_q3 << 1];
+        let kx = &filters[subpel_x_q3 << 1];
         highbd_convolve8_horiz(refb, ref_off, ref_stride, &mut dst, w, w, h, kx, bd);
     } else if !need_x {
-        let ky = &SUB_PEL_FILTERS_8[subpel_y_q3 << 1];
+        let ky = &filters[subpel_y_q3 << 1];
         highbd_convolve8_vert(refb, ref_off, ref_stride, &mut dst, w, w, h, ky, bd);
     } else {
-        let kx = &SUB_PEL_FILTERS_8[subpel_x_q3 << 1];
-        let ky = &SUB_PEL_FILTERS_8[subpel_y_q3 << 1];
+        let kx = &filters[subpel_x_q3 << 1];
+        let ky = &filters[subpel_y_q3 << 1];
         // intermediate_height = (((h - 1) * 8 + subpel_y_q3) >> 3) + taps,
         // which is h + 7 for every subpel_y_q3 in 1..=7.
         let inter_h = h + SUBPEL_TAPS - 1;

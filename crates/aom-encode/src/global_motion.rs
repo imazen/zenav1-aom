@@ -26,15 +26,16 @@
 //! `force_wmtype`, `warp_error`, `get_warp_error`) through the exported
 //! `av1_refine_integerized_param`, which drives all four.
 //!
-//! **NOT here:** the high-bit-depth error path (`highbd_warp_error`,
-//! `highbd_segmented_frame_error` is present but `highbd_warp_error` is not),
-//! and the `global_motion_facade.c` driver that decides WHICH models to try.
-//! [`refine_integerized_param`] is lowbd-only and says so at its signature.
+//! The encoder combines these metrics with dense inverse-search flow and a
+//! fixed-point rotzoom model for each eligible reference frame.
 //!
 //! # Differential coverage
 //! `tests/global_motion_diff.rs`, tier 1 against the real exported C.
 
 use aom_dsp::inter::warp::WarpedMotionParams;
+
+mod disflow;
+mod ransac;
 
 /// `WARPEDMODEL_PREC_BITS` (av1/common/mv.h).
 const WARPEDMODEL_PREC_BITS: i32 = 16;
@@ -426,6 +427,22 @@ pub fn warp_error(
     p_height: usize,
     best_error: i64,
 ) -> i64 {
+    warp_error_at_depth(wm, p, p_col, p_row, p_width, p_height, best_error, 8, None)
+        .expect("no cancellation token")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn warp_error_at_depth(
+    wm: &WarpedMotionParams,
+    p: &WarpErrorParams<'_>,
+    p_col: usize,
+    p_row: usize,
+    p_width: usize,
+    p_height: usize,
+    best_error: i64,
+    bit_depth: u8,
+    stop: Option<&dyn enough::Stop>,
+) -> Result<i64, enough::StopReason> {
     let error_bsize_w = p_width.min(WARP_ERROR_BLOCK);
     let error_bsize_h = p_height.min(WARP_ERROR_BLOCK);
     let mut gm_sumerr = 0i64;
@@ -433,6 +450,9 @@ pub fn warp_error(
 
     let mut i = p_row;
     while i < p_row + p_height {
+        if let Some(stop) = stop {
+            stop.check()?;
+        }
         let mut j = p_col;
         while j < p_col + p_width {
             let seg_x = j >> WARP_ERROR_BLOCK_LOG;
@@ -457,26 +477,65 @@ pub fn warp_error(
             }
             let warp_w = warp_w_i as usize;
             let warp_h = warp_h_i as usize;
-            aom_dsp::inter::warp::warp_affine(
-                &wm.wmmat,
-                p.refp,
-                p.ref_width,
-                p.ref_height,
-                p.ref_stride,
-                &mut tmp,
-                0,
-                WARP_ERROR_BLOCK,
-                j as i32,
-                i as i32,
-                warp_w,
-                warp_h,
-                p.subsampling_x,
-                p.subsampling_y,
-                wm.alpha,
-                wm.beta,
-                wm.gamma,
-                wm.delta,
-            );
+            if bit_depth == 8 {
+                aom_dsp::inter::warp::warp_affine(
+                    &wm.wmmat,
+                    p.refp,
+                    p.ref_width,
+                    p.ref_height,
+                    p.ref_stride,
+                    &mut tmp,
+                    0,
+                    WARP_ERROR_BLOCK,
+                    j as i32,
+                    i as i32,
+                    warp_w,
+                    warp_h,
+                    p.subsampling_x,
+                    p.subsampling_y,
+                    wm.alpha,
+                    wm.beta,
+                    wm.gamma,
+                    wm.delta,
+                );
+            } else {
+                use aom_dsp::inter::{
+                    single_ref_rounds,
+                    warp::{WarpConvolveParams, highbd_warp_affine},
+                };
+                let (round_0, round_1) = single_ref_rounds(u32::from(bit_depth));
+                highbd_warp_affine(
+                    &wm.wmmat,
+                    p.refp,
+                    p.ref_width,
+                    p.ref_height,
+                    p.ref_stride,
+                    &mut tmp,
+                    WARP_ERROR_BLOCK,
+                    &mut [],
+                    0,
+                    j as i32,
+                    i as i32,
+                    warp_w,
+                    warp_h,
+                    p.subsampling_x,
+                    p.subsampling_y,
+                    u32::from(bit_depth),
+                    &WarpConvolveParams {
+                        round_0,
+                        round_1,
+                        is_compound: false,
+                        do_average: false,
+                        use_dist_wtd_comp_avg: false,
+                        fwd_offset: 0,
+                        bck_offset: 0,
+                    },
+                    wm.alpha,
+                    wm.beta,
+                    wm.gamma,
+                    wm.delta,
+                );
+            }
             gm_sumerr += i64::from(generic_sad(
                 &tmp,
                 0,
@@ -488,13 +547,13 @@ pub fn warp_error(
                 warp_h,
             ));
             if gm_sumerr > best_error {
-                return i64::MAX;
+                return Ok(i64::MAX);
             }
             j += WARP_ERROR_BLOCK;
         }
         i += WARP_ERROR_BLOCK;
     }
-    gm_sumerr
+    Ok(gm_sumerr)
 }
 
 /// `get_warp_error` (global_motion.c:341), lowbd: recompute the model's shear
@@ -548,10 +607,45 @@ pub fn refine_integerized_param(
     ref_frame_error: i64,
     gm_erroradv_tr: f64,
 ) -> i64 {
+    refine_params_at_depth(
+        wm,
+        wmtype,
+        p,
+        (d_width, d_height),
+        n_refinements,
+        ref_frame_error,
+        gm_erroradv_tr,
+        8,
+        None,
+    )
+    .expect("no cancellation token")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refine_params_at_depth(
+    wm: &mut WarpedMotionParams,
+    wmtype: u8,
+    p: &WarpErrorParams<'_>,
+    (d_width, d_height): (usize, usize),
+    n_refinements: i32,
+    ref_frame_error: i64,
+    gm_erroradv_tr: f64,
+    bit_depth: u8,
+    stop: Option<&dyn enough::Stop>,
+) -> Result<i64, enough::StopReason> {
     let border = ERRORADV_BORDER;
     let n_params = MAX_TRANS_MODEL_PARAMS[wmtype as usize];
     let p_width = d_width - 2 * border;
     let p_height = d_height - 2 * border;
+
+    let error = |wm: &mut WarpedMotionParams, budget| {
+        if !aom_dsp::inter::warp::get_shear_params(wm) {
+            return Ok(i64::MAX);
+        }
+        warp_error_at_depth(
+            wm, p, border, border, p_width, p_height, budget, bit_depth, stop,
+        )
+    };
 
     force_wmtype(wm, wmtype);
     wm.wmtype = get_wmtype(wm);
@@ -562,29 +656,13 @@ pub fn refine_integerized_param(
         // `f64::round` nor a truncation.
         let selection_threshold =
             (ref_frame_error as f64 * gm_erroradv_tr).round_ties_even() as i64;
-        return get_warp_error(
-            wm,
-            p,
-            border,
-            border,
-            p_width,
-            p_height,
-            selection_threshold,
-        );
+        return error(wm, selection_threshold);
     }
 
     let selection_threshold = (ref_frame_error as f64 * ERRORADV_EARLY_TR).round_ties_even() as i64;
-    let mut best_error = get_warp_error(
-        wm,
-        p,
-        border,
-        border,
-        p_width,
-        p_height,
-        selection_threshold,
-    );
+    let mut best_error = error(wm, selection_threshold)?;
     if best_error > selection_threshold {
-        return i64::MAX;
+        return Ok(i64::MAX);
     }
 
     let mut step = 1i32 << (n_refinements - 1);
@@ -597,7 +675,7 @@ pub fn refine_integerized_param(
             // Left.
             wm.wmmat[prm] = add_param_offset(prm, curr_param, -step);
             force_wmtype(wm, wmtype);
-            let step_error = get_warp_error(wm, p, border, border, p_width, p_height, best_error);
+            let step_error = error(wm, best_error)?;
             if step_error < best_error {
                 best_error = step_error;
                 best_param = wm.wmmat[prm];
@@ -607,7 +685,7 @@ pub fn refine_integerized_param(
             // Right.
             wm.wmmat[prm] = add_param_offset(prm, curr_param, step);
             force_wmtype(wm, wmtype);
-            let step_error = get_warp_error(wm, p, border, border, p_width, p_height, best_error);
+            let step_error = error(wm, best_error)?;
             if step_error < best_error {
                 best_error = step_error;
                 best_param = wm.wmmat[prm];
@@ -620,8 +698,7 @@ pub fn refine_integerized_param(
             while step_dir != 0 {
                 wm.wmmat[prm] = add_param_offset(prm, best_param, step * step_dir);
                 force_wmtype(wm, wmtype);
-                let step_error =
-                    get_warp_error(wm, p, border, border, p_width, p_height, best_error);
+                let step_error = error(wm, best_error)?;
                 if step_error < best_error {
                     best_error = step_error;
                     best_param = wm.wmmat[prm];
@@ -641,5 +718,199 @@ pub fn refine_integerized_param(
     // leaves `invalid` set rather than aborting, since only warp-able models
     // reach this point.
     let _ = aom_dsp::inter::warp::get_shear_params(wm);
-    best_error
+    Ok(best_error)
+}
+
+/// Frame-level global-motion estimator shared by the eligible references.
+pub(crate) struct GlobalMotionSearch<'a> {
+    source: &'a [u16],
+    dims: (usize, usize),
+    bit_depth: u8,
+    refinement_steps: i32,
+    erroradv_threshold: f64,
+    source_pyramid: disflow::FlowPyramid,
+    features: Vec<(i32, i32)>,
+}
+
+impl<'a> GlobalMotionSearch<'a> {
+    pub(crate) fn new(
+        source: &'a [u16],
+        dims: (usize, usize),
+        bit_depth: u8,
+        speed: i32,
+        threshold_index: i32,
+        stop: Option<&dyn enough::Stop>,
+    ) -> Result<Self, enough::StopReason> {
+        let source_pyramid = disflow::FlowPyramid::new(source, dims.0, dims, bit_depth, stop)?;
+        let features = source_pyramid.features(stop)?;
+        Ok(Self {
+            source,
+            dims,
+            bit_depth,
+            refinement_steps: match speed {
+                1 => 5,
+                2 => 2,
+                _ => 0,
+            },
+            erroradv_threshold: [0.65, 0.3, 0.2][threshold_index as usize],
+            source_pyramid,
+            features,
+        })
+    }
+
+    pub(crate) fn trial(
+        &self,
+        reference: &crate::inter_frame::RefFrame,
+        previous: &aom_dsp::entropy::header::WarpedMotionParams,
+        allow_hp: bool,
+        stop: Option<&dyn enough::Stop>,
+    ) -> Result<WarpedMotionParams, enough::StopReason> {
+        use aom_dsp::entropy::{header::write_global_motion_params, wb::WriteBitBuffer};
+
+        let identity = WarpedMotionParams {
+            wmmat: IDENTITY_HEADER.wmmat,
+            ..Default::default()
+        };
+        let (width, height) = self.dims;
+        if self.features.len() < 10 || (reference.width, reference.height) != self.dims {
+            return Ok(identity);
+        }
+        let pyramid = disflow::FlowPyramid::new(
+            &reference.y,
+            reference.stride,
+            self.dims,
+            self.bit_depth,
+            stop,
+        )?;
+        let Some(model) = self
+            .source_pyramid
+            .estimate(&pyramid, &self.features, stop)?
+        else {
+            return Ok(identity);
+        };
+        let mut wm = convert_model_to_params(&model.params);
+        if wm.wmtype <= TRANSLATION || !aom_dsp::inter::warp::get_shear_params(&mut wm) {
+            return Ok(identity);
+        }
+        let seg_width = width.div_ceil(WARP_ERROR_BLOCK);
+        let seg_height = height.div_ceil(WARP_ERROR_BLOCK);
+        let inliers = model
+            .inliers
+            .into_iter()
+            .flat_map(|(x, y)| [x, y])
+            .collect::<Vec<_>>();
+        let segments =
+            compute_feature_segmentation_map(seg_width, seg_height, &inliers, inliers.len() / 2);
+        let reference_error = highbd_segmented_frame_error(
+            &reference.y,
+            reference.stride,
+            self.source,
+            width,
+            width,
+            height,
+            i32::from(self.bit_depth),
+            &segments,
+            seg_width,
+        );
+        if reference_error == 0 {
+            return Ok(identity);
+        }
+        let input = WarpErrorParams {
+            refp: &reference.y,
+            ref_width: width,
+            ref_height: height,
+            ref_stride: reference.stride,
+            dst: self.source,
+            dst_stride: width,
+            subsampling_x: 0,
+            subsampling_y: 0,
+            segment_map: &segments,
+            segment_map_stride: seg_width,
+        };
+        let wmtype = wm.wmtype;
+        let warp_error = refine_params_at_depth(
+            &mut wm,
+            wmtype,
+            &input,
+            self.dims,
+            self.refinement_steps,
+            reference_error,
+            self.erroradv_threshold,
+            self.bit_depth,
+            stop,
+        )?;
+        if wm.wmtype <= TRANSLATION {
+            return Ok(identity);
+        }
+        let mut bits = WriteBitBuffer::new();
+        write_global_motion_params(
+            &mut bits,
+            &aom_dsp::entropy::header::WarpedMotionParams {
+                wmtype: wm.wmtype,
+                wmmat: wm.wmmat,
+            },
+            previous,
+            allow_hp,
+        );
+        // The model's signaling-cost threshold excludes the two type flags.
+        let params_cost = ((bits.bit_len() - 2) as i32) << 9;
+        let fraction = warp_error as f64 / reference_error as f64;
+        Ok(
+            if is_enough_erroradvantage(fraction, params_cost, self.erroradv_threshold) {
+                wm
+            } else {
+                identity
+            },
+        )
+    }
+}
+
+pub(crate) const IDENTITY_HEADER: aom_dsp::entropy::header::WarpedMotionParams =
+    aom_dsp::entropy::header::WarpedMotionParams {
+        wmtype: IDENTITY,
+        wmmat: [0, 0, 1 << 16, 0, 0, 1 << 16],
+    };
+
+/// The frame warp expressed as a 1/8-pel vector at the coding block center.
+pub(crate) fn block_motion_vector(
+    model: &WarpedMotionParams,
+    (mi_row, mi_col): (i32, i32),
+    bsize: usize,
+    allow_hp: bool,
+    force_integer: bool,
+) -> (i32, i32) {
+    if model.wmtype == IDENTITY {
+        return (0, 0);
+    }
+    let [a, b, c, d, e, f] = model.wmmat;
+    let (row, col) = if model.wmtype == TRANSLATION {
+        // AV1's translation-only syntax assigns the two axes in this order.
+        (a >> 13, b >> 13)
+    } else {
+        let x = mi_col * 4 + (crate::tx_search::BLK_W_B[bsize] / 2) as i32 - 1;
+        let y = mi_row * 4 + (crate::tx_search::BLK_H_B[bsize] / 2) as i32 - 1;
+        let precision = if allow_hp { 13 } else { 14 };
+        let round = |v: i32| {
+            let scaled = ((v.abs() + (1 << (precision - 1))) >> precision) << i32::from(!allow_hp);
+            scaled * v.signum()
+        };
+        (
+            round(e * x + (f - (1 << 16)) * y + b),
+            round((c - (1 << 16)) * x + d * y + a),
+        )
+    };
+    let lower = |v: i32| {
+        let fraction = v % 8;
+        if force_integer {
+            v - fraction
+                + if fraction.abs() > 4 {
+                    8 * fraction.signum()
+                } else {
+                    0
+                }
+        } else {
+            v
+        }
+    };
+    (lower(row), lower(col))
 }

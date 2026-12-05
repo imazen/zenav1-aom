@@ -2,31 +2,11 @@
 //!
 //! C: `av1_rd_pick_inter_mode_sb` (`av1/encoder/rdopt.c` ~6180) →
 //! `handle_inter_mode` (`:3063`), reduced to the INTER-ENCODE-ROADMAP §3
-//! envelope AND to the SKIP arm.
+//! envelope.
 //!
-//! # SCOPE — what this does and does NOT do
-//!
-//! Implemented (rung 1 of the roadmap ladder — the zero-MV translational P):
-//! - the three **search-free** single-reference modes `NEARESTMV`, `NEARMV`,
-//!   `GLOBALMV`, whose MVs come from [`aom_dsp::entropy::dv_ref::find_inter_mv_refs`]
-//!   rather than a motion search;
-//! - the **SKIP** arm only (`skip_txfm = 1`, zero residual coded), gated on
-//!   `predict_skip_txfm` — C's own fast-path predicate;
-//! - `SIMPLE_TRANSLATION` motion mode, `LAST_FRAME` single reference, no
-//!   compound, no interintra, no DRL beyond index 0.
-//!
-//! NOT implemented here (each a named later rung / chunk):
-//! - **`NEWMV`** — the motion search (`inter_me::single_motion_search`) is
-//!   ported and real-C-locked, but wiring it needs the MV coder in the pack and
-//!   the DRL loop; rung 2.
-//! - **the COEFF arm** — a nonzero-residual inter block needs
-//!   `av1_txfm_search`'s tx path. When the block does not predict-skip this
-//!   function returns `None` (declines the candidate) rather than emitting a
-//!   block it cannot code exactly. A declined candidate means intra wins the
-//!   leaf, which makes the byte gate FAIL LOUDLY rather than silently produce a
-//!   wrong bitstream.
-//! - compound / OBMC / warp / interintra / global-motion estimation — all
-//!   CLI-disabled in the §3 config and structurally absent from the search.
+//! The single-reference path evaluates `NEARESTMV`, `NEARMV`, and `GLOBALMV`
+//! from the reference stack. GOOD speed 3 also runs `NEWMV` motion estimation
+//! and scores the resulting predictors with the uniform transform search.
 //!
 //! # Distortion convention
 //!
@@ -34,16 +14,53 @@
 //! `ROUND_POWER_OF_TWO(sse, 2*(bd-8)) << 4` — the same scaling the ported
 //! intrabc skip arm uses (`intrabc_search.rs`), so the inter RD is directly
 //! comparable against the assembled intra RD at the step-6 competition site.
+//! Fast-decode speed 3 weights the combined U/V distortion after scaling,
+//! using the per-transform-block normalization of the chroma RD search.
 
 use crate::inter_costs::{
-    cost_mv_ref, ref_cost_single_last, InterModeCosts, SingleRefCtx, GLOBALMV, LAST_FRAME,
-    NEARESTMV, NEARMV,
+    GLOBALMV, InterModeCosts, NEARESTMV, NEARMV, NEWMV, SingleRefCtx, cost_mv_ref, ref_cost_single,
 };
-use crate::inter_frame::RefFrame;
+use crate::inter_frame::{PredictionReferences, RefFrame};
+use crate::inter_pack::InterMotionSyntax;
+use crate::rdopt_obmc::{ObmcNeighbors, ObmcPrediction, ObmcSearch};
+use aom_dsp::entropy::dv_ref::{WarpSamples, select_samples};
+use aom_dsp::inter::warp::WarpedMotionParams;
+use std::sync::Arc;
 
 /// `SIMPLE_TRANSLATION` (enums.h:398) — the only motion mode the §3 config
 /// allows (`switchable_motion_mode = 0`, obmc/warp CLI-disabled).
 pub const SIMPLE_TRANSLATION: i32 = 0;
+
+/// Final block motion mode and the syntax ceiling derived from its neighbors.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlockMotionMode {
+    pub(crate) ceiling: u8,
+    pub(crate) warp: Option<WarpedMotionParams>,
+    pub(crate) use_global_warp: bool,
+    pub(crate) skip_interp_filter: bool,
+    pub(crate) obmc: Option<Arc<ObmcNeighbors>>,
+}
+
+impl BlockMotionMode {
+    pub(crate) fn symbol(&self) -> i32 {
+        if self.warp.is_some() && !self.use_global_warp {
+            2
+        } else if self.obmc.is_some() {
+            1
+        } else {
+            SIMPLE_TRANSLATION
+        }
+    }
+}
+
+pub(crate) struct MotionModeSearch<'a> {
+    pub(crate) ceiling: u8,
+    pub(crate) warp_samples: WarpSamples,
+    pub(crate) bias: crate::rdopt_single_state::MotionBiasCfg,
+    pub(crate) search_warped: bool,
+    pub(crate) winner_only: bool,
+    pub(crate) obmc: Option<&'a ObmcSearch<'a>>,
+}
 
 /// Everything the leaf inter search needs, mirroring
 /// [`crate::intrabc_search::IntrabcLeafArgs`]'s shape. The recon planes are NOT
@@ -72,6 +89,8 @@ pub struct InterLeafArgs<'a> {
 
     // --- the reference frame (frame 0's filtered, border-extended recon) ---
     pub ref_frame: &'a RefFrame,
+    /// Coded reference name (LAST through ALTREF).
+    pub ref_frame_id: i8,
 
     // --- ref-MV candidates (`find_inter_mv_refs`, already byte-exact vs C) ---
     /// `mode_context` for the inter-mode CDF/cost slices.
@@ -83,10 +102,15 @@ pub struct InterLeafArgs<'a> {
     /// `GLOBALMV`'s motion vector — identity global motion ⇒ `(0, 0)` in the §3
     /// config (`--enable-global-motion=0`).
     pub global_mv: (i32, i32),
-    /// `ref_mv_count` from the scan — a DRL index > 0 is only codeable for
-    /// NEARMV/NEWMV, which rung 1 does not use, so this only gates NEARMV's
-    /// availability.
+    pub(crate) global_warp: Option<WarpedMotionParams>,
+    pub(crate) global_wmtype: u8,
+    /// `enable_global_motion` allows GLOBALMV candidates even with identity motion.
+    pub enable_global_motion: bool,
+    /// `ref_mv_count` from the reference stack scan.
     pub ref_mv_count: i32,
+    /// Motion search state and the local dynamic reference list when enabled.
+    pub motion_search: Option<InterMotionSearch<'a>>,
+    pub(crate) motion_mode: Option<MotionModeSearch<'a>>,
 
     // --- RD inputs ---
     pub rdmult: i32,
@@ -103,6 +127,8 @@ pub struct InterLeafArgs<'a> {
     pub intra_inter_ctx: i32,
     /// The six `av1_get_pred_context_single_ref_pN` contexts.
     pub single_ref_ctx: SingleRefCtx,
+    /// Search-time single/compound symbol cost, excluded from final syntax.
+    pub single_comp_mode_rate: i32,
 
     // --- the switchable interp-filter RATE model (crate::interp_rd) ---
     /// `mode_costs->switchable_interp_costs`.
@@ -111,14 +137,56 @@ pub struct InterLeafArgs<'a> {
     pub interp_ctx: usize,
     /// `sf->interp_sf.use_more_sharp_interp` (GOOD base: `!boosted`).
     pub use_more_sharp_interp: bool,
+    /// `sf->hl_sf.weighted_chroma_distortion`: merge U/V distortion at 15/16.
+    pub weighted_chroma_distortion: bool,
     /// The AC dequant `dequant_QTX[1]` (raw, pre `dequant_shift`) — identical
     /// across planes in the §3 zero-delta-q header; the curvefit qstep input.
     pub dequant_ac: i32,
+    /// Full transform evaluation after skip prediction declines.
+    pub transform_search: Option<InterTransformSearch<'a>>,
 }
 
-/// The winning inter candidate — C's `best_mbmi` reduced to the fields the §3
-/// skip-only envelope actually codes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The shared motion predictor state and the reference stack for one leaf.
+pub struct InterMotionSearch<'a> {
+    pub(crate) model: &'a crate::inter_partition::InterPartitionModel,
+    pub(crate) costs: &'a crate::intrabc_search::DvCosts,
+    pub(crate) precision: i32,
+    pub(crate) stack: [(i32, i32); 4],
+    pub(crate) weight: [u16; 4],
+}
+
+/// Neighbor contexts and quantization state for inter transform search.
+pub struct InterTransformSearch<'a> {
+    env: &'a crate::encode_sb::SbEncodeEnv<'a>,
+    pub(crate) cpu_used: i32,
+    above_ectx: &'a [Vec<i8>; 3],
+    left_ectx: &'a [[i8; 32]; 3],
+    above_tctx: &'a [u8],
+    left_tctx: &'a [u8],
+    pub(crate) sub8x8_chroma_motion: Option<Sub8x8ChromaMotion>,
+}
+
+impl<'a> InterTransformSearch<'a> {
+    pub(crate) fn new(
+        env: &'a crate::encode_sb::SbEncodeEnv<'a>,
+        tile: &'a crate::encode_sb::TileCtxState,
+        cpu_used: i32,
+        sub8x8_chroma_motion: Option<Sub8x8ChromaMotion>,
+    ) -> Self {
+        Self {
+            env,
+            cpu_used,
+            above_ectx: &tile.above_ectx,
+            left_ectx: &tile.left_ectx,
+            above_tctx: &tile.above_tctx,
+            left_tctx: &tile.left_tctx,
+            sub8x8_chroma_motion,
+        }
+    }
+}
+
+/// The winning single-reference inter candidate.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InterBest {
     /// `mbmi->mode` (`NEARESTMV` / `NEARMV` / `GLOBALMV`).
     pub mode: i32,
@@ -128,6 +196,8 @@ pub struct InterBest {
     /// the neighbour grid: it feeds later blocks'
     /// `av1_get_pred_context_switchable_interp`.
     pub interp_filter: u8,
+    /// Motion-mode decision accompanying the reference and MV.
+    pub motion_mode: BlockMotionMode,
     /// `mbmi->ref_frame[0]` — always `LAST_FRAME` here.
     pub ref_frame0: i8,
     /// `mbmi->mv[0]`, 1/8-pel.
@@ -135,14 +205,24 @@ pub struct InterBest {
     pub mv_col: i32,
     /// The `mode_context` the rate was priced against (frozen for the pack).
     pub mode_context: i32,
-    /// `mbmi->skip_txfm` — always true in this scope.
+    /// Dynamic reference and coded motion vector information.
+    pub motion: Option<InterMotionSyntax>,
+    /// `mbmi->skip_txfm`.
     pub skip_txfm: bool,
-    /// `rd_stats->rate` = ref cost + mode cost + `skip_txfm_cost[ctx][1]`.
+    /// The mode search found no nonzero transform coefficients.
+    pub skippable: bool,
+    /// Luma transform types for a coded residual, in mi raster order.
+    pub tx_type_map: Vec<u8>,
+    pub(crate) inter_tx_size: [usize; 16],
+    /// `rd_stats->rate`, including residual syntax.
     pub rate: i32,
-    /// `rd_stats->dist` = the scaled prediction SSE.
+    /// `rd_stats->dist` for the selected residual decision.
     pub dist: i64,
     /// `RDCOST(rdmult, rate, dist)`.
     pub rdcost: i64,
+    /// `best_inter_yrd`, used to bound intra luma candidates before chroma search.
+    pub(crate) luma_rdcost: i64,
+    mode_rate: i32,
 }
 
 /// `RDCOST` (`av1/encoder/rd.h`): `((rdmult * rate) >> 9) + (dist << 4)` in the
@@ -184,6 +264,254 @@ pub(crate) fn copy_colocated(
         for c in 0..w {
             dst[d + c] = refp[s + (x + c).min(ref_w - 1)];
         }
+    }
+}
+
+/// Rebuild the single-reference predictor used for both RD and reconstruction.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn predict_inter_plane(
+    reference: &RefFrame,
+    plane: usize,
+    origin: (usize, usize),
+    size: (usize, usize),
+    mv: (i32, i32),
+    subsampling: (usize, usize),
+    filter: u8,
+    bd: u8,
+    dst: &mut [u16],
+    stride: usize,
+) {
+    predict_inter_plane_with_warp(
+        reference,
+        plane,
+        origin,
+        size,
+        mv,
+        subsampling,
+        filter,
+        bd,
+        None,
+        dst,
+        stride,
+    );
+}
+
+pub(crate) fn predict_inter_plane_with_warp(
+    reference: &RefFrame,
+    plane: usize,
+    origin: (usize, usize),
+    size: (usize, usize),
+    mv: (i32, i32),
+    subsampling: (usize, usize),
+    filter: u8,
+    bd: u8,
+    warp: Option<&WarpedMotionParams>,
+    dst: &mut [u16],
+    stride: usize,
+) {
+    use aom_dsp::inter::{build_inter_predictor, scale::ScaleFactors};
+
+    let (pixels, ref_stride, ref_w, ref_h) = match plane {
+        0 => (
+            &reference.y,
+            reference.stride,
+            reference.width,
+            reference.height,
+        ),
+        1 => (
+            &reference.u,
+            reference.stride_uv,
+            reference.width_uv,
+            reference.height_uv,
+        ),
+        _ => (
+            &reference.v,
+            reference.stride_uv,
+            reference.width_uv,
+            reference.height_uv,
+        ),
+    };
+    if let Some(wm) = warp.filter(|_| size.0.min(size.1) >= 8) {
+        use aom_dsp::inter::{
+            single_ref_rounds,
+            warp::{WarpConvolveParams, highbd_warp_affine, warp_affine},
+        };
+        let (x, y) = (origin.0 as i32, origin.1 as i32);
+        let (width, height) = size;
+        let (ss_x, ss_y) = subsampling;
+        if bd == 8 {
+            warp_affine(
+                &wm.wmmat, pixels, ref_w, ref_h, ref_stride, dst, 0, stride, x, y, width, height,
+                ss_x, ss_y, wm.alpha, wm.beta, wm.gamma, wm.delta,
+            );
+        } else {
+            let (round_0, round_1) = single_ref_rounds(u32::from(bd));
+            highbd_warp_affine(
+                &wm.wmmat,
+                pixels,
+                ref_w,
+                ref_h,
+                ref_stride,
+                dst,
+                stride,
+                &mut [],
+                0,
+                x,
+                y,
+                width,
+                height,
+                ss_x,
+                ss_y,
+                u32::from(bd),
+                &WarpConvolveParams {
+                    round_0,
+                    round_1,
+                    is_compound: false,
+                    do_average: false,
+                    use_dist_wtd_comp_avg: false,
+                    fwd_offset: 0,
+                    bck_offset: 0,
+                },
+                wm.alpha,
+                wm.beta,
+                wm.gamma,
+                wm.delta,
+            );
+        }
+        return;
+    }
+    if mv == (0, 0) {
+        copy_colocated(
+            pixels, ref_stride, ref_w, ref_h, origin.0, origin.1, size.0, size.1, dst, stride,
+        );
+        return;
+    }
+    let sf = ScaleFactors::for_frame(ref_w as i32, ref_h as i32, ref_w as i32, ref_h as i32);
+    build_inter_predictor(
+        pixels,
+        ref_stride,
+        ref_w,
+        ref_h,
+        dst,
+        0,
+        stride,
+        origin.0,
+        origin.1,
+        size.0,
+        size.1,
+        mv.0,
+        mv.1,
+        mv.0,
+        mv.1,
+        subsampling.0,
+        subsampling.1,
+        usize::from(filter),
+        usize::from(filter),
+        u32::from(bd),
+        &sf,
+    );
+}
+
+/// Motion of the already coded luma blocks sharing a sub-8x8 chroma block.
+#[derive(Clone, Copy, Debug)]
+pub struct Sub8x8ChromaMotion {
+    neighbors: [(i16, i16, u8, i8); 3],
+    cols: u8,
+    rows: u8,
+}
+
+impl Sub8x8ChromaMotion {
+    pub(crate) fn from_neighbors(
+        bsize: usize,
+        (ss_x, ss_y): (usize, usize),
+        cell: impl Fn(i32, i32) -> crate::intrabc_search::DvCell,
+    ) -> Option<Self> {
+        use crate::tx_search::{MI_SIZE_HIGH_B, MI_SIZE_WIDE_B};
+
+        let cols = 1 + usize::from(MI_SIZE_WIDE_B[bsize] == 1 && ss_x != 0);
+        let rows = 1 + usize::from(MI_SIZE_HIGH_B[bsize] == 1 && ss_y != 0);
+        if cols * rows == 1 {
+            return None;
+        }
+        let mut neighbors = [(0, 0, 0, 0); 3];
+        for (i, neighbor) in neighbors[..cols * rows - 1].iter_mut().enumerate() {
+            let row = (i / cols + 1) as i32 - rows as i32;
+            let col = (i % cols + 1) as i32 - cols as i32;
+            let d = cell(row, col);
+            if d.use_intrabc || d.ref_frame0 <= 0 || d.ref_frame1 > 0 {
+                return None;
+            }
+            *neighbor = (d.dv_row, d.dv_col, d.interp_filter, d.ref_frame0);
+        }
+        Some(Self {
+            neighbors,
+            cols: cols as u8,
+            rows: rows as u8,
+        })
+    }
+}
+
+/// Build a chroma predictor with each covering luma block's motion when all
+/// of them use inter prediction. Mixed intra/inter groups use the current MV.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn predict_inter_chroma(
+    reference: &RefFrame,
+    references: Option<&PredictionReferences<'_>>,
+    plane: usize,
+    (x, y): (usize, usize),
+    (width, height): (usize, usize),
+    mv: (i32, i32),
+    subsampling: (usize, usize),
+    filter: u8,
+    bd: u8,
+    shared: Option<Sub8x8ChromaMotion>,
+    warp: Option<&WarpedMotionParams>,
+    dst: &mut [u16],
+) {
+    if let Some(shared) = shared {
+        let (cols, rows) = (usize::from(shared.cols), usize::from(shared.rows));
+        let count = cols * rows;
+        let bw = width / cols;
+        let bh = height / rows;
+        for i in 0..count {
+            let bx = i % cols * bw;
+            let by = i / cols * bh;
+            let (mv, filter, reference) = if i + 1 == count {
+                (mv, filter, reference)
+            } else {
+                let (row, col, filter, reference_id) = shared.neighbors[i];
+                let reference = references
+                    .and_then(|refs| refs[(reference_id - 1) as usize])
+                    .expect("covering block's reference must be available");
+                ((i32::from(row), i32::from(col)), filter, reference)
+            };
+            predict_inter_plane(
+                reference,
+                plane,
+                (x + bx, y + by),
+                (bw, bh),
+                mv,
+                subsampling,
+                filter,
+                bd,
+                &mut dst[by * width + bx..],
+                width,
+            );
+        }
+    } else {
+        predict_inter_plane_with_warp(
+            reference,
+            plane,
+            (x, y),
+            (width, height),
+            mv,
+            subsampling,
+            filter,
+            bd,
+            warp,
+            dst,
+            width,
+        );
     }
 }
 
@@ -230,8 +558,8 @@ fn residual_full(
     out.resize(w * h, 0);
     for r in 0..vis_h {
         for c in 0..vis_w {
-            out[r * w + c] = (i32::from(src[src_off + r * src_stride + c])
-                - i32::from(pred[r * w + c])) as i16;
+            out[r * w + c] =
+                (i32::from(src[src_off + r * src_stride + c]) - i32::from(pred[r * w + c])) as i16;
         }
     }
 }
@@ -246,6 +574,453 @@ fn scale_dist(sse: i64, bd: u8) -> i64 {
         sse
     };
     scaled << 4
+}
+
+/// Chroma SSE is rounded to the RD domain per transform block at high bit
+/// depth. The interpolation model still needs the raw plane total.
+fn highbd_chroma_error(
+    a: &InterLeafArgs<'_>,
+    src: &[u16],
+    pred: &[u16],
+    pred_stride: usize,
+    vis_w: usize,
+    vis_h: usize,
+) -> (i64, i64) {
+    let tx = crate::intra_uv_rd::av1_get_max_uv_txsize(a.bsize, a.ss_x, a.ss_y);
+    let tx_w = usize::from(aom_dsp::blocksize::TX_SIZE_WIDE[tx]);
+    let tx_h = usize::from(aom_dsp::blocksize::TX_SIZE_HIGH[tx]);
+    let mut raw_sse = 0;
+    let mut rd_sse = 0;
+    for row in (0..vis_h).step_by(tx_h) {
+        for col in (0..vis_w).step_by(tx_w) {
+            let sse = sse_visible(
+                src,
+                a.off_uv + row * a.stride + col,
+                a.stride,
+                &pred[row * pred_stride + col..],
+                pred_stride,
+                tx_w.min(vis_w - col),
+                tx_h.min(vis_h - row),
+            );
+            raw_sse += sse;
+            rd_sse += scale_dist(sse, a.bd);
+        }
+    }
+    (raw_sse, rd_sse)
+}
+
+struct ChromaBlock {
+    plane_bsize: usize,
+    width: usize,
+    height: usize,
+    vis_w: usize,
+    vis_h: usize,
+    x: usize,
+    y: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+struct MotionPrediction<'a> {
+    warp: Option<&'a WarpedMotionParams>,
+    obmc: Option<&'a ObmcPrediction>,
+    skip_interp_filter: bool,
+}
+
+impl MotionPrediction<'_> {
+    fn blend(self, plane: usize, dst: &mut [u16], stride: usize) {
+        if let Some(obmc) = self.obmc {
+            obmc.blend(plane, dst, stride);
+        }
+    }
+}
+
+impl ChromaBlock {
+    fn from_leaf(a: &InterLeafArgs<'_>, mi_w: usize, mi_h: usize) -> Option<Self> {
+        if a.monochrome || !a.is_chroma_ref {
+            return None;
+        }
+        let plane_bsize =
+            aom_dsp::entropy::partition::get_plane_block_size(a.bsize, a.ss_x, a.ss_y);
+        let width = crate::tx_search::BLK_W_B[plane_bsize];
+        let height = crate::tx_search::BLK_H_B[plane_bsize];
+        let (vis_w, vis_h, _, _) = crate::tx_search::max_block_units(
+            a.mi_cols,
+            a.mi_rows,
+            a.mi_col,
+            a.mi_row,
+            mi_w as i32,
+            mi_h as i32,
+            width,
+            height,
+            a.ss_x,
+            a.ss_y,
+        );
+        Some(Self {
+            plane_bsize,
+            width,
+            height,
+            vis_w: (vis_w * 4).min(width),
+            vis_h: (vis_h * 4).min(height),
+            x: (((a.mi_col - (a.mi_col & a.ss_x as i32)) as usize) * 4) >> a.ss_x,
+            y: (((a.mi_row - (a.mi_row & a.ss_y as i32)) as usize) * 4) >> a.ss_y,
+        })
+    }
+
+    fn predict(
+        &self,
+        a: &InterLeafArgs<'_>,
+        plane: usize,
+        pred: &mut Vec<u16>,
+        mv: (i32, i32),
+        filter: u8,
+        prediction: MotionPrediction<'_>,
+    ) {
+        pred.resize(self.width * self.height, 0);
+        predict_inter_chroma(
+            a.ref_frame,
+            a.transform_search
+                .as_ref()
+                .and_then(|ctx| ctx.env.ref_frame),
+            plane,
+            (self.x, self.y),
+            (self.width, self.height),
+            mv,
+            (a.ss_x, a.ss_y),
+            filter,
+            a.bd,
+            a.transform_search
+                .as_ref()
+                .and_then(|ctx| ctx.sub8x8_chroma_motion),
+            prediction.warp,
+            pred,
+        );
+        prediction.blend(plane, pred, self.width);
+    }
+}
+
+/// Rate and distortion from the joint luma/chroma transform decision.
+struct InterResidual {
+    rate: i32,
+    dist: i64,
+    luma_rate: i32,
+    luma_dist: i64,
+    skippable: bool,
+    tx_type_map: Vec<u8>,
+    inter_tx_size: [usize; 16],
+}
+
+#[derive(Clone)]
+struct InterLumaRd {
+    rate: i32,
+    dist: i64,
+    sse: i64,
+    skip_txfm: bool,
+    inter_tx_size: [usize; 16],
+    tx_type_map: Vec<u8>,
+}
+
+// tx_search.c stores the eight most recent successful luma searches for
+// MODE_EVAL. The remaining budget is tested again when a result is reused.
+type LumaRdRecord = std::collections::VecDeque<(u32, InterLumaRd)>;
+
+enum TransformRejection {
+    InvalidLuma,
+    OutsideBudget,
+}
+
+/// Choose luma transforms and compare coding the residual with skipping it.
+#[allow(clippy::too_many_arguments)]
+fn search_inter_transform(
+    a: &InterLeafArgs<'_>,
+    ctx: &InterTransformSearch<'_>,
+    pred_y: &[u16],
+    residual: &[i16],
+    chroma: Option<&ChromaBlock>,
+    mv: (i32, i32),
+    filter: u8,
+    prediction: MotionPrediction<'_>,
+    luma_skip_sse: Option<i64>,
+    mode_rate: i32,
+    best_rd: i64,
+    refine_winner: bool,
+    mut luma_record: Option<&mut LumaRdRecord>,
+) -> Result<InterResidual, TransformRejection> {
+    use crate::tx_search::{BLK_W_B, MAX_TXSIZE_RECT_LOOKUP, MI_SIZE_HIGH_B, MI_SIZE_WIDE_B};
+    use crate::var_tx::{
+        InterUvEnv, VarTxEnv, pick_recursive_tx_size_type_yrd, search_uniform_inter_tx,
+        txfm_uvrd_inter,
+    };
+
+    let env = ctx.env;
+    let col = a.mi_col as usize;
+    let row = (a.mi_row & 31) as usize;
+    let bw = BLK_W_B[a.bsize];
+    let mi_w = MI_SIZE_WIDE_B[a.bsize];
+    let mi_h = MI_SIZE_HIGH_B[a.bsize];
+    let skip_cost = a.skip_costs[a.skip_ctx];
+    let min_skip_rate = skip_cost[0].min(skip_cost[1]);
+    if rdcost(a.rdmult, mode_rate + min_skip_rate, 0) > best_rd {
+        return Err(TransformRejection::InvalidLuma);
+    }
+    let luma_budget = if best_rd == i64::MAX {
+        i64::MAX
+    } else {
+        best_rd - rdcost(a.rdmult, mode_rate, 0)
+    };
+    // Unboosted GOOD (speed_features.c). The winner pass uses pixel-domain
+    // distortion and removes the coefficient-opt threshold.
+    let coeff_opt_dist_threshold = if refine_winner {
+        u32::MAX
+    } else {
+        match ctx.cpu_used {
+            1 => 864,
+            2 => 432,
+            _ => 86,
+        }
+    };
+    let adaptive_txb_search_level = if ctx.cpu_used == 3 { 3 } else { 2 };
+    let use_transform_domain_distortion = if refine_winner { 0 } else { 2 };
+    let tx_domain_dist_threshold = 22026;
+    let prune_2d_txfm_mode = if refine_winner {
+        0
+    } else if ctx.cpu_used == 3 {
+        3
+    } else {
+        2
+    };
+    let prune_tx_type_using_stats = u8::from(ctx.cpu_used >= 2 && env.frame_min_dim() >= 480);
+    let search_tx_sizes = ctx.cpu_used <= 2 || refine_winner;
+    let search = VarTxEnv {
+        pixels_to_frame_edge: env.pixels_to_frame_edge(a.mi_row, a.mi_col, false),
+        is_lf_update: true,
+        bsize: a.bsize,
+        max_blocks_wide: mi_w.min((a.mi_cols - a.mi_col) as usize),
+        max_blocks_high: mi_h.min((a.mi_rows - a.mi_row) as usize),
+        residual,
+        residual_stride: bw,
+        pred: pred_y,
+        pred_stride: bw,
+        src: a.src_y,
+        src_off: a.off_y,
+        src_stride: a.stride,
+        lossless: false,
+        reduced_tx_set_used: a.reduced_tx_set_used,
+        enable_flip_idtx: true,
+        use_inter_dct_only: false,
+        bd: a.bd,
+        rows: env.rows_y,
+        rdmult: a.rdmult,
+        coeff_costs: env.coeff_costs_y,
+        tx_type_costs: env.tx_type_costs,
+        qm_level: None,
+        txfm_partition_cost: &env.txfm_partition_costs,
+        skip_txfm_cost: skip_cost,
+        above_ctx: &ctx.above_ectx[0][col..],
+        left_ctx: &ctx.left_ectx[0][row..],
+        tx_above: &ctx.above_tctx[col..],
+        tx_left: &ctx.left_tctx[row..],
+        sharpness: env.sharpness,
+        iq_tuning: false,
+        coeff_opt_dist_threshold,
+        adaptive_txb_search_level,
+        txb_split_cap: true,
+        ml_tx_split_thresh: 4000,
+        prune_2d: prune_2d_txfm_mode != 0,
+        init_depth: 1,
+        use_transform_domain_distortion,
+        tx_domain_dist_threshold,
+        predict_dc_level: 0,
+        prune_2d_txfm_mode,
+        skip_tx_search: true,
+        prune_tx_type_using_stats,
+        prune_tx_type_est_rd: false,
+    };
+    let hash = luma_record
+        .as_ref()
+        .filter(|_| {
+            ctx.cpu_used >= 2
+                && a.mi_row + (mi_h as i32) < env.tile_row_end
+                && a.mi_col + (mi_w as i32) < env.tile_col_end
+        })
+        .map(|_| {
+            static CRC: std::sync::OnceLock<crate::intrabc_search::Crc32c> =
+                std::sync::OnceLock::new();
+            (CRC.get_or_init(crate::intrabc_search::Crc32c::new)
+                .value_i16(residual)
+                << 5)
+                + a.bsize as u32
+        });
+    let cached = hash.filter(|_| luma_budget != i64::MAX).and_then(|hash| {
+        luma_record
+            .as_ref()?
+            .iter()
+            .find_map(|(key, entry)| (*key == hash).then_some(entry))
+    });
+    let tx_size = MAX_TXSIZE_RECT_LOOKUP[a.bsize];
+    let y = if let Some(cached) = cached {
+        cached.clone()
+    } else {
+        let header_rd = rdcost(a.rdmult, min_skip_rate, 0);
+        let y = if let Some(sse) = luma_skip_sse {
+            // `set_skip_txfm` predicts zero luma coefficients. A chroma residual
+            // can still win, in which case every luma TXB codes its skip symbol.
+            let (skip_ctx, _) =
+                aom_dsp::txb::get_txb_ctx(a.bsize, tx_size, 0, search.above_ctx, search.left_ctx);
+            let zero_rate = search.coeff_costs.tables(tx_size).txb_skip[skip_ctx as usize * 2 + 1];
+            let num_txbs = (mi_w / crate::var_tx::TX_SIZE_WIDE_UNIT[tx_size])
+                * (mi_h / crate::var_tx::TX_SIZE_HIGH_UNIT[tx_size]);
+            let dist = scale_dist(sse, a.bd);
+            crate::var_tx::VarTxResult {
+                valid: true,
+                rate: zero_rate * num_txbs as i32,
+                dist,
+                sse: dist,
+                skip_txfm: true,
+                inter_tx_size: [tx_size; 16],
+                tx_size,
+                leaves: Vec::new(),
+            }
+        } else if search_tx_sizes {
+            pick_recursive_tx_size_type_yrd(&search, luma_budget)
+        } else {
+            search_uniform_inter_tx(&search, tx_size, header_rd, luma_budget)
+        };
+        if !y.valid {
+            return Err(TransformRejection::InvalidLuma);
+        }
+
+        let y = InterLumaRd {
+            rate: y.rate,
+            dist: y.dist,
+            sse: y.sse,
+            skip_txfm: y.skip_txfm,
+            inter_tx_size: y.inter_tx_size,
+            tx_type_map: crate::var_tx::inter_tx_type_map(a.bsize, &y.leaves),
+        };
+        if let (Some(hash), Some(record)) = (hash, luma_record.take()) {
+            if record.len() == 8 {
+                record.pop_front();
+            }
+            record.push_back((hash, y.clone()));
+        }
+        y
+    };
+
+    let luma_rd = rdcost(a.rdmult, mode_rate + y.rate + skip_cost[0], y.dist).min(rdcost(
+        a.rdmult,
+        mode_rate + skip_cost[1],
+        y.sse,
+    ));
+    if luma_rd > best_rd {
+        return Err(TransformRejection::OutsideBudget);
+    }
+    let chroma_budget = if ctx.cpu_used < 3 || best_rd == i64::MAX {
+        best_rd
+    } else {
+        best_rd - luma_rd
+    };
+    let tx_type_map = y.tx_type_map;
+    let (uv_rate, uv_dist, uv_sse, uv_skip) = if let Some(chroma) = chroma {
+        let mut pred_u = Vec::new();
+        let mut pred_v = Vec::new();
+        chroma.predict(a, 1, &mut pred_u, mv, filter, prediction);
+        chroma.predict(a, 2, &mut pred_v, mv, filter, prediction);
+        let col = col >> a.ss_x;
+        let row = row >> a.ss_y;
+        let uv = txfm_uvrd_inter(
+            &InterUvEnv {
+                refine_plane_budget: ctx.cpu_used == 3,
+                pixels_to_frame_edge: env.pixels_to_frame_edge(a.mi_row, a.mi_col, true),
+                use_chroma_trellis_rd_mult: env.use_chroma_trellis_rd_mult,
+                plane_bsize: chroma.plane_bsize,
+                uv_tx_size: crate::intra_uv_rd::av1_get_max_uv_txsize(a.bsize, a.ss_x, a.ss_y),
+                max_blocks_wide: chroma.vis_w / 4,
+                max_blocks_high: chroma.vis_h / 4,
+                ss_x: a.ss_x,
+                ss_y: a.ss_y,
+                pred: [&pred_u, &pred_v],
+                pred_stride: chroma.width,
+                src: [a.src_u, a.src_v],
+                src_off: a.off_uv,
+                src_stride: a.stride,
+                tx_type_map: &tx_type_map,
+                tx_type_map_stride: mi_w,
+                rows: [env.rows_u, env.rows_v],
+                coeff_costs: env.coeff_costs_uv,
+                tx_type_costs: env.tx_type_costs,
+                above_ctx: [&ctx.above_ectx[1][col..], &ctx.above_ectx[2][col..]],
+                left_ctx: [&ctx.left_ectx[1][row..], &ctx.left_ectx[2][row..]],
+                lossless: false,
+                reduced_tx_set_used: a.reduced_tx_set_used,
+                enable_flip_idtx: true,
+                use_inter_dct_only: false,
+                bd: a.bd,
+                rdmult: a.rdmult,
+                sharpness: env.sharpness,
+                iq_tuning: false,
+                coeff_opt_dist_threshold,
+                adaptive_txb_search_level,
+                qm_level: [None; 2],
+                use_transform_domain_distortion,
+                tx_domain_dist_threshold,
+                predict_dc_level: 0,
+                prune_2d_txfm_mode,
+                skip_tx_search: true,
+                prune_tx_type_using_stats,
+                prune_tx_type_est_rd: false,
+            },
+            chroma_budget,
+        )
+        .ok_or(TransformRejection::OutsideBudget)?;
+        (uv.rate, uv.dist, uv.sse, uv.skip_txfm)
+    } else {
+        (0, 0, 0, true)
+    };
+    let weight = |d| {
+        if a.weighted_chroma_distortion {
+            d * 15 / 16
+        } else {
+            d
+        }
+    };
+    if aom_dsp::trace_focus!(aom_dsp::trace::Focus::Part) == Some((a.mi_row, a.mi_col)) {
+        aom_dsp::trace_out!(
+            "[inter-tx] mi({},{}) bs={} mv={mv:?} y=({},{},{},{}) uv=({uv_rate},{uv_dist},{uv_sse},{uv_skip}) skip={skip_cost:?}",
+            a.mi_row,
+            a.mi_col,
+            a.bsize,
+            y.rate,
+            y.dist,
+            y.sse,
+            y.skip_txfm,
+        );
+    }
+    let skip_dist = y.sse + weight(uv_sse);
+    let skip_rd = rdcost(a.rdmult, skip_cost[1], skip_dist);
+    let coeff_rate = y.rate.saturating_add(uv_rate).saturating_add(skip_cost[0]);
+    let coeff_dist = y.dist + weight(uv_dist);
+    let coeff_rd = rdcost(a.rdmult, coeff_rate, coeff_dist);
+    Ok(if y.skip_txfm && uv_skip || coeff_rd >= skip_rd {
+        InterResidual {
+            rate: skip_cost[1],
+            dist: skip_dist,
+            luma_rate: skip_cost[1],
+            luma_dist: y.sse,
+            skippable: y.skip_txfm && uv_skip,
+            tx_type_map: Vec::new(),
+            inter_tx_size: [tx_size; 16],
+        }
+    } else {
+        InterResidual {
+            rate: coeff_rate,
+            dist: coeff_dist,
+            luma_rate: y.rate + skip_cost[0],
+            luma_dist: y.dist,
+            skippable: false,
+            tx_type_map,
+            inter_tx_size: y.inter_tx_size,
+        }
+    })
 }
 
 thread_local! {
@@ -263,6 +1038,7 @@ thread_local! {
             pred: Vec::new(),
             cpred: Vec::new(),
             residual: Vec::new(),
+            luma_record: LumaRdRecord::new(),
         })
     };
 }
@@ -271,25 +1047,779 @@ struct IrdScratch {
     pred: Vec<u16>,
     cpred: Vec<u16>,
     residual: Vec<i16>,
+    luma_record: LumaRdRecord,
 }
 
-/// `av1_rd_pick_inter_mode_sb` reduced to the §3 single-reference, SKIP-only,
-/// search-free-mode envelope (see the module docs for exactly what is in and
-/// out of scope).
-///
-/// Returns the best inter candidate, or `None` when no candidate is codeable in
-/// this scope — either the block does not predict-skip (the COEFF arm is a
-/// later rung) or the reference read would leave the plane. `None` means the
-/// caller keeps its intra winner.
+/// `av1_rd_pick_inter_mode_sb` for the single-reference low-delay P path.
+/// Returns the best candidate within the caller's RD budget.
 pub fn rd_pick_inter_mode_sb(a: &InterLeafArgs, best_rd_in: i64) -> Option<InterBest> {
-    IRD_SCRATCH.with(|c| rd_pick_inter_mode_sb_inner(a, best_rd_in, &mut c.borrow_mut()))
+    rd_pick_inter_modes(std::slice::from_ref(a), best_rd_in)
 }
 
-fn rd_pick_inter_mode_sb_inner(
-    a: &InterLeafArgs,
+pub(crate) fn rd_pick_inter_modes(
+    candidates: &[InterLeafArgs<'_>],
+    best_rd_in: i64,
+) -> Option<InterBest> {
+    IRD_SCRATCH.with(|c| rd_pick_inter_mode_sb_inner(candidates, best_rd_in, &mut c.borrow_mut()))
+}
+
+#[derive(Clone, Copy)]
+struct InterModeTrial {
+    mode: i32,
+    mv: (i32, i32),
+    mv_rate: i32,
+    motion: Option<InterMotionSyntax>,
+}
+
+#[derive(Clone, Copy)]
+enum MotionModeTrial {
+    Translation,
+    Obmc(u8),
+    Warped,
+}
+
+fn evaluate_mode_trial(
+    a: &InterLeafArgs<'_>,
+    scratch: &mut IrdScratch,
+    mut trial: InterModeTrial,
+    budget: i64,
+    best_skip_rd: i64,
+    motion: MotionModeTrial,
+    tested_filter: &mut Option<u8>,
+) -> Option<(InterBest, i64)> {
+    let global_warp = a.global_warp.filter(|_| trial.mode == GLOBALMV);
+    let fixed_global_filter = trial.mode == GLOBALMV
+        && a.global_wmtype != crate::global_motion::TRANSLATION
+        && crate::tx_search::MI_SIZE_WIDE_B[a.bsize].min(crate::tx_search::MI_SIZE_HIGH_B[a.bsize])
+            >= 2;
+    let ceiling = if global_warp.is_some() {
+        0
+    } else {
+        a.motion_mode.as_ref().map_or(0, |choice| choice.ceiling)
+    };
+    let warp = if matches!(motion, MotionModeTrial::Warped) {
+        let choice = a
+            .motion_mode
+            .as_ref()
+            .filter(|choice| choice.search_warped)?;
+        let mut warp = fit_local_warp(a, choice.warp_samples, trial.mv)?;
+        if let (NEWMV, Some(ms), Some(mut syntax)) = (trial.mode, &a.motion_search, trial.motion) {
+            let reference_mv = (trial.mv.0 - syntax.delta.0, trial.mv.1 - syntax.delta.1);
+            (trial.mv, warp) = refine_local_warp(
+                a,
+                ms,
+                choice.warp_samples,
+                trial.mv,
+                reference_mv,
+                warp,
+                &mut scratch.pred,
+            );
+            if trial.mv == reference_mv {
+                return None;
+            }
+            syntax.delta = (trial.mv.0 - reference_mv.0, trial.mv.1 - reference_mv.1);
+            trial.motion = Some(syntax);
+            trial.mv_rate = crate::inter_me::mv_bit_cost(
+                trial.mv,
+                reference_mv,
+                &ms.costs.joint_mv,
+                &ms.costs.dv_costs[0],
+                &ms.costs.dv_costs[1],
+                crate::inter_me::MV_COST_WEIGHT,
+            );
+        }
+        Some(warp)
+    } else {
+        global_warp
+    };
+    let (obmc, fixed_filter) = if let MotionModeTrial::Obmc(filter) = motion {
+        let obmc = a.motion_mode.as_ref()?.obmc?;
+        if let (NEWMV, Some(ms), Some(mut syntax)) = (trial.mode, &a.motion_search, trial.motion) {
+            let reference_mv = (trial.mv.0 - syntax.delta.0, trial.mv.1 - syntax.delta.1);
+            (trial.mv, trial.mv_rate) = ms.model.obmc_mv(
+                a,
+                ms,
+                trial.mv,
+                reference_mv,
+                obmc.target(&a.src_y[a.off_y..], a.stride),
+            );
+            if trial.mv == reference_mv {
+                return None;
+            }
+            syntax.delta = (trial.mv.0 - reference_mv.0, trial.mv.1 - reference_mv.1);
+            trial.motion = Some(syntax);
+        }
+        (Some(obmc), Some(filter))
+    } else {
+        (None, None)
+    };
+    let motion_mode = BlockMotionMode {
+        ceiling,
+        warp,
+        use_global_warp: global_warp.is_some(),
+        skip_interp_filter: fixed_global_filter || warp.is_some(),
+        obmc: obmc.map(|search| Arc::clone(&search.neighbors)),
+    };
+    let rate = ref_cost_single(
+        a.costs,
+        a.intra_inter_ctx,
+        &a.single_ref_ctx,
+        a.ref_frame_id,
+    ) + a.single_comp_mode_rate
+        + cost_mv_ref(a.costs, trial.mode, a.mode_context)
+        + trial.mv_rate
+        + trial.motion.map_or(0, |m| m.drl_rate(trial.mode, a.costs))
+        + motion_mode_rate(a, &motion_mode);
+    let (interp_filter, interp_rate, residual, skip_rd) = evaluate_inter_prediction(
+        a,
+        scratch,
+        trial.mv,
+        rate,
+        budget,
+        best_skip_rd,
+        MotionPrediction {
+            warp: warp.as_ref(),
+            obmc: obmc.map(ObmcSearch::prediction),
+            skip_interp_filter: motion_mode.skip_interp_filter,
+        },
+        fixed_filter,
+        tested_filter,
+    )?;
+    let mode_rate = rate + interp_rate;
+    let (rate, dist, luma_rdcost) =
+        motion_residual_cost(a, &motion_mode, trial.mode, mode_rate, &residual);
+    if aom_dsp::trace_focus!(aom_dsp::trace::Focus::Part) == Some((a.mi_row, a.mi_col)) {
+        aom_dsp::trace_out!(
+            "[inter-mode] bs={} ref={} mode={} motion={} mv={:?} skip={} rd={} rate={rate} dist={dist} raw={mode_rate} mv_rate={} budget={budget}",
+            a.bsize,
+            a.ref_frame_id,
+            trial.mode,
+            motion_mode.symbol(),
+            trial.mv,
+            residual.tx_type_map.is_empty(),
+            rdcost(a.rdmult, rate, dist),
+            trial.mv_rate,
+        );
+    }
+    Some((
+        InterBest {
+            mode: trial.mode,
+            interp_filter,
+            motion_mode,
+            ref_frame0: a.ref_frame_id,
+            mv_row: trial.mv.0,
+            mv_col: trial.mv.1,
+            mode_context: a.mode_context,
+            motion: trial.motion,
+            skip_txfm: residual.tx_type_map.is_empty(),
+            skippable: residual.skippable,
+            tx_type_map: residual.tx_type_map,
+            inter_tx_size: residual.inter_tx_size,
+            rate,
+            dist,
+            rdcost: rdcost(a.rdmult, rate, dist),
+            mode_rate,
+            luma_rdcost,
+        },
+        skip_rd,
+    ))
+}
+
+#[derive(Clone, Copy)]
+struct MotionModeCandidate<'a, 'data> {
+    a: &'a InterLeafArgs<'data>,
+    trial: InterModeTrial,
+    interp_filter: u8,
+    rd: i64,
+}
+
+fn keep_motion_candidate<'a, 'data>(
+    top: &mut [Option<MotionModeCandidate<'a, 'data>>; 3],
+    candidate: MotionModeCandidate<'a, 'data>,
+) {
+    // A mode has one candidate after comparing its DRL indices.
+    if let Some(index) = top.iter().position(|entry| {
+        entry.is_some_and(|entry| {
+            entry.a.ref_frame_id == candidate.a.ref_frame_id
+                && entry.trial.mode == candidate.trial.mode
+        })
+    }) {
+        if top[index].is_some_and(|entry| entry.rd <= candidate.rd) {
+            return;
+        }
+        top[index..].rotate_left(1);
+        top[2] = None;
+    }
+    if let Some(index) = top
+        .iter()
+        .position(|entry| entry.is_none_or(|entry| candidate.rd < entry.rd))
+    {
+        top[index..].rotate_right(1);
+        top[index] = Some(candidate);
+    }
+}
+
+fn evaluate_motion_modes(
+    a: &InterLeafArgs<'_>,
+    scratch: &mut IrdScratch,
+    trial: InterModeTrial,
+    filter: Option<u8>,
+    mut budget: i64,
+    mut skip_rd: i64,
+) -> Option<(InterBest, i64)> {
+    if trial.mode == GLOBALMV && a.global_warp.is_some() {
+        return None;
+    }
+    let choice = a.motion_mode.as_ref()?;
+    let obmc = filter
+        .filter(|_| choice.obmc.is_some())
+        .map(MotionModeTrial::Obmc);
+    let warp = choice.search_warped.then_some(MotionModeTrial::Warped);
+    let mut best = None;
+    for motion in obmc.into_iter().chain(warp) {
+        if let Some((result, candidate_skip_rd)) =
+            evaluate_mode_trial(a, scratch, trial, budget, skip_rd, motion, &mut None)
+        {
+            if result.rdcost < budget {
+                budget = result.rdcost;
+                skip_rd = candidate_skip_rd;
+                best = Some((result, skip_rd));
+            }
+        }
+    }
+    best
+}
+
+fn prune_zero_motion(a: &InterLeafArgs<'_>, pred: &mut Vec<u16>, newmv_sse: &[u32; 8]) -> bool {
+    use crate::rdopt_sse::{NO_SINGLE_SSE, prune_zero_mv_with_sse};
+    if a.global_wmtype != crate::global_motion::IDENTITY
+        || newmv_sse[a.ref_frame_id as usize] == NO_SINGLE_SSE
+        || a.transform_search
+            .as_ref()
+            .is_none_or(|ctx| ctx.cpu_used < 3)
+    {
+        return false;
+    }
+    let size = (
+        crate::tx_search::BLK_W_B[a.bsize],
+        crate::tx_search::BLK_H_B[a.bsize],
+    );
+    pred.resize(size.0 * size.1, 0);
+    predict_inter_plane(
+        a.ref_frame,
+        0,
+        (a.mi_col as usize * 4, a.mi_row as usize * 4),
+        size,
+        (0, 0),
+        (0, 0),
+        0,
+        a.bd,
+        pred,
+        size.0,
+    );
+    let (_, zero_sse) = aom_dsp::dist::highbd_variance(
+        &a.src_y[a.off_y..],
+        a.stride,
+        pred,
+        size.0,
+        size.0,
+        size.1,
+        a.bd,
+    );
+    prune_zero_mv_with_sse(
+        [i32::from(a.ref_frame_id), -1],
+        &[0; 8],
+        newmv_sse,
+        &[zero_sse],
+        1,
+    )
+}
+
+fn rd_pick_inter_mode_sb_inner<'a>(
+    candidates: &'a [InterLeafArgs<'_>],
     best_rd_in: i64,
     scratch: &mut IrdScratch,
 ) -> Option<InterBest> {
+    scratch.luma_record.clear();
+    let mut best: Option<InterBest> = None;
+    let mut best_skip_rd = i64::MAX;
+    let mut motion_candidates = [None; 3];
+    let mut newmv_sse = [crate::rdopt_sse::NO_SINGLE_SSE; 8];
+    let mut try_mode = |a: &'a InterLeafArgs<'_>,
+                        mode,
+                        mv,
+                        mv_rate,
+                        motion: Option<InterMotionSyntax>,
+                        sse: Option<&[u32; 8]>| {
+        if a.motion_search.is_none() && mv != (0, 0) {
+            return;
+        }
+        if sse.is_some_and(|sse| prune_zero_motion(a, &mut scratch.pred, sse)) {
+            return;
+        }
+        let trial = InterModeTrial {
+            mode,
+            mv,
+            mv_rate,
+            motion,
+        };
+        let budget = best.as_ref().map_or(best_rd_in, |w| w.rdcost);
+        let winner_only = a
+            .motion_mode
+            .as_ref()
+            .is_some_and(|choice| choice.winner_only);
+        let mut interp_filter = None;
+        if let Some((result, skip_rd)) = evaluate_mode_trial(
+            a,
+            scratch,
+            trial,
+            budget,
+            best_skip_rd,
+            MotionModeTrial::Translation,
+            &mut interp_filter,
+        ) {
+            if winner_only {
+                keep_motion_candidate(
+                    &mut motion_candidates,
+                    MotionModeCandidate {
+                        a,
+                        trial,
+                        interp_filter: result.interp_filter,
+                        rd: result.rdcost,
+                    },
+                );
+            }
+            if result.rdcost < budget {
+                best_skip_rd = skip_rd;
+                best = Some(result);
+            }
+        }
+        if !winner_only && interp_filter.is_some() {
+            let budget = best.as_ref().map_or(best_rd_in, |w| w.rdcost);
+            if let Some((result, skip_rd)) =
+                evaluate_motion_modes(a, scratch, trial, interp_filter, budget, best_skip_rd)
+            {
+                best_skip_rd = skip_rd;
+                best = Some(result);
+            }
+        }
+    };
+
+    // av1_default_mode_order visits each mode across references before
+    // advancing to the next mode. All candidates share the RD cutoff.
+    for a in candidates {
+        try_mode(a, NEARESTMV, a.nearest_mv, 0, None, None);
+    }
+    let syntax =
+        |a: &InterLeafArgs<'_>, ms: &InterMotionSearch<'_>, ref_idx, delta| InterMotionSyntax {
+            ref_idx,
+            count: a.ref_mv_count,
+            weight: ms.weight,
+            delta,
+            precision: ms.precision,
+        };
+    for a in candidates {
+        let Some(ms) = &a.motion_search else { continue };
+        use crate::intrabc_search::{MV_SUBPEL_HIGH, MV_SUBPEL_NONE};
+        for ref_idx in 0..a.ref_mv_count.clamp(1, 3) {
+            let ref_mv = if a.ref_mv_count == 0 {
+                a.global_mv
+            } else {
+                ms.stack[ref_idx as usize]
+            };
+            let (mv, rate, sse) = ms.model.new_mv(
+                a,
+                ref_mv,
+                ms.costs,
+                ms.precision == MV_SUBPEL_HIGH,
+                ms.precision == MV_SUBPEL_NONE,
+            );
+            let best_sse = &mut newmv_sse[a.ref_frame_id as usize];
+            *best_sse = (*best_sse).min(sse);
+            if mv != ref_mv {
+                try_mode(
+                    a,
+                    NEWMV,
+                    mv,
+                    rate,
+                    Some(syntax(a, ms, ref_idx, (mv.0 - ref_mv.0, mv.1 - ref_mv.1))),
+                    None,
+                );
+            }
+        }
+    }
+    for a in candidates {
+        let Some(ms) = &a.motion_search else {
+            if a.ref_mv_count > 1 {
+                try_mode(a, NEARMV, a.near_mv, 0, None, None);
+            }
+            continue;
+        };
+        for ref_idx in 0..(a.ref_mv_count - 1).clamp(1, 3) {
+            let mv = if a.ref_mv_count < 2 {
+                // `get_this_mv` uses the global vector when the NEAR offset
+                // lies outside the stack, even with GLOBALMV search disabled.
+                a.global_mv
+            } else {
+                ms.stack[ref_idx as usize + 1]
+            };
+            if a.ref_mv_count == 0
+                && mv == a.nearest_mv
+                && cost_mv_ref(a.costs, NEARMV, a.mode_context)
+                    >= cost_mv_ref(a.costs, NEARESTMV, a.mode_context)
+            {
+                continue;
+            }
+            try_mode(a, NEARMV, mv, 0, Some(syntax(a, ms, ref_idx, (0, 0))), None);
+        }
+    }
+    for a in candidates {
+        if a.enable_global_motion {
+            try_mode(a, GLOBALMV, a.global_mv, 0, None, Some(&newmv_sse));
+        }
+    }
+
+    for candidate in motion_candidates.into_iter().flatten() {
+        let budget = best.as_ref().map_or(best_rd_in, |w| w.rdcost);
+        if let Some((result, skip_rd)) = evaluate_motion_modes(
+            candidate.a,
+            scratch,
+            candidate.trial,
+            Some(candidate.interp_filter),
+            budget,
+            best_skip_rd,
+        ) {
+            best_skip_rd = skip_rd;
+            best = Some(result);
+        }
+    }
+
+    best
+}
+
+fn fit_local_warp(
+    a: &InterLeafArgs<'_>,
+    mut samples: WarpSamples,
+    (mv_row, mv_col): (i32, i32),
+) -> Option<WarpedMotionParams> {
+    use aom_dsp::inter::warp::{AFFINE, find_projection};
+    if samples.np == 0 {
+        return None;
+    }
+    let (w, h) = (
+        crate::tx_search::BLK_W_B[a.bsize] as i32,
+        crate::tx_search::BLK_H_B[a.bsize] as i32,
+    );
+    if samples.np > 1 {
+        select_samples(&mut samples, mv_row, mv_col, w, h);
+    }
+    let mut params = WarpedMotionParams {
+        wmtype: AFFINE,
+        ..Default::default()
+    };
+    (find_projection(
+        samples.np,
+        &samples.pts,
+        &samples.pts_inref,
+        w,
+        h,
+        mv_row,
+        mv_col,
+        &mut params,
+        a.mi_row,
+        a.mi_col,
+    ) == 0)
+        .then_some(params)
+}
+
+fn refine_local_warp(
+    a: &InterLeafArgs<'_>,
+    motion: &InterMotionSearch<'_>,
+    samples: WarpSamples,
+    mut mv: (i32, i32),
+    reference_mv: (i32, i32),
+    mut warp: WarpedMotionParams,
+    pred: &mut Vec<u16>,
+) -> ((i32, i32), WarpedMotionParams) {
+    use crate::intrabc_search::{MV_SUBPEL_HIGH, mv_err_cost};
+    // WARP_SEARCH_SQUARE and its per-step masks (mcomp.c).
+    const NEIGHBORS: [(i32, i32); 8] = [
+        (0, -1),
+        (1, 0),
+        (0, 1),
+        (-1, 0),
+        (1, -1),
+        (1, 1),
+        (-1, -1),
+        (-1, 1),
+    ];
+    const MASKS: [u8; 8] = [0x51, 0x32, 0xa4, 0xc8, 0x73, 0xb6, 0xd9, 0xec];
+    let limits =
+        crate::inter_me::subpel_mv_search_range(motion.model.block_mv_limits(a), reference_mv);
+    let step = if motion.precision == MV_SUBPEL_HIGH {
+        1
+    } else {
+        2
+    };
+    let (w, h) = (
+        crate::tx_search::BLK_W_B[a.bsize],
+        crate::tx_search::BLK_H_B[a.bsize],
+    );
+    let origin = (a.mi_col as usize * 4, a.mi_row as usize * 4);
+    pred.resize(w * h, 0);
+    let mut error = |mv: (i32, i32), warp: &WarpedMotionParams| {
+        predict_inter_plane_with_warp(
+            a.ref_frame,
+            0,
+            origin,
+            (w, h),
+            mv,
+            (0, 0),
+            0,
+            a.bd,
+            Some(warp),
+            pred,
+            w,
+        );
+        let variance =
+            aom_dsp::dist::highbd_variance(pred, w, &a.src_y[a.off_y..], a.stride, w, h, a.bd).0;
+        variance
+            + mv_err_cost(
+                mv.0 - reference_mv.0,
+                mv.1 - reference_mv.1,
+                motion.costs,
+                crate::rd::av1_set_error_per_bit(a.rdmult),
+            ) as u32
+    };
+    let mut best_error = error(mv, &warp);
+    let mut mask = u8::MAX;
+    for _ in 0..8 {
+        let mut best = None;
+        for (index, (row, col)) in NEIGHBORS.into_iter().enumerate() {
+            if mask & (1 << index) == 0 {
+                continue;
+            }
+            let next = (mv.0 + row * step, mv.1 + col * step);
+            if !(limits.row_min..=limits.row_max).contains(&next.0)
+                || !(limits.col_min..=limits.col_max).contains(&next.1)
+            {
+                continue;
+            }
+            if let Some(params) = fit_local_warp(a, samples, next) {
+                let error = error(next, &params);
+                if error < best_error {
+                    best_error = error;
+                    best = Some((next, params, MASKS[index]));
+                }
+            }
+        }
+        let Some(selected) = best else { break };
+        (mv, warp, mask) = selected;
+    }
+    (mv, warp)
+}
+
+fn motion_mode_rate(a: &InterLeafArgs<'_>, decision: &BlockMotionMode) -> i32 {
+    let Some(costs) = &a.costs.motion_mode else {
+        return 0;
+    };
+    match decision.ceiling {
+        0 => 0,
+        1 => costs.obmc[a.bsize][decision.symbol() as usize],
+        _ => costs.warp[a.bsize][decision.symbol() as usize],
+    }
+}
+
+fn motion_residual_cost(
+    a: &InterLeafArgs<'_>,
+    decision: &BlockMotionMode,
+    mode: i32,
+    mode_rate: i32,
+    residual: &InterResidual,
+) -> (i32, i64, i64) {
+    use crate::rdopt_single_state::{
+        MotionBiasBlock, RdStatsBias, increase_motion_mode_rate, increase_motion_mode_rdstats,
+    };
+    let mut total = RdStatsBias {
+        rate: mode_rate + residual.rate,
+        dist: residual.dist,
+        ..Default::default()
+    };
+    let mut y = RdStatsBias {
+        rate: residual.luma_rate,
+        dist: residual.luma_dist,
+        ..Default::default()
+    };
+    if let Some(search) = a
+        .motion_mode
+        .as_ref()
+        .filter(|_| decision.symbol() != SIMPLE_TRANSLATION || decision.use_global_warp)
+    {
+        let block = MotionBiasBlock {
+            motion_mode: decision.symbol(),
+            mode: crate::rdopt_mv::PredMode::from_i32(mode).expect("inter prediction mode"),
+            bsize: a.bsize,
+            has_second_ref: false,
+            wmtype: [
+                if decision.use_global_warp {
+                    crate::compound_type::TransformationType::RotZoom
+                } else {
+                    crate::compound_type::TransformationType::Identity
+                },
+                crate::compound_type::TransformationType::Identity,
+            ],
+        };
+        let skip = a.skip_costs[a.skip_ctx][usize::from(residual.tx_type_map.is_empty())];
+        y.rate -= skip;
+        increase_motion_mode_rdstats(&search.bias, &block, &mut total, Some(&mut y), None);
+        y.rate += increase_motion_mode_rate(&search.bias, &block, skip);
+    }
+    (
+        total.rate,
+        total.dist,
+        rdcost(a.rdmult, mode_rate + y.rate, y.dist),
+    )
+}
+
+/// Re-evaluate the selected inter mode under WINNER_MODE_EVAL after intra
+/// competition. A skipped block bypasses the speed-3 pass.
+pub(crate) fn refine_inter_winner(a: &InterLeafArgs<'_>, best: &mut InterBest) {
+    let Some(ctx) = a.transform_search.as_ref() else {
+        return;
+    };
+    if ctx.cpu_used != 3 || best.skip_txfm {
+        return;
+    }
+
+    use crate::tx_search::{BLK_H_B, BLK_W_B, MI_SIZE_HIGH_B, MI_SIZE_WIDE_B};
+    let (bw, bh) = (BLK_W_B[a.bsize], BLK_H_B[a.bsize]);
+    let (mi_w, mi_h) = (MI_SIZE_WIDE_B[a.bsize], MI_SIZE_HIGH_B[a.bsize]);
+    let vis_w = 4 * mi_w.min((a.mi_cols - a.mi_col) as usize);
+    let vis_h = 4 * mi_h.min((a.mi_rows - a.mi_row) as usize);
+    let mv = (best.mv_row, best.mv_col);
+    let filter = best.interp_filter;
+    let prediction = MotionPrediction {
+        warp: best.motion_mode.warp.as_ref(),
+        obmc: a
+            .motion_mode
+            .as_ref()
+            .and_then(|m| m.obmc)
+            .filter(|_| best.motion_mode.obmc.is_some())
+            .map(ObmcSearch::prediction),
+        skip_interp_filter: best.motion_mode.skip_interp_filter,
+    };
+    let estimate = IRD_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let IrdScratch { pred, residual, .. } = &mut *scratch;
+        pred.resize(bw * bh, 0);
+        predict_inter_plane_with_warp(
+            a.ref_frame,
+            0,
+            (a.mi_col as usize * 4, a.mi_row as usize * 4),
+            (bw, bh),
+            mv,
+            (0, 0),
+            filter,
+            a.bd,
+            prediction.warp,
+            pred,
+            bw,
+        );
+        prediction.blend(0, pred, bw);
+        residual_full(
+            a.src_y, a.off_y, a.stride, pred, bw, bh, vis_w, vis_h, residual,
+        );
+        let luma_sse = sse_visible(a.src_y, a.off_y, a.stride, pred, bw, vis_w, vis_h);
+        let skips = crate::intrabc_search::predict_skip_txfm(
+            residual,
+            bw,
+            bh,
+            a.bsize,
+            luma_sse,
+            a.qindex,
+            i32::from(a.bd),
+            a.reduced_tx_set_used,
+            1,
+        );
+        let chroma = ChromaBlock::from_leaf(a, mi_w, mi_h);
+        search_inter_transform(
+            a,
+            ctx,
+            pred,
+            residual,
+            chroma.as_ref(),
+            mv,
+            filter,
+            prediction,
+            skips.then_some(luma_sse),
+            best.mode_rate,
+            i64::MAX,
+            true,
+            None,
+        )
+    });
+    if let Ok(residual) = estimate {
+        let (rate, dist, _) =
+            motion_residual_cost(a, &best.motion_mode, best.mode, best.mode_rate, &residual);
+        let rd = rdcost(a.rdmult, rate, dist);
+        if rd < best.rdcost {
+            best.rate = rate;
+            best.dist = dist;
+            best.rdcost = rd;
+            best.skip_txfm = residual.tx_type_map.is_empty();
+            best.tx_type_map = residual.tx_type_map;
+            best.inter_tx_size = residual.inter_tx_size;
+        }
+    }
+}
+
+struct PredictionStats {
+    model: (i32, i64),
+    luma_sse: i64,
+    chroma_sse: i64,
+    chroma_rd_sse: i64,
+    skip_gate_dist: i64,
+}
+
+/// GOOD's full-plane `check_txfm_eval` at the leaf frame's speed.
+fn inter_transform_gate(
+    a: &InterLeafArgs<'_>,
+    level: i32,
+    best_skip_rd: i64,
+    skip_rd: i64,
+) -> bool {
+    if level == 0 || best_skip_rd == i64::MAX {
+        return true;
+    }
+    let (bw, bh) = (
+        crate::tx_search::BLK_W_B[a.bsize],
+        crate::tx_search::BLK_H_B[a.bsize],
+    );
+    let variance =
+        crate::partition_pick::perpixel_variance_y(a.src_y, a.off_y, a.stride, a.bsize, a.bd);
+    let variance_dist = i64::from(variance) * (bw * bh * 16) as i64;
+    let base = 4 * ((2 * (255 - a.qindex) + 128) >> 8).max(1);
+    let factor = if best_skip_rd > variance_dist {
+        base * if level == 1 { 4 } else { 3 }
+    } else if level == 1 {
+        (base >> 2) * 6
+    } else {
+        base
+    };
+    skip_rd <= ((best_skip_rd * i64::from(factor)) >> 2)
+}
+
+fn evaluate_inter_prediction(
+    a: &InterLeafArgs<'_>,
+    scratch: &mut IrdScratch,
+    mv: (i32, i32),
+    mode_rate: i32,
+    best_rd: i64,
+    best_skip_rd: i64,
+    prediction: MotionPrediction<'_>,
+    fixed_filter: Option<u8>,
+    tested_filter: &mut Option<u8>,
+) -> Option<(u8, i32, InterResidual, i64)> {
     let bw = crate::tx_search::BLK_W_B[a.bsize];
     let bh = crate::tx_search::BLK_H_B[a.bsize];
     let mi_w = crate::tx_search::MI_SIZE_WIDE_B[a.bsize];
@@ -304,157 +1834,153 @@ fn rd_pick_inter_mode_sb_inner(
         return None;
     }
 
-    // The reference cost is mode-independent (single reference, LAST only).
-    let ref_rate = ref_cost_single_last(a.costs, a.intra_inter_ctx, &a.single_ref_ctx);
-
-    // Candidate modes that need NO motion search, in C's evaluation order
-    // (`av1_default_mode_order`, rdopt.c:111: NEARESTMV → [NEWMV] → NEARMV →
-    // GLOBALMV) so a strict-`<` best keeps the same winner C's loop keeps on
-    // an exact RD tie. NEARMV is only available when the scan produced a
-    // second stack entry (C's `ref_mv_count` gate in `handle_inter_mode`'s
-    // DRL setup).
-    // Fixed-size candidate list (≤ 3 entries — no Vec): NEARESTMV → [NEARMV]
-    // → GLOBALMV.
-    let mut cands = [(0i32, (0i32, 0i32)); 3];
-    let mut n_cands = 0usize;
-    cands[n_cands] = (NEARESTMV, a.nearest_mv);
-    n_cands += 1;
-    if a.ref_mv_count > 1 {
-        cands[n_cands] = (NEARMV, a.near_mv);
-        n_cands += 1;
-    }
-    cands[n_cands] = (GLOBALMV, a.global_mv);
-    n_cands += 1;
-    let cands = &cands[..n_cands];
-
     let px_x = a.mi_col as usize * 4;
     let px_y = a.mi_row as usize * 4;
 
-    // --- the ZERO-MV predictor + per-plane sse, computed ONCE (every rung-1
-    //     candidate shares the identical co-located-copy prediction) ---
-    //
-    // LUMA: only the VISIBLE extent is differenced — C's `set_skip_txfm` sse
-    // and the residual clip to `max_block_wide/high` at frame edges. The
-    // invisible tail is never read (`sse_visible`/`residual_full` both clip),
-    // so the pooled buffer needs no re-zero.
     let pred_y = &mut scratch.pred;
-    pred_y.clear();
     pred_y.resize(bw * bh, 0);
-    copy_colocated(
-        &a.ref_frame.y,
-        a.ref_frame.stride,
-        a.ref_frame.width,
-        a.ref_frame.height,
-        px_x,
-        px_y,
-        vis_w,
-        vis_h,
-        pred_y,
-        bw,
-    );
-    let luma_sse = sse_visible(a.src_y, a.off_y, a.stride, pred_y, bw, vis_w, vis_h);
-
-    // CHROMA (when this leaf is a chroma ref): C (`set_skip_txfm`,
-    // tx_search.c:245-281 — and identically `model_rd_for_sb_with_curvfit`'s
-    // `get_txb_dimensions`) works on the PADDED plane block
-    // (`get_plane_block_size` — a sub-8x8 luma leaf's chroma-ref covers the
-    // full 4x4-minimum chroma block at the COVERING position, not a
-    // `bw >> ss_x` strip; the KB-15 skip-arm chroma-extent lesson), clipped to
-    // the frame-visible part. `a.off_uv` is the covering-position source
-    // offset (`chroma_plane_offset`); the ref read mirrors it.
-    let mut chroma_sse: i64 = 0;
-    // Per-plane (sse, plane_bsize, num_samples) for the curvefit model — at
-    // most U and V, so a fixed array (the per-call Vec was a grow chain).
-    let mut chroma_model = [(0i64, 0usize, 0i32); 2];
-    let mut n_chroma_model = 0usize;
-    if !a.monochrome && a.is_chroma_ref {
-        let plane_bsize =
-            aom_dsp::entropy::partition::get_plane_block_size(a.bsize, a.ss_x, a.ss_y);
-        let cw_full = crate::tx_search::BLK_W_B[plane_bsize];
-        let ch_full = crate::tx_search::BLK_H_B[plane_bsize];
-        // Frame-visible chroma extent in 4px units → px.
-        let (cvis_wu, cvis_hu, _, _) = crate::tx_search::max_block_units(
-            a.mi_cols,
-            a.mi_rows,
-            a.mi_col,
-            a.mi_row,
-            mi_w as i32,
-            mi_h as i32,
-            cw_full,
-            ch_full,
-            a.ss_x,
-            a.ss_y,
-        );
-        let cvis_w = (cvis_wu * 4).min(cw_full);
-        let cvis_h = (cvis_hu * 4).min(ch_full);
-        // Covering position (chroma-reference mi base: mi - (mi & ss)).
-        let cpx_x = (((a.mi_col - (a.mi_col & a.ss_x as i32)) as usize) * 4) >> a.ss_x;
-        let cpx_y = (((a.mi_row - (a.mi_row & a.ss_y as i32)) as usize) * 4) >> a.ss_y;
-        // One pooled prediction buffer serves both planes — `sse_visible`
-        // only reads the `cvis` region `copy_colocated` just wrote.
-        let cpred = &mut scratch.cpred;
-        cpred.clear();
-        cpred.resize(cw_full * ch_full, 0);
-        for (plane_ref, plane_src) in [(&a.ref_frame.u, a.src_u), (&a.ref_frame.v, a.src_v)] {
-            copy_colocated(
-                plane_ref,
-                a.ref_frame.stride_uv,
-                a.ref_frame.width_uv,
-                a.ref_frame.height_uv,
-                cpx_x,
-                cpx_y,
-                cvis_w,
-                cvis_h,
-                cpred,
-                cw_full,
-            );
-            let sse = sse_visible(plane_src, a.off_uv, a.stride, cpred, cw_full, cvis_w, cvis_h);
-            chroma_sse += sse;
-            chroma_model[n_chroma_model] = (sse, plane_bsize, (cvis_w * cvis_h) as i32);
-            n_chroma_model += 1;
-        }
-    }
-
-    // --- the switchable interp-filter pick (crate::interp_rd module docs):
-    //     identical predictions across filters ⇒ the model stats are shared
-    //     and the C search collapses to the biased rate compare. The winner's
-    //     `rs` joins every candidate's rate (C: `rate2_nocoeff`), exactly as
-    //     C's SWITCHABLE-during-encode frame filter demands. ---
-    let (model_rate, model_dist) = {
-        let mut rate_sum: i64 = 0;
-        let mut dist_sum: i64 = 0;
-        let (r, d) = crate::interp_rd::model_rd_with_curvfit(
-            a.bsize,
-            luma_sse,
-            (vis_w * vis_h) as i32,
+    let chroma = ChromaBlock::from_leaf(a, mi_w, mi_h);
+    let cpred = &mut scratch.cpred;
+    let cpu_used = a.transform_search.as_ref().map_or(0, |ctx| ctx.cpu_used);
+    let crop = |uv, w: usize, h: usize| {
+        a.transform_search
+            .as_ref()
+            .and_then(|ctx| ctx.env.pixels_to_frame_edge(a.mi_row, a.mi_col, uv))
+            .map_or((w, h), |(crop_w, crop_h)| (w.min(crop_w), h.min(crop_h)))
+    };
+    let model_plane = |sse, bsize, w, h| {
+        crate::interp_rd::model_rd_with_curvfit(
+            bsize,
+            sse,
+            (w * h) as i32,
             a.dequant_ac,
             a.bd,
             a.rdmult,
-        );
-        rate_sum += i64::from(r);
-        dist_sum += d;
-        for &(sse, plane_bsize, ns) in &chroma_model[..n_chroma_model] {
-            let (r, d) = crate::interp_rd::model_rd_with_curvfit(
-                plane_bsize,
-                sse,
-                ns,
-                a.dequant_ac,
-                a.bd,
-                a.rdmult,
-            );
-            rate_sum += i64::from(r);
-            dist_sum += d;
-        }
-        (rate_sum.min(i64::from(i32::MAX)) as i32, dist_sum)
+        )
     };
-    let (interp_filter, rs) = crate::interp_rd::pick_interp_filter_zero_mv(
-        a.interp_costs,
-        a.interp_ctx,
-        a.use_more_sharp_interp,
-        a.rdmult,
-        model_rate,
-        model_dist,
-    );
+    let mut predict = |filter| {
+        predict_inter_plane_with_warp(
+            a.ref_frame,
+            0,
+            (px_x, px_y),
+            (bw, bh),
+            mv,
+            (0, 0),
+            filter,
+            a.bd,
+            prediction.warp,
+            pred_y,
+            bw,
+        );
+        prediction.blend(0, pred_y, bw);
+        let luma_sse = sse_visible(a.src_y, a.off_y, a.stride, pred_y, bw, vis_w, vis_h);
+        let (model_w, model_h) = crop(false, vis_w, vis_h);
+        let model_luma_sse = if (model_w, model_h) == (vis_w, vis_h) {
+            luma_sse
+        } else {
+            sse_visible(a.src_y, a.off_y, a.stride, pred_y, bw, model_w, model_h)
+        };
+        let gate_luma_dist = scale_dist(model_luma_sse, a.bd);
+        let model_sse = if cpu_used >= 1 {
+            gate_luma_dist >> 4
+        } else {
+            luma_sse
+        };
+        let (mut model_rate, mut model_dist) = model_plane(model_sse, a.bsize, model_w, model_h);
+        let mut chroma_sse = 0;
+        let mut chroma_rd_sse = 0;
+        let mut skip_gate_dist = gate_luma_dist;
+        if let Some(c) = &chroma {
+            for (plane, source) in [(1, a.src_u), (2, a.src_v)] {
+                c.predict(a, plane, cpred, mv, filter, prediction);
+                let (sse, rd_sse) = if a.weighted_chroma_distortion && a.bd > 8 {
+                    highbd_chroma_error(a, source, cpred, c.width, c.vis_w, c.vis_h)
+                } else {
+                    let sse =
+                        sse_visible(source, a.off_uv, a.stride, cpred, c.width, c.vis_w, c.vis_h);
+                    (sse, sse << 4)
+                };
+                chroma_sse += sse;
+                chroma_rd_sse += rd_sse;
+                if cpu_used >= 2 {
+                    let (w, h) = crop(true, c.vis_w, c.vis_h);
+                    let visible_sse = if (w, h) == (c.vis_w, c.vis_h) {
+                        sse
+                    } else {
+                        sse_visible(source, a.off_uv, a.stride, cpred, c.width, w, h)
+                    };
+                    skip_gate_dist += scale_dist(visible_sse, a.bd);
+                } else if cpu_used == 0 {
+                    let (rate, dist) = model_plane(sse, c.plane_bsize, c.vis_w, c.vis_h);
+                    model_rate = model_rate.saturating_add(rate);
+                    model_dist += dist;
+                }
+            }
+        }
+        PredictionStats {
+            model: (model_rate, model_dist),
+            luma_sse,
+            chroma_sse,
+            chroma_rd_sse,
+            skip_gate_dist,
+        }
+    };
+    let ss = if a.monochrome {
+        (0, 0)
+    } else {
+        (a.ss_x, a.ss_y)
+    };
+    let integer_prediction = mv.0 % (8 << ss.1) == 0 && mv.1 % (8 << ss.0) == 0;
+    let (interp_filter, rs, stats) = if prediction.skip_interp_filter {
+        (0, 0, predict(0))
+    } else if let Some(filter) = fixed_filter {
+        let rate = a.interp_costs.0[a.interp_ctx][filter as usize];
+        (usize::from(filter), rate, predict(filter))
+    } else {
+        let mut predicted = None;
+        let (filter, rate) = crate::interp_rd::pick_interp_filter(
+            a.interp_costs,
+            a.interp_ctx,
+            a.use_more_sharp_interp,
+            a.rdmult,
+            |filter| {
+                if !integer_prediction || predicted.is_none() {
+                    predicted = Some((filter, predict(filter as u8)));
+                }
+                predicted.as_ref().unwrap().1.model
+            },
+        );
+        let (previous, mut stats) = predicted.expect("the regular prediction is evaluated first");
+        if !integer_prediction && previous != filter {
+            stats = predict(filter as u8);
+        }
+        (filter, rate, stats)
+    };
+    let PredictionStats {
+        luma_sse,
+        chroma_sse,
+        chroma_rd_sse,
+        model: (model_rate, model_dist),
+        skip_gate_dist,
+    } = stats;
+    if prediction.warp.is_none()
+        && prediction.obmc.is_none()
+        && cpu_used >= 1
+        && best_rd != i64::MAX
+    {
+        let model_rd = rdcost(a.rdmult, rs.saturating_add(model_rate), model_dist);
+        if (model_rd >> 3) * 3 > best_rd {
+            return None;
+        }
+    }
+    // OBMC reuses the translational filter even if that prediction could not
+    // beat the current transform budget.
+    *tested_filter = Some(interp_filter as u8);
+    let skip_rd = rdcost(a.rdmult, mode_rate + rs, skip_gate_dist);
+    let gate_level = (cpu_used - 1).clamp(0, 2);
+    if !inter_transform_gate(a, gate_level, best_skip_rd, skip_rd) {
+        return None;
+    }
 
     // --- SKIP gate: C's own `predict_skip_txfm` fast path ---
     residual_full(
@@ -480,55 +2006,53 @@ fn rd_pick_inter_mode_sb_inner(
         a.reduced_tx_set_used,
         a.skip_txfm_level,
     );
-
-    let mut best: Option<InterBest> = None;
-    for &(mode, mv) in cands {
-        // rung 1 codes only the zero-MV predictor exactly (a plain co-located
-        // copy). A nonzero candidate MV needs the MC path (sub-step 2e) and is
-        // rung 2 — decline rather than mispredict.
-        if mv != (0, 0) {
-            continue;
+    let residual = if !skips || chroma_sse > 0 && a.transform_search.is_some() {
+        match search_inter_transform(
+            a,
+            a.transform_search.as_ref()?,
+            pred_y,
+            residual,
+            chroma.as_ref(),
+            mv,
+            interp_filter as u8,
+            prediction,
+            skips.then_some(luma_sse),
+            mode_rate + rs,
+            best_rd,
+            false,
+            Some(&mut scratch.luma_record),
+        ) {
+            Ok(residual) => residual,
+            Err(TransformRejection::InvalidLuma) => {
+                *tested_filter = None;
+                return None;
+            }
+            Err(TransformRejection::OutsideBudget) => return None,
         }
-        if !skips {
-            // The COEFF arm is a later rung — decline instead of coding a block
-            // whose transform decisions we cannot yet reproduce exactly.
-            continue;
-        }
-
-        let dist = scale_dist(luma_sse + chroma_sse, a.bd);
-        let rate = ref_rate
-            + cost_mv_ref(a.costs, mode, a.mode_context)
-            + rs
-            + a.skip_costs[a.skip_ctx][1];
-        let rd = rdcost(a.rdmult, rate, dist);
-        if rd >= best_rd_in {
-            continue;
-        }
-        let better = match &best {
-            None => true,
-            Some(b) => rd < b.rdcost,
+    } else {
+        let dist = if a.weighted_chroma_distortion {
+            // av1_merge_rd_stats_weighted combines the summed U/V RD stats.
+            scale_dist(luma_sse, a.bd) + chroma_rd_sse * 15 / 16
+        } else {
+            scale_dist(luma_sse + chroma_sse, a.bd)
         };
-        if better {
-            best = Some(InterBest {
-                mode,
-                interp_filter: interp_filter as u8,
-                ref_frame0: LAST_FRAME as i8,
-                mv_row: mv.0,
-                mv_col: mv.1,
-                mode_context: a.mode_context,
-                skip_txfm: true,
-                rate,
-                dist,
-                rdcost: rd,
-            });
+        InterResidual {
+            rate: a.skip_costs[a.skip_ctx][1],
+            dist,
+            luma_rate: a.skip_costs[a.skip_ctx][1],
+            luma_dist: scale_dist(luma_sse, a.bd),
+            skippable: true,
+            tx_type_map: Vec::new(),
+            inter_tx_size: [crate::tx_search::MAX_TXSIZE_RECT_LOOKUP[a.bsize]; 16],
         }
-    }
-    best
+    };
+    Some((interp_filter as u8, rs, residual, skip_rd))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inter_costs::{LAST_FRAME, ref_cost_single_last};
 
     fn flat_ref(w: usize, h: usize, val: u16) -> RefFrame {
         RefFrame {
@@ -545,15 +2069,11 @@ mod tests {
         }
     }
 
-    /// A block whose source EQUALS the reference must predict-skip with zero
-    /// distortion, and the winner must be the cheapest-rate mode. With the
-    /// default CDFs that is NEARESTMV (GLOBALMV pays the improbable zeromv
-    /// branch) — the same mode `aomenc` codes for the zero-MV P, measured with
-    /// the instrumented libaom decoder.
     #[test]
-    fn identical_source_picks_nearestmv_skip_at_zero_dist() {
-        let costs =
-            crate::inter_costs::derive_inter_mode_costs(&crate::inter_costs::InterFrameCdfs::defaults());
+    fn skip_rd_uses_nearestmv_rate_and_resolved_chroma_weight() {
+        let costs = crate::inter_costs::derive_inter_mode_costs(
+            &crate::inter_costs::InterFrameCdfs::defaults(),
+        );
         let skip_costs = [[100i32, 50]; 3];
         let rf = flat_ref(64, 64, 128);
         let src = vec![128u16; 64 * 64];
@@ -576,11 +2096,17 @@ mod tests {
             off_y: 0,
             off_uv: 0,
             ref_frame: &rf,
+            ref_frame_id: LAST_FRAME as i8,
+            motion_mode: None,
             mode_context: 0,
             nearest_mv: (0, 0),
             near_mv: (0, 0),
             global_mv: (0, 0),
+            global_warp: None,
+            global_wmtype: 0,
+            enable_global_motion: true,
             ref_mv_count: 1,
+            motion_search: None,
             rdmult: 100,
             qindex: 240,
             reduced_tx_set_used: false,
@@ -590,13 +2116,20 @@ mod tests {
             skip_txfm_level: 1,
             intra_inter_ctx: 0,
             single_ref_ctx: SingleRefCtx::default(),
+            single_comp_mode_rate: 0,
             interp_costs: &crate::interp_rd::SwitchableInterpCosts::from_default_cdfs(),
             interp_ctx: 3,
             use_more_sharp_interp: false,
+            weighted_chroma_distortion: false,
             dequant_ac: 0,
+            transform_search: None,
         };
+        // With a perfect match, the default CDFs favor NEARESTMV over GLOBALMV.
         let best = rd_pick_inter_mode_sb(&a, i64::MAX).expect("a perfect match must be codeable");
-        assert_eq!(best.mode, NEARESTMV, "NEARESTMV is the cheapest zero-MV mode");
+        assert_eq!(
+            best.mode, NEARESTMV,
+            "NEARESTMV is the cheapest zero-MV mode"
+        );
         assert_eq!(best.dist, 0, "identical source and reference ⇒ zero SSE");
         assert!(best.skip_txfm);
         assert_eq!(best.ref_frame0, LAST_FRAME as i8);
@@ -610,15 +2143,44 @@ mod tests {
             + crate::interp_rd::SWITCHABLE_INTERP_RATE_FACTOR * interp.0[3][0]
             + skip_costs[0][1];
         assert_eq!(best.rate, expect_rate);
+
+        // Four 32x32 chroma transforms in a 128x128 4:2:0 block.
+        let rf = flat_ref(128, 128, 128);
+        let src_y = vec![128; 128 * 128];
+        let mut src_u = vec![128; 128 * 64];
+        for (offset, residual) in [(0, 2), (32, 3), (32 * 128, 1), (32 * 128 + 32, 3)] {
+            src_u[offset] += residual;
+        }
+        let mut weighted = InterLeafArgs {
+            bsize: 15, // BLOCK_128X128
+            mi_rows: 32,
+            mi_cols: 32,
+            monochrome: false,
+            is_chroma_ref: true,
+            stride: 128,
+            src_y: &src_y,
+            src_u: &src_u,
+            src_v: &src_y,
+            ref_frame: &rf,
+            ref_frame_id: LAST_FRAME as i8,
+            motion_mode: None,
+            weighted_chroma_distortion: true,
+            ..a
+        };
+        let dist = |a: &InterLeafArgs<'_>| rd_pick_inter_mode_sb(a, i64::MAX).unwrap().dist;
+        assert_eq!(dist(&weighted), 23 * 15);
+        weighted.bd = 10;
+        // Round the four SSEs [4, 9, 1, 9] individually to [0, 1, 0, 1]
+        // before the x16 RD scale and 15/16 weight.
+        assert_eq!(dist(&weighted), 2 * 15);
     }
 
-    /// A block whose source is FAR from the reference must NOT predict-skip, so
-    /// the arm declines (the COEFF arm is a later rung). This is the guard that
-    /// keeps a non-skip block from being emitted as skip.
+    /// A luma predictor miss requires a transform context to evaluate the residual.
     #[test]
-    fn high_residual_block_declines() {
-        let costs =
-            crate::inter_costs::derive_inter_mode_costs(&crate::inter_costs::InterFrameCdfs::defaults());
+    fn high_residual_block_declines_without_transform_context() {
+        let costs = crate::inter_costs::derive_inter_mode_costs(
+            &crate::inter_costs::InterFrameCdfs::defaults(),
+        );
         let skip_costs = [[100i32, 50]; 3];
         let rf = flat_ref(64, 64, 0);
         // A high-contrast source against a flat-zero reference.
@@ -645,11 +2207,17 @@ mod tests {
             off_y: 0,
             off_uv: 0,
             ref_frame: &rf,
+            ref_frame_id: LAST_FRAME as i8,
+            motion_mode: None,
             mode_context: 0,
             nearest_mv: (0, 0),
             near_mv: (0, 0),
             global_mv: (0, 0),
+            global_warp: None,
+            global_wmtype: 0,
+            enable_global_motion: true,
             ref_mv_count: 1,
+            motion_search: None,
             rdmult: 100,
             // A LOW qindex: fine quantization ⇒ the residual will not be
             // predicted away.
@@ -661,14 +2229,17 @@ mod tests {
             skip_txfm_level: 1,
             intra_inter_ctx: 0,
             single_ref_ctx: SingleRefCtx::default(),
+            single_comp_mode_rate: 0,
             interp_costs: &crate::interp_rd::SwitchableInterpCosts::from_default_cdfs(),
             interp_ctx: 3,
             use_more_sharp_interp: false,
+            weighted_chroma_distortion: false,
             dequant_ac: 0,
+            transform_search: None,
         };
         assert!(
             rd_pick_inter_mode_sb(&a, i64::MAX).is_none(),
-            "a high-residual block must decline (COEFF arm not in scope), not code as skip"
+            "the high-residual block requires a transform context"
         );
     }
 
@@ -676,8 +2247,9 @@ mod tests {
     /// returns a winner worse than the caller's incumbent (C's `ref_best_rd`).
     #[test]
     fn respects_ref_best_rd_budget() {
-        let costs =
-            crate::inter_costs::derive_inter_mode_costs(&crate::inter_costs::InterFrameCdfs::defaults());
+        let costs = crate::inter_costs::derive_inter_mode_costs(
+            &crate::inter_costs::InterFrameCdfs::defaults(),
+        );
         let skip_costs = [[100i32, 50]; 3];
         let rf = flat_ref(64, 64, 128);
         let src = vec![128u16; 64 * 64];
@@ -701,11 +2273,17 @@ mod tests {
                 off_y: 0,
                 off_uv: 0,
                 ref_frame: &rf,
+                ref_frame_id: LAST_FRAME as i8,
+                motion_mode: None,
                 mode_context: 0,
                 nearest_mv: (0, 0),
                 near_mv: (0, 0),
                 global_mv: (0, 0),
+                global_warp: None,
+                global_wmtype: 0,
+                enable_global_motion: true,
                 ref_mv_count: 1,
+                motion_search: None,
                 rdmult: 100,
                 qindex: 240,
                 reduced_tx_set_used: false,
@@ -715,10 +2293,13 @@ mod tests {
                 skip_txfm_level: 1,
                 intra_inter_ctx: 0,
                 single_ref_ctx: SingleRefCtx::default(),
-            interp_costs: &crate::interp_rd::SwitchableInterpCosts::from_default_cdfs(),
-            interp_ctx: 3,
-            use_more_sharp_interp: false,
-            dequant_ac: 0,
+                single_comp_mode_rate: 0,
+                interp_costs: &crate::interp_rd::SwitchableInterpCosts::from_default_cdfs(),
+                interp_ctx: 3,
+                use_more_sharp_interp: false,
+                weighted_chroma_distortion: false,
+                dequant_ac: 0,
+                transform_search: None,
             };
             rd_pick_inter_mode_sb(&a, budget)
         };

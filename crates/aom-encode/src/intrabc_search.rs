@@ -33,7 +33,6 @@
 //! flag selects the C hbd hash arms (xor-fold) exactly as
 //! `is_cur_buf_hbd(xd)` does.
 
-
 /// `kSrcBits` (hash_motion.c).
 const K_SRC_BITS: u32 = 16;
 /// `kMaxCandidatesPerHashBucket`.
@@ -82,7 +81,11 @@ impl Crc32c {
         // Build the position tables by evaluating the general path on basis
         // inputs — bit-exact against `value` by construction, no second
         // implementation to audit.
-        let base = Crc32c { table, t16: [[0; 256]; 16], zero16: 0 };
+        let base = Crc32c {
+            table,
+            t16: [[0; 256]; 16],
+            zero16: 0,
+        };
         let mut t16 = [[0u32; 256]; 16];
         let zero16 = base.value(&[0u8; 16]);
         for (i, t) in t16.iter_mut().enumerate() {
@@ -126,30 +129,55 @@ impl Crc32c {
 
     /// `av1_get_crc32c_value_c` (hash.c): little-endian 8-byte slicing.
     pub fn value(&self, buf: &[u8]) -> u32 {
-        let t = &self.table;
-        let mut crc: u64 = 0xffffffff;
-        let mut i = 0usize;
-        // The C aligns to 8; our buffers are 16-byte Vec-backed slices whose
-        // base alignment Rust doesn't pin, but the RESULT is
-        // alignment-independent (the prefix loop consumes bytes identically).
-        while i < buf.len() && (buf.len() - i) >= 8 {
-            let chunk = u64::from_le_bytes(buf[i..i + 8].try_into().unwrap());
-            crc ^= chunk;
-            crc = u64::from(t[7][(crc & 0xff) as usize])
-                ^ u64::from(t[6][((crc >> 8) & 0xff) as usize])
-                ^ u64::from(t[5][((crc >> 16) & 0xff) as usize])
-                ^ u64::from(t[4][((crc >> 24) & 0xff) as usize])
-                ^ u64::from(t[3][((crc >> 32) & 0xff) as usize])
-                ^ u64::from(t[2][((crc >> 40) & 0xff) as usize])
-                ^ u64::from(t[1][((crc >> 48) & 0xff) as usize])
-                ^ u64::from(t[0][(crc >> 56) as usize]);
-            i += 8;
+        let mut crc = u32::MAX;
+        let mut chunks = buf.chunks_exact(8);
+        for chunk in &mut chunks {
+            crc = self.update_word(crc, u64::from_le_bytes(chunk.try_into().unwrap()));
         }
-        while i < buf.len() {
-            crc = u64::from(t[0][((crc ^ u64::from(buf[i])) & 0xff) as usize]) ^ (crc >> 8);
-            i += 1;
+        for &byte in chunks.remainder() {
+            crc = self.update_byte(crc, byte);
         }
-        (crc as u32) ^ 0xffffffff
+        !crc
+    }
+
+    /// LibAOM hashes the native-endian signed residual samples as bytes.
+    pub(crate) fn value_i16(&self, buf: &[i16]) -> u32 {
+        let mut crc = u32::MAX;
+        let mut chunks = buf.chunks_exact(4);
+        for chunk in &mut chunks {
+            let [a, b, c, d] = <[i16; 4]>::try_from(chunk).unwrap();
+            let a = u64::from(u16::from_le_bytes(a.to_ne_bytes()));
+            let b = u64::from(u16::from_le_bytes(b.to_ne_bytes()));
+            let c = u64::from(u16::from_le_bytes(c.to_ne_bytes()));
+            let d = u64::from(u16::from_le_bytes(d.to_ne_bytes()));
+            crc = self.update_word(crc, a | (b << 16) | (c << 32) | (d << 48));
+        }
+        for byte in chunks
+            .remainder()
+            .iter()
+            .flat_map(|sample| sample.to_ne_bytes())
+        {
+            crc = self.update_byte(crc, byte);
+        }
+        !crc
+    }
+
+    #[inline]
+    fn update_word(&self, crc: u32, word: u64) -> u32 {
+        let mixed = (u64::from(crc) ^ word).to_le_bytes();
+        self.table[7][usize::from(mixed[0])]
+            ^ self.table[6][usize::from(mixed[1])]
+            ^ self.table[5][usize::from(mixed[2])]
+            ^ self.table[4][usize::from(mixed[3])]
+            ^ self.table[3][usize::from(mixed[4])]
+            ^ self.table[2][usize::from(mixed[5])]
+            ^ self.table[1][usize::from(mixed[6])]
+            ^ self.table[0][usize::from(mixed[7])]
+    }
+
+    #[inline]
+    fn update_byte(&self, crc: u32, byte: u8) -> u32 {
+        self.table[0][usize::from((crc as u8) ^ byte)] ^ (crc >> 8)
     }
 }
 
@@ -589,7 +617,10 @@ fn build_nmv_component_cost_table(mvcost: &mut [i32], comp_cdf: &[u16; 69], prec
     // precision > MV_SUBPEL_NONE (-1): the fractional-pel bit costs.
     if precision > MV_SUBPEL_NONE {
         for i in 0..CLASS0_SIZE {
-            cost_tokens(&mut class0_fp_cost[i], &comp_cdf[48 + i * 5..48 + i * 5 + 5]);
+            cost_tokens(
+                &mut class0_fp_cost[i],
+                &comp_cdf[48 + i * 5..48 + i * 5 + 5],
+            );
         }
         cost_tokens(&mut fp_cost, &comp_cdf[58..63]);
     }
@@ -859,7 +890,11 @@ mod tests {
                 s = s.wrapping_mul(1664525).wrapping_add(1013904223);
                 *v = (s >> 24) as u8;
             }
-            assert_eq!(crc.value16(&b), crc.value(&b), "value16 != value for {b:02x?}");
+            assert_eq!(
+                crc.value16(&b),
+                crc.value(&b),
+                "value16 != value for {b:02x?}"
+            );
         }
     }
 
@@ -970,12 +1005,28 @@ mod tests {
             }
         }
         assert_eq!(radii, NSTEP_RADII);
-        assert_eq!(NSTEP_RADII, [1, 2, 3, 5, 8, 12, 18, 27, 41, 62, 93, 140, 210, 210, 210]);
+        assert_eq!(
+            NSTEP_RADII,
+            [1, 2, 3, 5, 8, 12, 18, 27, 41, 62, 93, 140, 210, 210, 210]
+        );
 
         // Stage 0 (R=1 <= 5): 8 pts, tan = 1; the 4 axis + 4 diagonal sites.
         let (s0, p0) = nstep_stage_sites(1, false);
         assert_eq!(p0, 8);
-        assert_eq!(&s0[..9], &[(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (-1, 1), (1, -1)]);
+        assert_eq!(
+            &s0[..9],
+            &[
+                (0, 0),
+                (-1, 0),
+                (1, 0),
+                (0, -1),
+                (0, 1),
+                (-1, -1),
+                (1, 1),
+                (-1, 1),
+                (1, -1)
+            ]
+        );
         // Stage 4 (R=8 > 5): 12 pts, tan = (int)(0.41*8) = 3.
         let (s4, p4) = nstep_stage_sites(8, false);
         assert_eq!(p4, 12);
@@ -1051,6 +1102,7 @@ mod tests {
             ref_stride: stride,
             w: 8,
             h: 8,
+            bit_depth: 8,
             limits: FullMvLimits {
                 col_min: -20,
                 col_max: 20,
@@ -1328,8 +1380,9 @@ const NSTEP_RADII: [i32; 15] = [1, 2, 3, 5, 8, 12, 18, 27, 41, 62, 93, 140, 210,
 /// (`av1_get_default_mv_search_method` → method 2, verified by sibling-C dump:
 /// `num_search_steps = 16`, every stage 8 points, `radius[0..] =
 /// 1,2,3,5,8,12,18,...`).
-const NSTEP_8PT_RADII: [i32; 16] =
-    [1, 2, 3, 5, 8, 12, 18, 27, 41, 62, 93, 140, 210, 210, 210, 210];
+const NSTEP_8PT_RADII: [i32; 16] = [
+    1, 2, 3, 5, 8, 12, 18, 27, 41, 62, 93, 140, 210, 210, 210, 210,
+];
 
 /// One NSTEP stage's search sites (`search_site_mvs[13]`, mcomp.c:493): center
 /// + 4 axis + up to 8 tangents. For NSTEP (`eight_pt = false`): `radius <= 5`
@@ -1443,7 +1496,11 @@ impl SiteCfg {
 /// DIAMOND/CLAMPED_DIAMOND → BIGDIA) when `use_bsize_dependent_search_method`
 /// is 1..=3 and `min(bw, bh) >= {128, 64, 32}[m - 1]`. Method 4 needs the
 /// nonrd `source_sad_nonrd` state and never arises on the all-intra path.
-fn intrabc_search_cfg(mv_sf: &crate::speed_features::MvSpeedFeatures, bw: usize, bh: usize) -> SiteCfg {
+fn intrabc_search_cfg(
+    mv_sf: &crate::speed_features::MvSpeedFeatures,
+    bw: usize,
+    bh: usize,
+) -> SiteCfg {
     use crate::speed_features::MvSearchMethod as M;
     let m = mv_sf.use_bsize_dependent_search_method;
     let faster = (1..=3).contains(&m) && bw.min(bh) >= [128usize, 64, 32][(m - 1) as usize];
@@ -1491,6 +1548,7 @@ struct FullPelSearch<'a> {
     ref_stride: usize,
     w: usize,
     h: usize,
+    bit_depth: u8,
     limits: FullMvLimits,
     dv: &'a DvCosts,
     /// `dv_ref` in subpel (1/8-pel, `& 7 == 0`) and full-pel.
@@ -1530,7 +1588,7 @@ impl FullPelSearch<'_> {
     #[inline]
     fn sad(&self, r: i32, c: i32) -> u32 {
         if self.skip_rows {
-            2 * sad_wxh(
+            (2 * sad_wxh(
                 self.src,
                 self.src_off,
                 2 * self.src_stride,
@@ -1539,7 +1597,7 @@ impl FullPelSearch<'_> {
                 2 * self.ref_stride,
                 self.w,
                 self.h / 2,
-            )
+            )) >> (self.bit_depth - 8)
         } else {
             self.sad_full(r, c)
         }
@@ -1556,31 +1614,35 @@ impl FullPelSearch<'_> {
             self.ref_stride,
             self.w,
             self.h,
-        )
+        ) >> (self.bit_depth - 8)
     }
     #[inline]
-    fn var(&self, r: i32, c: i32) -> u32 {
-        variance_wxh(
-            self.src,
-            self.src_off,
+    fn var_and_sse(&self, r: i32, c: i32) -> (u32, u32) {
+        aom_dsp::dist::highbd_variance(
+            &self.src[self.src_off..],
             self.src_stride,
-            self.refb,
-            self.ref_at(r, c),
+            &self.refb[self.ref_at(r, c)..],
             self.ref_stride,
             self.w,
             self.h,
+            self.bit_depth,
         )
     }
     /// `mvsad_err_cost_` — the SAD-metric MV cost (`sad_per_bit`).
     #[inline]
     fn sad_mv_cost(&self, r: i32, c: i32) -> u32 {
-        mvsad_err_cost(r - self.full_ref_row, c - self.full_ref_col, self.dv, self.sad_per_bit) as u32
+        mvsad_err_cost(
+            r - self.full_ref_row,
+            c - self.full_ref_col,
+            self.dv,
+            self.sad_per_bit,
+        ) as u32
     }
     /// `get_mvpred_var_cost` (mcomp.c:644) = variance + `mv_err_cost_`
     /// (`error_per_bit`). The subpel diff is `fullmv*8 - dv_ref_subpel`.
     #[inline]
     fn var_cost(&self, r: i32, c: i32) -> i64 {
-        i64::from(self.var(r, c))
+        i64::from(self.var_and_sse(r, c).0)
             + i64::from(mv_err_cost(
                 r * 8 - self.ref_row_sub,
                 c * 8 - self.ref_col_sub,
@@ -1680,8 +1742,14 @@ fn full_pixel_diamond(
     let mut n = n0;
     while n < further_steps {
         n += 1;
-        let (_sad, tr, tc, num00) =
-            diamond_search_sad(s, start_row, start_col, start_sad, step_param + n as usize, cfg);
+        let (_sad, tr, tc, num00) = diamond_search_sad(
+            s,
+            start_row,
+            start_col,
+            start_sad,
+            step_param + n as usize,
+            cfg,
+        );
         let thissme = s.var_cost(tr, tc);
         if thissme < bestsme {
             bestsme = thissme;
@@ -1761,7 +1829,10 @@ fn full_pixel_exhaustive(
     let (mut range, interval) = patterns[0];
     let mut best_row = start_row;
     let mut best_col = start_col;
-    if !(K_MIN_RANGE..=K_MAX_RANGE).contains(&range) || interval < K_MIN_INTERVAL || interval > range {
+    if !(K_MIN_RANGE..=K_MAX_RANGE).contains(&range)
+        || interval < K_MIN_INTERVAL
+        || interval > range
+    {
         return (i64::MAX, start_row, start_col);
     }
     let baseline_interval_divisor = range / interval;
@@ -1801,7 +1872,7 @@ fn full_pixel_exhaustive(
 /// SADs and that result is returned. `prune_mesh_search` is
 /// `!is_intra_mode`-gated (:1839) and never applies here.
 #[allow(clippy::too_many_arguments)]
-fn full_pixel_search_intrabc(
+fn full_pixel_search_with_mesh(
     s: &FullPelSearch,
     start_row: i32,
     start_col: i32,
@@ -1821,9 +1892,20 @@ fn full_pixel_search_intrabc(
         let skip_sad = i64::from(s.sad(best_row, best_col));
         let k_sad_thresh = 1i64 << log2_mi;
         if sad > k_sad_thresh && (skip_sad - sad).abs() * 10 >= sad.max(1) * 9 {
-            let full = FullPelSearch { skip_rows: false, ..*s };
-            return full_pixel_search_intrabc(
-                &full, start_row, start_col, step_param, cfg, mi_w, mi_h, mesh_thresh, mesh_patterns,
+            let full = FullPelSearch {
+                skip_rows: false,
+                ..*s
+            };
+            return full_pixel_search_with_mesh(
+                &full,
+                start_row,
+                start_col,
+                step_param,
+                cfg,
+                mi_w,
+                mi_h,
+                mesh_thresh,
+                mesh_patterns,
             );
         }
     }
@@ -1893,6 +1975,7 @@ pub fn full_pixel_search_inter(
         ref_stride,
         w,
         h,
+        bit_depth: 8,
         limits,
         dv,
         ref_row_sub,
@@ -1904,6 +1987,117 @@ pub fn full_pixel_search_inter(
         skip_rows: false,
     };
     full_pixel_diamond(&s, full_ref_row, full_ref_col, step_param, SiteCfg::Nstep)
+}
+
+/// Full-pel luma search from a zero predictor for the 16×16 blocks in
+/// `av1_get_max_min_partition_features`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn simple_motion_search_sse(
+    src: &[u16],
+    src_stride: usize,
+    reference: &[u16],
+    ref_offset: usize,
+    ref_stride: usize,
+    bit_depth: u8,
+    mv_costs: &DvCosts,
+    error_per_bit: i32,
+    sad_per_bit: i32,
+    limits: FullMvLimits,
+    step_param: usize,
+    method: SiteCfg,
+    speed: i32,
+    skip_rows: bool,
+) -> (i32, i32, u32) {
+    let search = FullPelSearch {
+        src,
+        src_off: 0,
+        refb: reference,
+        ref_off: ref_offset,
+        src_stride,
+        ref_stride,
+        w: 16,
+        h: 16,
+        bit_depth,
+        limits,
+        dv: mv_costs,
+        ref_row_sub: 0,
+        ref_col_sub: 0,
+        full_ref_row: 0,
+        full_ref_col: 0,
+        error_per_bit,
+        sad_per_bit,
+        skip_rows,
+    };
+    let (_, row, col) = full_pixel_search_with_mesh(
+        &search,
+        0,
+        0,
+        step_param,
+        method,
+        4,
+        4,
+        1 << 26,
+        &good_quality_mesh_pattern(speed),
+    );
+    (row, col, search.var_and_sse(row, col).1)
+}
+
+/// `good_quality_mesh_patterns` for GOOD speeds 1 and 2.
+fn good_quality_mesh_pattern(speed: i32) -> [(i32, i32); 4] {
+    if speed == 2 {
+        [(64, 8), (14, 2), (7, 1), (7, 1)]
+    } else {
+        [(64, 8), (28, 4), (15, 1), (7, 1)]
+    }
+}
+
+/// GOOD single-reference full-pel search. The variance and SSE seed
+/// fractional motion estimation.
+pub(crate) fn good_fullpel_motion_search(
+    p: &crate::inter_me::SingleMotionSearchParams<'_>,
+    fullpel_start: (i32, i32),
+    bit_depth: u8,
+    skip_rows: bool,
+    method: SiteCfg,
+    speed: i32,
+) -> ((i32, i32), (u32, u32)) {
+    let (row, col) = p.ref_mv;
+    let mut limits = p.mv_limits;
+    set_mv_search_range(&mut limits, row, col);
+    let full_ref_row = get_fullmv_from_mv(row);
+    let full_ref_col = get_fullmv_from_mv(col);
+    let search = FullPelSearch {
+        src: p.src,
+        src_off: p.src_off,
+        refb: p.refb,
+        ref_off: p.ref_origin,
+        src_stride: p.src_stride,
+        ref_stride: p.ref_stride,
+        w: p.w,
+        h: p.h,
+        bit_depth,
+        limits,
+        dv: p.dv,
+        ref_row_sub: row,
+        ref_col_sub: col,
+        full_ref_row,
+        full_ref_col,
+        error_per_bit: p.error_per_bit,
+        sad_per_bit: p.sad_per_bit,
+        skip_rows,
+    };
+    let (_, y, x) = full_pixel_search_with_mesh(
+        &search,
+        fullpel_start.0,
+        fullpel_start.1,
+        p.step_param,
+        method,
+        p.w / 4,
+        p.h / 4,
+        1 << 26,
+        &good_quality_mesh_pattern(speed),
+    );
+    ((y * 8, x * 8), search.var_and_sse(y, x))
 }
 
 // ---------------------------------------------------------------------------
@@ -1997,7 +2191,13 @@ pub fn predict_skip_txfm(
     let max_tx = MAX_PREDICT_SF_TX_SIZE[bsize];
     let tx_w = crate::tx_search::TXS_W[max_tx];
     let tx_h = crate::tx_search::TXS_H[max_tx];
-    let bd_idx = if bd == 8 { 0 } else if bd == 10 { 1 } else { 2 };
+    let bd_idx = if bd == 8 {
+        0
+    } else if bd == 10 {
+        1
+    } else {
+        2
+    };
     let max_qcoef_thresh = u64::from(SKIP_PRED_THRESHOLD[bd_idx][bsize]);
     let ac_q = i64::from(aom_dsp::quant::av1_ac_quant_qtx(qindex, 0, bd as u8));
     let dc_thresh = max_qcoef_thresh * dc_q as u64;
@@ -2298,7 +2498,11 @@ pub fn rd_pick_intrabc_mode_sb(
 
     // IBC_MOTION_ABOVE=0, IBC_MOTION_LEFT=1; intrabc_search_level 0 searches
     // BOTH, level >= 1 only ABOVE (rdopt.c:3510-3512 `max_dir`).
-    let max_dir = if a.mv_sf.intrabc_search_level >= 1 { 1 } else { 2 };
+    let max_dir = if a.mv_sf.intrabc_search_level >= 1 {
+        1
+    } else {
+        2
+    };
     for dir in 0..max_dir {
         let mut lim = if dir == 0 {
             FullMvLimits {
@@ -2332,7 +2536,11 @@ pub fn rd_pick_intrabc_mode_sb(
         } else {
             (u32::MAX, 0)
         };
-        let bucket_len = if hash_eligible { a.hash.bucket_len(h1) } else { 0 };
+        let bucket_len = if hash_eligible {
+            a.hash.bucket_len(h1)
+        } else {
+            0
+        };
         if bucket_len > 1 {
             let x_pos = a.mi_col * MI_SIZE;
             let y_pos = a.mi_row * MI_SIZE;
@@ -2352,8 +2560,16 @@ pub fn rd_pick_intrabc_mode_sb(
                 let dv_r = (i32::from(cand.y) - y_pos) * 8;
                 let dv_c = (i32::from(cand.x) - x_pos) * 8;
                 if !is_dv_valid(
-                    dv_r, dv_c, a.mi_row, a.mi_col, a.bsize, a.tile, a.mib_size_log2,
-                    a.is_chroma_ref, if a.monochrome { 1 } else { 3 }, a.ss_x as i32,
+                    dv_r,
+                    dv_c,
+                    a.mi_row,
+                    a.mi_col,
+                    a.bsize,
+                    a.tile,
+                    a.mib_size_log2,
+                    a.is_chroma_ref,
+                    if a.monochrome { 1 } else { 3 },
+                    a.ss_x as i32,
                     a.ss_y as i32,
                 ) {
                     continue;
@@ -2374,13 +2590,18 @@ pub fn rd_pick_intrabc_mode_sb(
                 // block, rdopt.c:3482) and `xd->cur_buf = cpi->source`
                 // (encoder.c:4121, encodeframe.c:217). Only the RD stage
                 // (av1_enc_build_inter_predictor) predicts from the recon.
-                let ref_off = (a.off_y as i64
-                    + i64::from(fm_r) * a.stride as i64
-                    + i64::from(fm_c)) as usize;
-                let var =
-                    variance_wxh(a.src_y, a.off_y, a.stride, a.src_y, ref_off, a.stride, bw, bh);
+                let ref_off =
+                    (a.off_y as i64 + i64::from(fm_r) * a.stride as i64 + i64::from(fm_c)) as usize;
+                let var = variance_wxh(
+                    a.src_y, a.off_y, a.stride, a.src_y, ref_off, a.stride, bw, bh,
+                );
                 let cost = i64::from(var)
-                    + i64::from(mv_err_cost(dv_r - ref_r, dv_c - ref_c, a.dv_costs, a.error_per_bit));
+                    + i64::from(mv_err_cost(
+                        dv_r - ref_r,
+                        dv_c - ref_c,
+                        a.dv_costs,
+                        a.error_per_bit,
+                    ));
                 if cost < best_hash_cost {
                     best_hash_cost = cost;
                     best_mv = Some((fm_r, fm_c));
@@ -2407,6 +2628,7 @@ pub fn rd_pick_intrabc_mode_sb(
                 ref_stride: a.stride,
                 w: bw,
                 h: bh,
+                bit_depth: 8,
                 limits: lim,
                 dv: a.dv_costs,
                 ref_row_sub: ref_r,
@@ -2419,7 +2641,7 @@ pub fn rd_pick_intrabc_mode_sb(
                 // (mcomp.c:127).
                 skip_rows: a.mv_sf.use_downsampled_sad == 2 && bh >= 16,
             };
-            let (sme, pr, pc) = full_pixel_search_intrabc(
+            let (sme, pr, pc) = full_pixel_search_with_mesh(
                 &s,
                 ref_r >> 3,
                 ref_c >> 3,
@@ -2448,8 +2670,17 @@ pub fn rd_pick_intrabc_mode_sb(
         let dv_r = fm_r * 8;
         let dv_c = fm_c * 8;
         if !is_dv_valid(
-            dv_r, dv_c, a.mi_row, a.mi_col, a.bsize, a.tile, a.mib_size_log2, a.is_chroma_ref,
-            if a.monochrome { 1 } else { 3 }, a.ss_x as i32, a.ss_y as i32,
+            dv_r,
+            dv_c,
+            a.mi_row,
+            a.mi_col,
+            a.bsize,
+            a.tile,
+            a.mib_size_log2,
+            a.is_chroma_ref,
+            if a.monochrome { 1 } else { 3 },
+            a.ss_x as i32,
+            a.ss_y as i32,
         ) {
             continue;
         }
@@ -2461,14 +2692,33 @@ pub fn rd_pick_intrabc_mode_sb(
             aom_dsp::trace_out!(
                 "[r-mv] mi({},{}) dv=({},{}) ref=({},{}) rate_mv={} \
                  intrabc_cost={} mode_rate={} skip_ctx={} skip1={}",
-                a.mi_row, a.mi_col, dv_r, dv_c, ref_r, ref_c, rate_mv, rate_mode,
-                rate_mode + rate_mv, a.skip_ctx, a.skip_costs[a.skip_ctx][1]
+                a.mi_row,
+                a.mi_col,
+                dv_r,
+                dv_c,
+                ref_r,
+                ref_c,
+                rate_mv,
+                rate_mode,
+                rate_mode + rate_mv,
+                a.skip_ctx,
+                a.skip_costs[a.skip_ctx][1]
             );
         }
 
         // Prediction into scratch (luma + chroma from the recon at the DV).
         let mut pred_y = vec![0u16; bw * bh];
-        intrabc_predict_luma(recon_y, a.off_y, a.stride, fm_r, fm_c, &mut pred_y, bw, bw, bh);
+        intrabc_predict_luma(
+            recon_y,
+            a.off_y,
+            a.stride,
+            fm_r,
+            fm_c,
+            &mut pred_y,
+            bw,
+            bw,
+            bh,
+        );
         // No chroma prediction here: the per-candidate chroma SSE loop it fed
         // was dropped in e29e568, and the coeff arm predicts chroma itself.
 
@@ -2488,7 +2738,8 @@ pub fn rd_pick_intrabc_mode_sb(
         let mut luma_sse: i64 = 0;
         for r in 0..bh {
             for c in 0..bw {
-                let d = i32::from(a.src_y[a.off_y + r * a.stride + c]) - i32::from(pred_y[r * bw + c]);
+                let d =
+                    i32::from(a.src_y[a.off_y + r * a.stride + c]) - i32::from(pred_y[r * bw + c]);
                 luma_resid[r * bw + c] = d as i16;
                 if r < vis_bh && c < vis_bw {
                     luma_sse += i64::from(d) * i64::from(d);
@@ -2524,143 +2775,142 @@ pub fn rd_pick_intrabc_mode_sb(
         let max_tx = crate::tx_search::MAX_TXSIZE_RECT_LOOKUP[a.bsize];
 
         // Luma: the predict_skip arm (set_skip_txfm) or the var-tx COEFF arm.
-        let (y_rate, y_dist, y_sse, y_skip, inter_tx_size, luma_tx_type_map, y_leaves) = if luma_skip
-        {
-            // set_skip_txfm (tx_search.c:245-281): tx_type_map all DCT_DCT,
-            // inter_tx_size all max_txsize_rect_lookup[bsize],
-            // dist = sse = ROUND_POWER_OF_TWO(dist, 2*(bd-8)) << 4, and the
-            // NONZERO intermediate rate = zero_blk_rate * n_txb (needed by the
-            // skip-vs-non-skip decision below even though the skip branch
-            // discards it).
-            let scaled = if a.bd > 8 {
-                let sh = 2 * (u32::from(a.bd) - 8);
-                (luma_sse + (1 << (sh - 1))) >> sh
-            } else {
-                luma_sse
-            };
-            let d = scaled << 4;
-            let (sc, _dc) = aom_dsp::txb::get_txb_ctx(
-                a.bsize,
-                max_tx,
-                0,
-                &a.above_ctx[0][a.mi_col as usize..],
-                &a.left_ctx[0][(a.mi_row & 31) as usize..],
-            );
-            let zero_blk_rate = a.coeff_costs_y.tables(max_tx).txb_skip[sc as usize * 2 + 1];
-            let n_txb = (bw / crate::tx_search::TXS_W[max_tx]).max(1)
-                * (bh / crate::tx_search::TXS_H[max_tx]).max(1);
-            (
-                zero_blk_rate * n_txb as i32,
-                d,
-                d,
-                true,
-                [max_tx; 16],
-                vec![0u8; mi_w * mi_h],
-                Vec::new(),
-            )
-        } else {
-            let (ymbw, ymbh, _, _) = crate::tx_search::max_block_units(
-                a.mi_cols,
-                a.mi_rows,
-                a.mi_col,
-                a.mi_row,
-                mi_w as i32,
-                mi_h as i32,
-                bw,
-                bh,
-                0,
-                0,
-            );
-            let env = crate::var_tx::VarTxEnv {
-                bsize: a.bsize,
-                max_blocks_wide: ymbw,
-                max_blocks_high: ymbh,
-                residual: &luma_resid,
-                residual_stride: bw,
-                pred: &pred_y,
-                pred_stride: bw,
-                src: a.src_y,
-                src_off: a.off_y,
-                src_stride: a.stride,
-                lossless: a.vartx.lossless,
-                reduced_tx_set_used: a.reduced_tx_set_used,
-                enable_flip_idtx: a.vartx.enable_flip_idtx,
-                use_inter_dct_only: a.vartx.use_inter_dct_only,
-                bd: a.bd,
-                rows: a.rows_y,
-                rdmult: a.rdmult,
-                coeff_costs: a.coeff_costs_y,
-                tx_type_costs: a.tx_type_costs,
-                qm_level: a.qm_levels.map(|q| q[0]),
-                txfm_partition_cost: a.txfm_partition_costs,
-                skip_txfm_cost: a.skip_costs[a.skip_ctx],
-                above_ctx: &a.above_ctx[0][a.mi_col as usize..],
-                left_ctx: &a.left_ctx[0][(a.mi_row & 31) as usize..],
-                tx_above: &a.tx_above[a.mi_col as usize..],
-                tx_left: &a.tx_left[(a.mi_row & 31) as usize..],
-                sharpness: a.sharpness,
-                iq_tuning: a.vartx.iq_tuning,
-                coeff_opt_dist_threshold: a.vartx.coeff_opt_dist_threshold,
-                adaptive_txb_search_level: a.vartx.adaptive_txb_search_level,
-                txb_split_cap: a.vartx.txb_split_cap,
-                ml_tx_split_thresh: a.vartx.ml_tx_split_thresh,
-                prune_2d: a.vartx.prune_2d,
-                init_depth: a.vartx.init_depth,
-                use_transform_domain_distortion: a.vartx.use_transform_domain_distortion,
-                tx_domain_dist_threshold: a.vartx.tx_domain_dist_threshold,
-                predict_dc_level: a.vartx.predict_dc_level,
-                prune_2d_txfm_mode: a.vartx.prune_2d_txfm_mode,
-                skip_tx_search: a.vartx.skip_tx_search,
-                prune_tx_type_using_stats: a.vartx.prune_tx_type_using_stats,
-                prune_tx_type_est_rd: a.vartx.prune_tx_type_est_rd,
-            };
-            // av1_txfm_search's dispatch (tx_search.c:3824-3836): the recursive
-            // var-tx arm only when `tx_mode_search_type == TX_MODE_SELECT &&
-            // !lossless`; at coded-lossless the uniform arm's
-            // `choose_smallest_tx_size` — a flat TX_4X4 walk, no quadtree.
-            let r = if env.lossless {
-                crate::var_tx::choose_smallest_tx_size_inter(&env, i64::MAX)
-            } else {
-                crate::var_tx::pick_recursive_tx_size_type_yrd(&env, i64::MAX)
-            };
-            // `if (rd_stats_y->rate == INT_MAX) return 0` (tx_search.c:3834).
-            if !r.valid || r.rate == i32::MAX {
-                continue;
-            }
-            if aom_dsp::trace_on!(aom_dsp::trace::Trace::Ibc) {
-                aom_dsp::trace_out!(
-                    "[r-arms] mi({},{}) dv=({},{}) y_rate={} y_skip={} dist={} sse={} \
-                     leaves={:?}",
-                    a.mi_row, a.mi_col, dv_r, dv_c, r.rate, r.skip_txfm, r.dist,
-                    r.sse,
-                    r.leaves.iter().map(|l| (l.eob, l.tx_size, l.tx_type, l.skip_txfm)).collect::<Vec<_>>()
+        let (y_rate, y_dist, y_sse, y_skip, inter_tx_size, luma_tx_type_map, y_leaves) =
+            if luma_skip {
+                // set_skip_txfm (tx_search.c:245-281): tx_type_map all DCT_DCT,
+                // inter_tx_size all max_txsize_rect_lookup[bsize],
+                // dist = sse = ROUND_POWER_OF_TWO(dist, 2*(bd-8)) << 4, and the
+                // NONZERO intermediate rate = zero_blk_rate * n_txb (needed by the
+                // skip-vs-non-skip decision below even though the skip branch
+                // discards it).
+                let scaled = if a.bd > 8 {
+                    let sh = 2 * (u32::from(a.bd) - 8);
+                    (luma_sse + (1 << (sh - 1))) >> sh
+                } else {
+                    luma_sse
+                };
+                let d = scaled << 4;
+                let (sc, _dc) = aom_dsp::txb::get_txb_ctx(
+                    a.bsize,
+                    max_tx,
+                    0,
+                    &a.above_ctx[0][a.mi_col as usize..],
+                    &a.left_ctx[0][(a.mi_row & 31) as usize..],
                 );
-            }
-            // xd->tx_type_map: each winning leaf stamps its tx-unit footprint
-            // (tx_search.c:2208 writes the type at every unit of the txb).
-            let mut map = vec![0u8; mi_w * mi_h];
-            for leaf in &r.leaves {
-                let lw = crate::tx_search::TXS_W[leaf.tx_size] >> 2;
-                let lh = crate::tx_search::TXS_H[leaf.tx_size] >> 2;
-                for dy in 0..lh {
-                    for dx in 0..lw {
-                        let (rr, cc) = (leaf.blk_row + dy, leaf.blk_col + dx);
-                        if rr < mi_h && cc < mi_w {
-                            map[rr * mi_w + cc] = leaf.tx_type as u8;
-                        }
-                    }
+                let zero_blk_rate = a.coeff_costs_y.tables(max_tx).txb_skip[sc as usize * 2 + 1];
+                let n_txb = (bw / crate::tx_search::TXS_W[max_tx]).max(1)
+                    * (bh / crate::tx_search::TXS_H[max_tx]).max(1);
+                (
+                    zero_blk_rate * n_txb as i32,
+                    d,
+                    d,
+                    true,
+                    [max_tx; 16],
+                    vec![0u8; mi_w * mi_h],
+                    Vec::new(),
+                )
+            } else {
+                let (ymbw, ymbh, _, _) = crate::tx_search::max_block_units(
+                    a.mi_cols,
+                    a.mi_rows,
+                    a.mi_col,
+                    a.mi_row,
+                    mi_w as i32,
+                    mi_h as i32,
+                    bw,
+                    bh,
+                    0,
+                    0,
+                );
+                let env = crate::var_tx::VarTxEnv {
+                    pixels_to_frame_edge: None,
+                    is_lf_update: false,
+                    bsize: a.bsize,
+                    max_blocks_wide: ymbw,
+                    max_blocks_high: ymbh,
+                    residual: &luma_resid,
+                    residual_stride: bw,
+                    pred: &pred_y,
+                    pred_stride: bw,
+                    src: a.src_y,
+                    src_off: a.off_y,
+                    src_stride: a.stride,
+                    lossless: a.vartx.lossless,
+                    reduced_tx_set_used: a.reduced_tx_set_used,
+                    enable_flip_idtx: a.vartx.enable_flip_idtx,
+                    use_inter_dct_only: a.vartx.use_inter_dct_only,
+                    bd: a.bd,
+                    rows: a.rows_y,
+                    rdmult: a.rdmult,
+                    coeff_costs: a.coeff_costs_y,
+                    tx_type_costs: a.tx_type_costs,
+                    qm_level: a.qm_levels.map(|q| q[0]),
+                    txfm_partition_cost: a.txfm_partition_costs,
+                    skip_txfm_cost: a.skip_costs[a.skip_ctx],
+                    above_ctx: &a.above_ctx[0][a.mi_col as usize..],
+                    left_ctx: &a.left_ctx[0][(a.mi_row & 31) as usize..],
+                    tx_above: &a.tx_above[a.mi_col as usize..],
+                    tx_left: &a.tx_left[(a.mi_row & 31) as usize..],
+                    sharpness: a.sharpness,
+                    iq_tuning: a.vartx.iq_tuning,
+                    coeff_opt_dist_threshold: a.vartx.coeff_opt_dist_threshold,
+                    adaptive_txb_search_level: a.vartx.adaptive_txb_search_level,
+                    txb_split_cap: a.vartx.txb_split_cap,
+                    ml_tx_split_thresh: a.vartx.ml_tx_split_thresh,
+                    prune_2d: a.vartx.prune_2d,
+                    init_depth: a.vartx.init_depth,
+                    use_transform_domain_distortion: a.vartx.use_transform_domain_distortion,
+                    tx_domain_dist_threshold: a.vartx.tx_domain_dist_threshold,
+                    predict_dc_level: a.vartx.predict_dc_level,
+                    prune_2d_txfm_mode: a.vartx.prune_2d_txfm_mode,
+                    skip_tx_search: a.vartx.skip_tx_search,
+                    prune_tx_type_using_stats: a.vartx.prune_tx_type_using_stats,
+                    prune_tx_type_est_rd: a.vartx.prune_tx_type_est_rd,
+                };
+                // av1_txfm_search's dispatch (tx_search.c:3824-3836): the recursive
+                // var-tx arm only when `tx_mode_search_type == TX_MODE_SELECT &&
+                // !lossless`; at coded-lossless the uniform arm's
+                // `choose_smallest_tx_size` — a flat TX_4X4 walk, no quadtree.
+                let r = if env.lossless {
+                    crate::var_tx::choose_smallest_tx_size_inter(&env, i64::MAX)
+                } else {
+                    crate::var_tx::pick_recursive_tx_size_type_yrd(&env, i64::MAX)
+                };
+                // `if (rd_stats_y->rate == INT_MAX) return 0` (tx_search.c:3834).
+                if !r.valid || r.rate == i32::MAX {
+                    continue;
                 }
-            }
-            (
-                r.rate,
-                r.dist,
-                r.sse,
-                r.skip_txfm,
-                r.inter_tx_size,
-                map,
-                r.leaves,
-            )
-        };
+                if aom_dsp::trace_on!(aom_dsp::trace::Trace::Ibc) {
+                    aom_dsp::trace_out!(
+                        "[r-arms] mi({},{}) dv=({},{}) y_rate={} y_skip={} dist={} sse={} \
+                     leaves={:?}",
+                        a.mi_row,
+                        a.mi_col,
+                        dv_r,
+                        dv_c,
+                        r.rate,
+                        r.skip_txfm,
+                        r.dist,
+                        r.sse,
+                        r.leaves
+                            .iter()
+                            .map(|l| (l.eob, l.tx_size, l.tx_type, l.skip_txfm))
+                            .collect::<Vec<_>>()
+                    );
+                }
+                // xd->tx_type_map: each winning leaf stamps its tx-unit footprint
+                // (tx_search.c:2208 writes the type at every unit of the txb).
+                let map = crate::var_tx::inter_tx_type_map(a.bsize, &r.leaves);
+                (
+                    r.rate,
+                    r.dist,
+                    r.sse,
+                    r.skip_txfm,
+                    r.inter_tx_size,
+                    map,
+                    r.leaves,
+                )
+            };
         let _ = &y_leaves;
 
         // Chroma: av1_txfm_uvrd (tx_search.c:3696) runs REGARDLESS of the luma
@@ -2672,12 +2922,8 @@ pub fn rd_pick_intrabc_mode_sb(
         } else {
             let plane_bsize =
                 aom_dsp::entropy::partition::get_plane_block_size(a.bsize, a.ss_x, a.ss_y);
-            let uv_tx = crate::intra_uv_rd::av1_get_tx_size_uv(
-                a.bsize,
-                a.vartx.lossless,
-                a.ss_x,
-                a.ss_y,
-            );
+            let uv_tx =
+                crate::intra_uv_rd::av1_get_tx_size_uv(a.bsize, a.vartx.lossless, a.ss_x, a.ss_y);
             let cmi_w = crate::tx_search::MI_SIZE_WIDE_B[plane_bsize];
             let cmi_h = crate::tx_search::MI_SIZE_HIGH_B[plane_bsize];
             let (vis_w, vis_h, _, _) = crate::tx_search::max_block_units(
@@ -2706,14 +2952,37 @@ pub fn rd_pick_intrabc_mode_sb(
             );
             let (mut cp_u, mut cp_v) = (vec![0u16; pw * ph], vec![0u16; pw * ph]);
             intrabc_predict_chroma(
-                recon_u, a.off_uv, a.stride, dv_r, dv_c, a.ss_x, a.ss_y, &mut cp_u, pw, pw, ph,
+                recon_u,
+                a.off_uv,
+                a.stride,
+                dv_r,
+                dv_c,
+                a.ss_x,
+                a.ss_y,
+                &mut cp_u,
+                pw,
+                pw,
+                ph,
                 i32::from(a.bd),
             );
             intrabc_predict_chroma(
-                recon_v, a.off_uv, a.stride, dv_r, dv_c, a.ss_x, a.ss_y, &mut cp_v, pw, pw, ph,
+                recon_v,
+                a.off_uv,
+                a.stride,
+                dv_r,
+                dv_c,
+                a.ss_x,
+                a.ss_y,
+                &mut cp_v,
+                pw,
+                pw,
+                ph,
                 i32::from(a.bd),
             );
             let uenv = crate::var_tx::InterUvEnv {
+                refine_plane_budget: false,
+                pixels_to_frame_edge: None,
+                use_chroma_trellis_rd_mult: true,
                 plane_bsize,
                 uv_tx_size: uv_tx,
                 max_blocks_wide: vis_w,
@@ -2777,8 +3046,7 @@ pub fn rd_pick_intrabc_mode_sb(
                     .saturating_add(a.skip_costs[a.skip_ctx][0]),
                 dist_total,
             );
-            let rdcost_skip =
-                crate::rd::rdcost(a.rdmult, a.skip_costs[a.skip_ctx][1], sse_total);
+            let rdcost_skip = crate::rd::rdcost(a.rdmult, a.skip_costs[a.skip_ctx][1], sse_total);
             if rdcost_no_skip >= rdcost_skip {
                 choose_skip = true;
             }
@@ -2802,7 +3070,9 @@ pub fn rd_pick_intrabc_mode_sb(
                 aom_dsp::trace_out!(
                     "[ibc-win] mi({},{}) bsize={} dv=({dv_r},{dv_c}) ref=({ref_r},{ref_c}) \
                      rd={this_rd} skip={choose_skip} yskip={y_skip} uv_skip={uv_skip}",
-                    a.mi_col, a.mi_row, a.bsize
+                    a.mi_col,
+                    a.mi_row,
+                    a.bsize
                 );
             }
             best = Some(IntrabcBest {

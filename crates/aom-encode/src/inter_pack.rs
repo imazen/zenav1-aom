@@ -39,24 +39,16 @@
 //!
 //! This writer covers the INTER-ENCODE-ROADMAP §3 envelope: segmentation off,
 //! `skip_mode_allowed = 0`, single reference (`reference_mode` SINGLE_REFERENCE),
-//! `switchable_motion_mode = 0`, non-switchable frame `interp_filter`, no
-//! compound, no interintra. Under those the tail (steps 8's bracketed items)
-//! writes NOTHING:
-//! - `write_drl_idx` is gated on `NEWMV || NEW_NEWMV || have_nearmv_in_inter_mode`
-//!   — `NEARESTMV` and `GLOBALMV` code no DRL index;
-//! - the MV coder runs only for the NEW\* modes;
-//! - `write_motion_mode` collapses to `SIMPLE_TRANSLATION` and writes nothing
-//!   when `switchable_motion_mode == 0` (bitstream.c:280-287);
-//! - `write_mb_interp_filter` returns early unless the FRAME filter is
-//!   `SWITCHABLE` (bitstream.c:638) — the §3 config pins a fixed filter.
-//!
-//! Anything outside that envelope is rejected by an explicit assertion rather
-//! than silently mis-written.
+//! `switchable_motion_mode = 0`, and simple translation. NEARMV and NEWMV
+//! use the dynamic reference list. NEWMV also signals the MV delta. The tile
+//! writer handles the interpolation symbol after the mode info.
 
 use aom_dsp::entropy::enc::OdEcEnc;
-use aom_dsp::entropy::partition::{write_inter_mode, write_is_inter, write_ref_frames, write_skip};
+use aom_dsp::entropy::partition::{
+    encode_mv, write_drl_idx, write_inter_mode, write_is_inter, write_ref_frames, write_skip,
+};
 
-use crate::inter_costs::{InterFrameCdfs, SingleRefCtx, NEARESTMV, NEWMV};
+use crate::inter_costs::{InterFrameCdfs, NEARESTMV, NEARMV, NEWMV, SingleRefCtx};
 
 /// One inter leaf's coded mode info, reduced to the §3 envelope.
 #[derive(Clone, Copy, Debug)]
@@ -72,6 +64,42 @@ pub struct InterLeafSyntax {
     pub inter_mode: i32,
     /// `av1_mode_context_analyzer`'s result for this block+reference.
     pub mode_context: i32,
+    /// Dynamic reference list data for NEARMV and NEWMV.
+    pub motion: Option<InterMotionSyntax>,
+}
+
+/// The selected reference index, the CDF contexts it uses, and the coded MV delta.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InterMotionSyntax {
+    pub(crate) ref_idx: i32,
+    pub(crate) count: i32,
+    pub(crate) weight: [u16; 4],
+    pub(crate) delta: (i32, i32),
+    pub(crate) precision: i32,
+}
+
+impl InterMotionSyntax {
+    pub(crate) fn drl_rate(self, mode: i32, costs: &crate::inter_costs::InterModeCosts) -> i32 {
+        let start = i32::from(mode == NEARMV);
+        let mut rate = 0;
+        for i in start..start + 2 {
+            if self.count <= i + 1 {
+                break;
+            }
+            let i = i as usize;
+            let ctx = match (self.weight[i] >= 640, self.weight[i + 1] >= 640) {
+                (true, false) => 1,
+                (false, false) => 2,
+                _ => 0,
+            };
+            let bit = usize::from(self.ref_idx != i as i32 - start);
+            rate += costs.drl_mode_cost0[ctx][bit];
+            if bit == 0 {
+                break;
+            }
+        }
+        rate
+    }
 }
 
 /// The per-block prediction contexts this writer selects CDF rows with.
@@ -95,10 +123,8 @@ pub struct InterLeafCtx {
 ///
 /// # Panics
 ///
-/// On anything outside the §3 envelope — a non-LAST reference, a compound
-/// reference, or a mode that would require DRL/MV syntax this writer does not
-/// emit. Failing loudly is deliberate: silently omitting a symbol desyncs the
-/// decoder for the rest of the tile.
+/// On an invalid single-reference mode or reference, or if
+/// NEARMV or NEWMV lacks its dynamic reference list data.
 pub fn write_inter_leaf_mode_info(
     enc: &mut OdEcEnc,
     inter_cdfs: &mut InterFrameCdfs,
@@ -109,6 +135,16 @@ pub fn write_inter_leaf_mode_info(
     // --- step 3: write_skip ---
     write_skip(enc, skip_cdf, false, info.skip_txfm);
 
+    write_inter_leaf_prediction(enc, inter_cdfs, ctx, info);
+}
+
+/// Write the prediction fields after skip and any post-skip CDEF literal.
+pub(crate) fn write_inter_leaf_prediction(
+    enc: &mut OdEcEnc,
+    inter_cdfs: &mut InterFrameCdfs,
+    ctx: &InterLeafCtx,
+    info: &InterLeafSyntax,
+) {
     // --- step 7: write_is_inter ---
     write_is_inter(
         enc,
@@ -123,23 +159,11 @@ pub fn write_inter_leaf_mode_info(
         return;
     }
 
-    assert_eq!(
-        info.ref_frame0, 1,
-        "inter pack envelope is single-reference LAST_FRAME only (got ref_frame0 {})",
-        info.ref_frame0
-    );
+    assert!((1..=7).contains(&info.ref_frame0));
     assert!(
         (NEARESTMV..=NEWMV).contains(&info.inter_mode),
         "inter pack envelope covers the single-reference inter modes only (got mode {})",
         info.inter_mode
-    );
-    assert_ne!(
-        info.inter_mode, NEWMV,
-        "NEWMV needs the MV coder + DRL syntax, which this writer does not emit yet"
-    );
-    assert_ne!(
-        info.inter_mode, crate::inter_costs::NEARMV,
-        "NEARMV needs write_drl_idx, which this writer does not emit yet"
     );
 
     // --- step 8: write_ref_frames (single-reference cascade) ---
@@ -169,8 +193,38 @@ pub fn write_inter_leaf_mode_info(
         refmv,
         ..
     } = inter_cdfs;
-    write_inter_mode(enc, newmv, zeromv, refmv, info.inter_mode, info.mode_context);
+    write_inter_mode(
+        enc,
+        newmv,
+        zeromv,
+        refmv,
+        info.inter_mode,
+        info.mode_context,
+    );
 
-    // The remaining tail items (DRL, MV, interintra, motion mode, compound,
-    // interp filter) write nothing in this envelope — see the module docs.
+    if matches!(info.inter_mode, NEWMV | NEARMV) {
+        let mv = info
+            .motion
+            .expect("NEAR and NEW require a dynamic reference list");
+        write_drl_idx(
+            enc,
+            &mut inter_cdfs.drl,
+            info.inter_mode,
+            mv.ref_idx,
+            mv.count,
+            &mv.weight,
+        );
+        if info.inter_mode == NEWMV {
+            let [row, col] = &mut inter_cdfs.nmv_components;
+            encode_mv(
+                enc,
+                &mut inter_cdfs.nmv_joints,
+                row,
+                col,
+                mv.delta.0,
+                mv.delta.1,
+                mv.precision,
+            );
+        }
+    }
 }

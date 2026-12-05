@@ -199,6 +199,9 @@ fn c_try_no_split(
     let zero_blk_rate = c.coeff_costs.tables(tx_size).txb_skip[skip_ctx as usize * 2 + 1];
 
     let inp = InterLeafInputs {
+        do_border_pad: false,
+        is_lf_update: false,
+        use_chroma_trellis_rd_mult: true,
         // speed-0 DEFAULT_EVAL: pixel-domain distortion, no predict-dc, PRUNE_1,
         // no skip_tx_search, no stats prune.
         use_transform_domain_distortion: 0,
@@ -560,6 +563,8 @@ fn pick_recursive_tx_size_type_matches_c_recursion() {
 
             // ---- Port side ----
             let env = VarTxEnv {
+                pixels_to_frame_edge: None,
+                is_lf_update: false,
                 use_transform_domain_distortion: 0,
                 tx_domain_dist_threshold: u32::MAX,
                 predict_dc_level: 0,

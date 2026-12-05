@@ -14,7 +14,7 @@
 #   pub consts/statics                          6
 #   free functions                             63
 #   inherent methods                           29
-#   trait roster entries (type × trait)        50
+#   trait roster entries (type × trait)        52
 #   auto-trait-complete types                   1
 #
 # per-module pub lines:
@@ -103,7 +103,7 @@ pub static aom_dsp::transform::cospi::COSPI_ARR_DATA: [[i32; 64]; 4]
 pub static aom_dsp::transform::cospi::SINPI_ARR_DATA: [[i32; 5]; 4]
 pub struct aom_dsp::restore::wiener::WienerScratch
 
-## trait impls (49 types)
+## trait impls (51 types)
 
 aom_dsp::census::Leaf: TrivialClone
 aom_dsp::convolve::compound::CompoundConvolveParams: TrivialClone
@@ -131,6 +131,8 @@ aom_dsp::entropy::lr::LrFrameConfig: TrivialClone
 aom_dsp::entropy::lr::LrUnitInfo: TrivialClone
 aom_dsp::entropy::lr::SgrprojInfoLr: TrivialClone
 aom_dsp::entropy::lr::WienerInfoLr: TrivialClone
+aom_dsp::entropy::motion_field::MotionFieldReference<'a>: TrivialClone
+aom_dsp::entropy::motion_field::MvRefCell: TrivialClone
 aom_dsp::entropy::obu::ObuHeader: TrivialClone
 aom_dsp::entropy::partition::MiNbrKf: TrivialClone
 aom_dsp::entropy::partition::PaletteNbrKf: TrivialClone

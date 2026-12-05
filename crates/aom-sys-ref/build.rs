@@ -192,6 +192,15 @@ fn main() {
 
     // 3. Build libaom once (SHA-keyed cache), producing upstream/build/{libaom.a,...}.
     let build_dir = build_libaom(&upstream);
+    let aomenc = if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        "aomenc.exe"
+    } else {
+        "aomenc"
+    };
+    println!(
+        "cargo::metadata=aomenc={}",
+        build_dir.join(aomenc).display()
+    );
 
     // 4. Compile the shims against the libaom source + its generated config headers.
     let shim_lib_dir = compile_shims(&manifest, &upstream, &build_dir);
