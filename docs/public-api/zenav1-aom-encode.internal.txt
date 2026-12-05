@@ -17,7 +17,7 @@
 #   struct fields                            2045
 #   enum variants                             179
 #   re-exports                                  1
-#   trait roster entries (type × trait)      1193
+#   trait roster entries (type × trait)      1194
 #   auto-trait-complete types                 283
 #   auto-trait exceptions                      10
 #
@@ -4912,7 +4912,7 @@ pub type aom_encode::tx_search::TxbWinners = smallvec::SmallVec<[aom_encode::tx_
 pub type aom_encode::var_part::Leaf8x8 = (u32, i32)
 pub use aom_encode::intrabc_search::DEFAULT_TXFM_PARTITION_CDF
 
-## trait impls (262 types)
+## trait impls (263 types)
 
 aom_encode::BlockContext<'a>: TrivialClone
 aom_encode::OptimizeInputs<'a>: TrivialClone
@@ -5174,6 +5174,7 @@ aom_encode::var_part::ZeromvSkip: Clone, Copy, Debug, Eq, PartialEq, TrivialClon
 aom_encode::var_tx::InterLeafResult: Clone, Debug, Eq, PartialEq
 aom_encode::var_tx::InterUvLeaf: Clone, Debug
 aom_encode::var_tx::VarTxLeaf: Clone, Debug
+aom_encode::video::GoodVideoConfig: TrivialClone
 u16: aom_encode::lf_search::LfTrialPixel, aom_encode::temporal_filter::TfPixel, aom_encode::temporal_filter::TfPixelMut
 u8: aom_encode::lf_search::LfTrialPixel, aom_encode::temporal_filter::TfPixel, aom_encode::temporal_filter::TfPixelMut
 

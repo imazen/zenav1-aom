@@ -1,6 +1,6 @@
 //! One-pass GOOD video encoding with displayed references and zero lookahead.
 
-use std::{num::NonZeroU32, sync::Arc};
+use std::sync::Arc;
 
 use aom_dsp::entropy::dv_ref::TplField;
 use aom_dsp::entropy::header::{FrameHeaderObu, LoopfilterHeader};
@@ -13,9 +13,8 @@ use crate::inter_frame::{
     RefFrame, ReferencePruning, derive_lowdelay_p_frame_header, pack_lowdelay_p_with_context,
 };
 use crate::key_frame::{
-    CodingTools, EncodeConfig, EncodeEstimate, KeyFrameConfig, KeyFrameError, KeyFrameMode,
-    KeyFramePlanes, QualityTools, encode_lowdelay_good_key_frame_impl, temporal_delimiter_obu,
-    validate_planes,
+    EncodeConfig, EncodeEstimate, KeyFrameConfig, KeyFrameError, KeyFramePlanes,
+    encode_lowdelay_good_key_frame_impl, temporal_delimiter_obu, validate_planes,
 };
 use crate::low_complexity_decode::LowComplexityDecode;
 use crate::obu_assemble::assemble_obu_frame_single_tile;
@@ -26,7 +25,9 @@ use crate::ref_gop::{
     choose_primary_ref_frame, get_ref_frames, get_refresh_frame_flags, refresh_ref_frame_map,
 };
 
+mod config;
 mod lookahead;
+pub use config::GoodVideoConfig;
 pub use lookahead::LookaheadGoodEncoder;
 
 const REFERENCE_SLOTS: usize = 8;
@@ -182,17 +183,14 @@ impl LowDelayGoodEncoder {
         }
     }
 
-    /// Start a low-delay stream using GOOD speed 0–3 and the supplied fixed
-    /// frame parameters. `low_complexity_decode` requests libaom's decoder
-    /// complexity tuning at eligible speeds, dimensions, and sharpness.
-    /// Pass a frame limit when known so the final GOP uses its exact length.
-    pub fn new(
-        mut cfg: KeyFrameConfig,
-        fps: f64,
-        low_complexity_decode: bool,
-        frame_limit: Option<NonZeroU32>,
-    ) -> Result<Self, At<KeyFrameError>> {
-        cfg.usage = 0;
+    /// Start a low-delay stream at GOOD speed 0–3.
+    pub fn new(config: GoodVideoConfig) -> Result<Self, At<KeyFrameError>> {
+        let GoodVideoConfig {
+            frame: cfg,
+            frame_rate: fps,
+            frame_limit,
+            fast_decode,
+        } = config;
         cfg.validate_frame_parameters().map_err(|err| at!(err))?;
         if !(0..=3).contains(&cfg.cpu_used) {
             return Err(at!(KeyFrameError::Unsupported(
@@ -210,34 +208,13 @@ impl LowDelayGoodEncoder {
                 "GOOD video requires a single tile"
             )));
         }
-        if cfg.cq_level == 0 || cfg.film_grain.is_some() || cfg.superres_denom != 0 {
+        if cfg.cq_level == 0 {
             return Err(at!(KeyFrameError::Unsupported(
-                "low-delay video requires a lossy stream with no superres or film grain"
-            )));
-        }
-        let quality = QualityTools {
-            sharpness: cfg.quality.sharpness,
-            ..Default::default()
-        };
-        if cfg.quality != quality || cfg.mode != KeyFrameMode::LibaomExact {
-            return Err(at!(KeyFrameError::Unsupported(
-                "low-delay video requires default PSNR tuning"
-            )));
-        }
-        let tools = CodingTools {
-            enable_intra_edge_filter: cfg.tools.enable_intra_edge_filter,
-            enable_filter_intra: cfg.tools.enable_filter_intra,
-            reduced_tx_type_set: cfg.tools.reduced_tx_type_set,
-            cdf_update_mode: cfg.tools.cdf_update_mode,
-            ..Default::default()
-        };
-        if cfg.tools != tools {
-            return Err(at!(KeyFrameError::Unsupported(
-                "low-delay video coding tools"
+                "GOOD video requires a CQ level from 1 through 63"
             )));
         }
         let fast_decode = LowComplexityDecode::for_encoder(
-            low_complexity_decode,
+            fast_decode,
             EncMode::Good,
             cfg.cpu_used,
             cfg.width,

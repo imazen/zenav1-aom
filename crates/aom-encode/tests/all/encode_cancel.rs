@@ -22,6 +22,7 @@ use aom_encode::key_frame::{
     Deadline, EncodeConfig, KeyFrameConfig, KeyFrameError, KeyFramePlanes, encode_key_frame,
     encode_key_frame_with,
 };
+use aom_encode::video::{GoodVideoConfig, LookaheadGoodEncoder};
 use enough::{Stop, StopReason};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -143,6 +144,70 @@ fn a_firing_token_cancels_the_encode_at_a_bounded_point() {
         "384x256 cq32 s6: cancelled at poll budgets 0, 1 and {} of {total}",
         total / 2
     );
+}
+
+#[test]
+fn lookahead_cancellation_allows_retry_and_byte_exact_drain() {
+    let encoder = || {
+        let config = GoodVideoConfig::new(128, 128, 8, 42)
+            .with_cdef(false)
+            .with_loop_restoration(false);
+        let mut encoder = LookaheadGoodEncoder::new(config).unwrap();
+        encoder.set_alt_ref_gop(4, 1).unwrap();
+        let (mut y, u, v) = planes(&KeyFrameConfig::allintra_speed0(
+            128, 128, 8, false, 1, 1, 42,
+        ));
+        for value in 0..4 {
+            y[0] = value;
+            let frame = KeyFramePlanes::new(&y, &u, &v);
+            assert!(
+                encoder
+                    .encode(frame, &EncodeConfig::new())
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        (encoder, y, u, v)
+    };
+    let opts = EncodeConfig::new();
+
+    // A fifth source starts a full GOP. Finishing without it starts a short GOP.
+    for submit_fifth_frame in [true, false] {
+        let (mut baseline, y, u, v) = encoder();
+        let frame = KeyFramePlanes::new(&y, &u, &v);
+        let start_group = |encoder: &mut LookaheadGoodEncoder, opts: &EncodeConfig<'_>| {
+            if submit_fifth_frame {
+                encoder.encode(frame, opts)
+            } else {
+                encoder.finish(opts)
+            }
+        };
+        let counter = CountingStop(AtomicUsize::new(0));
+        let baseline_first = start_group(&mut baseline, &EncodeConfig::new().with_stop(&counter))
+            .unwrap()
+            .unwrap();
+        let polls = counter.0.load(Ordering::Relaxed);
+        assert!(polls >= 4);
+
+        let (mut retry, ..) = encoder();
+        let stop = StopAfter(AtomicUsize::new(polls / 2));
+        let error = start_group(&mut retry, &EncodeConfig::new().with_stop(&stop)).unwrap_err();
+        assert!(matches!(error.error(), KeyFrameError::Cancelled(_)));
+        assert_eq!(
+            start_group(&mut retry, &opts).unwrap().unwrap(),
+            baseline_first
+        );
+
+        let mut units = 1;
+        while let Some(expected) = baseline.finish(&opts).unwrap() {
+            assert_eq!(retry.finish(&opts).unwrap().unwrap(), expected);
+            units += 1;
+        }
+        assert_eq!(units, 4 + usize::from(submit_fifth_frame));
+        assert!(retry.finish(&opts).unwrap().is_none());
+        assert!(retry.finish(&opts).unwrap().is_none());
+        assert!(retry.encode(frame, &opts).is_err());
+    }
 }
 
 /// The refusal must be distinguishable from every other refusal — a router that

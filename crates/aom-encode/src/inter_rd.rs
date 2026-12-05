@@ -20,7 +20,7 @@
 use crate::inter_costs::{
     GLOBALMV, InterModeCosts, NEARESTMV, NEARMV, NEWMV, SingleRefCtx, cost_mv_ref, ref_cost_single,
 };
-use crate::inter_frame::{PredictionReferences, RefFrame};
+use crate::inter_frame::RefFrame;
 use crate::inter_pack::InterMotionSyntax;
 use crate::inter_pred_enc::{
     Sub8x8ChromaMotion, predict_inter_chroma, predict_inter_plane, predict_inter_plane_with_warp,

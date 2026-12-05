@@ -1201,27 +1201,20 @@ fn native_lowdelay_video(
     frame_limit: u32,
     tools: LowDelayTestTools,
 ) -> Vec<Vec<u8>> {
-    use aom_encode::key_frame::{EncodeConfig, KeyFrameConfig, KeyFramePlanes};
-    use aom_encode::video::{LookaheadGoodEncoder, LowDelayGoodEncoder};
+    use aom_encode::key_frame::{EncodeConfig, KeyFramePlanes};
+    use aom_encode::video::{GoodVideoConfig, LookaheadGoodEncoder, LowDelayGoodEncoder};
 
-    let mut cfg = KeyFrameConfig::allintra_speed0(
-        clip.w,
-        clip.h,
-        clip.bd,
-        clip.mono,
-        clip.ss_x,
-        clip.ss_y,
-        clip.cq_level,
-    );
-    cfg.cpu_used = clip.speed;
-    cfg.sb_size_128 = true;
-    cfg.enable_cdef = cdef;
-    cfg.enable_restoration = restoration;
-    cfg.quality.sharpness = tools.sharpness;
-    let limit = std::num::NonZeroU32::new(frame_limit);
+    let config = GoodVideoConfig::new(clip.w, clip.h, clip.bd, clip.cq_level)
+        .with_chroma_sampling((!clip.mono).then_some((clip.ss_x, clip.ss_y)))
+        .with_speed(clip.speed)
+        .with_cdef(cdef)
+        .with_loop_restoration(restoration)
+        .with_sharpness(tools.sharpness)
+        .with_frame_limit(std::num::NonZeroU32::new(frame_limit))
+        .with_fast_decode(tools.fast_decode);
     let opts = EncodeConfig::new();
     if tools.lookahead {
-        let mut encoder = LookaheadGoodEncoder::new(cfg, 30.0, tools.fast_decode, limit).unwrap();
+        let mut encoder = LookaheadGoodEncoder::new(config).unwrap();
         if let Some((interval, layers)) = tools.alt_ref {
             encoder.set_alt_ref_gop(interval, layers).unwrap();
             if let Some(lag) = tools.alt_ref_filter_lag {
@@ -1248,7 +1241,7 @@ fn native_lowdelay_video(
         }
         return units;
     }
-    let mut encoder = LowDelayGoodEncoder::new(cfg, 30.0, tools.fast_decode, limit).unwrap();
+    let mut encoder = LowDelayGoodEncoder::new(config).unwrap();
     encoder.set_reference_frame_mvs(tools.temporal_mvs).unwrap();
     encoder.set_warped_motion(tools.warped_motion).unwrap();
     encoder.set_obmc(tools.obmc).unwrap();

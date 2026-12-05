@@ -6,28 +6,28 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenav1-aom-encode.txt 310 lines (supported surface) | zenav1-aom-encode.features.txt 0 added (features: avx512,census,rayon,trace-env) | zenav1-aom-encode.internal.txt 5155 lines (351 hidden + 8129 excluded-feature)
+# files: zenav1-aom-encode.txt 329 lines (supported surface) | zenav1-aom-encode.features.txt 0 added (features: avx512,census,rayon,trace-env) | zenav1-aom-encode.internal.txt 5156 lines (352 hidden + 8129 excluded-feature)
 # arch-unique surface: (none — portable on every target)
 
 ## summary
 #
 #   pub modules                                 3
-#   pub types (struct/enum/trait/alias)        30
+#   pub types (struct/enum/trait/alias)        31
 #   pub consts/statics                         11
 #   free functions                             24
-#   inherent methods                           46
+#   inherent methods                           63
 #   struct fields                             139
 #   enum variants                              25
 #   re-exports                                  1
-#   trait roster entries (type × trait)       131
-#   auto-trait-complete types                  29
+#   trait roster entries (type × trait)       134
+#   auto-trait-complete types                  30
 #   auto-trait exceptions                       1
 #
 # per-module pub lines:
 #   (root)                            7
-#   aom_encode                      272
+#   aom_encode                      290
 
-## items (279 lines)
+## items (297 lines)
 
 pub mod aom_encode
 pub use aom_encode::reconstruct_txb
@@ -194,11 +194,29 @@ pub fn aom_encode::key_frame::sequence_header_obu(&aom_dsp::entropy::header::Seq
 pub fn aom_encode::key_frame::temporal_delimiter_obu() -> alloc::vec::Vec<u8>
 pub fn aom_encode::key_frame::txb_split_count(&[aom_encode::encode_sb::SbTree], i32, i32, i32, i32, usize) -> u32
 pub mod aom_encode::video
+#[non_exhaustive] pub struct aom_encode::video::GoodVideoConfig
+pub fn aom_encode::video::GoodVideoConfig::new(usize, usize, u8, i32) -> Self
+pub fn aom_encode::video::GoodVideoConfig::with_128x128_superblocks(self, bool) -> Self
+pub fn aom_encode::video::GoodVideoConfig::with_cdef(self, bool) -> Self
+pub fn aom_encode::video::GoodVideoConfig::with_cdf_update_mode(self, u32) -> Self
+pub fn aom_encode::video::GoodVideoConfig::with_chroma_sampling(self, core::option::Option<(usize, usize)>) -> Self
+pub fn aom_encode::video::GoodVideoConfig::with_color(self, aom_encode::key_frame::ColorDescription) -> Self
+pub fn aom_encode::video::GoodVideoConfig::with_fast_decode(self, bool) -> Self
+pub fn aom_encode::video::GoodVideoConfig::with_filter_intra(self, bool) -> Self
+pub fn aom_encode::video::GoodVideoConfig::with_frame_limit(self, core::option::Option<core::num::nonzero::NonZeroU32>) -> Self
+pub fn aom_encode::video::GoodVideoConfig::with_frame_rate(self, f64) -> Self
+pub fn aom_encode::video::GoodVideoConfig::with_intra_edge_filter(self, bool) -> Self
+pub fn aom_encode::video::GoodVideoConfig::with_intrabc(self, bool) -> Self
+pub fn aom_encode::video::GoodVideoConfig::with_loop_restoration(self, bool) -> Self
+pub fn aom_encode::video::GoodVideoConfig::with_palette(self, bool) -> Self
+pub fn aom_encode::video::GoodVideoConfig::with_reduced_transform_set(self, bool) -> Self
+pub fn aom_encode::video::GoodVideoConfig::with_sharpness(self, i32) -> Self
+pub fn aom_encode::video::GoodVideoConfig::with_speed(self, i32) -> Self
 pub struct aom_encode::video::LookaheadGoodEncoder
 pub fn aom_encode::video::LookaheadGoodEncoder::encode(&mut self, aom_encode::key_frame::KeyFramePlanes<'_>, &aom_encode::key_frame::EncodeConfig<'_>) -> core::result::Result<core::option::Option<alloc::vec::Vec<u8>>, whereat::at::At<aom_encode::key_frame::KeyFrameError>>
 pub fn aom_encode::video::LookaheadGoodEncoder::estimate(&self) -> aom_encode::key_frame::EncodeEstimate
 pub fn aom_encode::video::LookaheadGoodEncoder::finish(&mut self, &aom_encode::key_frame::EncodeConfig<'_>) -> core::result::Result<core::option::Option<alloc::vec::Vec<u8>>, whereat::at::At<aom_encode::key_frame::KeyFrameError>>
-pub fn aom_encode::video::LookaheadGoodEncoder::new(aom_encode::key_frame::KeyFrameConfig, f64, bool, core::option::Option<core::num::nonzero::NonZeroU32>) -> core::result::Result<Self, whereat::at::At<aom_encode::key_frame::KeyFrameError>>
+pub fn aom_encode::video::LookaheadGoodEncoder::new(aom_encode::video::GoodVideoConfig) -> core::result::Result<Self, whereat::at::At<aom_encode::key_frame::KeyFrameError>>
 pub fn aom_encode::video::LookaheadGoodEncoder::set_alt_ref_gop(&mut self, u8, u8) -> core::result::Result<(), whereat::at::At<aom_encode::key_frame::KeyFrameError>>
 pub fn aom_encode::video::LookaheadGoodEncoder::set_alt_ref_temporal_filter(&mut self, u8) -> core::result::Result<(), whereat::at::At<aom_encode::key_frame::KeyFrameError>>
 pub fn aom_encode::video::LookaheadGoodEncoder::set_global_motion(&mut self, bool) -> core::result::Result<(), whereat::at::At<aom_encode::key_frame::KeyFrameError>>
@@ -209,7 +227,7 @@ pub fn aom_encode::video::LookaheadGoodEncoder::set_warped_motion(&mut self, boo
 pub struct aom_encode::video::LowDelayGoodEncoder
 pub fn aom_encode::video::LowDelayGoodEncoder::encode(&mut self, aom_encode::key_frame::KeyFramePlanes<'_>, &aom_encode::key_frame::EncodeConfig<'_>) -> core::result::Result<alloc::vec::Vec<u8>, whereat::at::At<aom_encode::key_frame::KeyFrameError>>
 pub fn aom_encode::video::LowDelayGoodEncoder::estimate(&self) -> aom_encode::key_frame::EncodeEstimate
-pub fn aom_encode::video::LowDelayGoodEncoder::new(aom_encode::key_frame::KeyFrameConfig, f64, bool, core::option::Option<core::num::nonzero::NonZeroU32>) -> core::result::Result<Self, whereat::at::At<aom_encode::key_frame::KeyFrameError>>
+pub fn aom_encode::video::LowDelayGoodEncoder::new(aom_encode::video::GoodVideoConfig) -> core::result::Result<Self, whereat::at::At<aom_encode::key_frame::KeyFrameError>>
 pub fn aom_encode::video::LowDelayGoodEncoder::set_global_motion(&mut self, bool) -> core::result::Result<(), whereat::at::At<aom_encode::key_frame::KeyFrameError>>
 pub fn aom_encode::video::LowDelayGoodEncoder::set_obmc(&mut self, bool) -> core::result::Result<(), whereat::at::At<aom_encode::key_frame::KeyFrameError>>
 pub fn aom_encode::video::LowDelayGoodEncoder::set_reference_frame_mvs(&mut self, bool) -> core::result::Result<(), whereat::at::At<aom_encode::key_frame::KeyFrameError>>
@@ -309,7 +327,7 @@ pub fn aom_encode::xform_quant_optimize(&[i16], usize, usize, aom_encode::QuantK
 pub fn aom_encode::xform_quant_optimize_split(&[i16], usize, usize, aom_encode::QuantKind, &aom_encode::QuantParams<'_>, &aom_encode::QuantParams<'_>, &aom_encode::BlockContext<'_>, &aom_encode::OptimizeInputs<'_>) -> aom_encode::XformQuantOptResult
 pub fn aom_encode::xform_quant_optimize_split_into(&[i16], usize, usize, aom_encode::QuantKind, &aom_encode::QuantParams<'_>, &aom_encode::QuantParams<'_>, &aom_encode::BlockContext<'_>, &aom_encode::OptimizeInputs<'_>, &mut aom_encode::XformQuantScratch) -> aom_encode::XformQuantOptSummary
 
-## trait impls (29 types)
+## trait impls (30 types)
 
 aom_encode::BlockContext<'a>: Clone, Copy, Debug
 aom_encode::BlockContexts: Clone, Debug, Eq, PartialEq
@@ -340,8 +358,9 @@ aom_encode::key_frame::KeyFramePlanes<'a>: Clone, Copy, Debug
 aom_encode::key_frame::QualityTools: Clone, Copy, Debug, Default, Eq, PartialEq
 aom_encode::key_frame::TrellisMode: Clone, Copy, Debug, Default, Eq, PartialEq
 aom_encode::key_frame::Tune: Clone, Copy, Debug, Default, Eq, PartialEq
+aom_encode::video::GoodVideoConfig: Clone, Copy, Debug
 
 ## auto traits
 
-29 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+30 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 aom_encode::key_frame::EncodeConfig<'a>: !RefUnwindSafe !UnwindSafe

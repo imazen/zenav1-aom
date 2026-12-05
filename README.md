@@ -130,6 +130,11 @@ format.
 
 ### Video (inter frames)
 
+Both video encoders take a `video::GoodVideoConfig`. It defaults to GOOD
+speed 3, 4:2:0, 30 fps, 128×128 superblocks, CDEF and loop restoration.
+Use `with_fast_decode(true)` to request the libaom tuning. It takes effect
+at speeds 1–3 with a 608–1080 pixel short edge and sharpness other than 3.
+
 `video::LowDelayGoodEncoder` encodes displayed frames with one-pass fixed
 quality and one tile. Fast-decode oracle tests cover GOOD speeds 1–3.
 Nine- and 42-frame fixtures exercise reference slot reuse, entropy context
@@ -146,7 +151,9 @@ filtering.
 
 Use `set_alt_ref_gop` to configure a fixed interval with hidden alternate
 references. The encoder buffers a complete group. Call `finish` until it
-returns `None` to drain the remaining temporal units. The libaom oracle
+returns `Ok(None)` to drain the remaining temporal units. An `encode` call
+that returns `Ok(None)` has accepted its input. A failed `encode` or `finish`
+can be retried after the error is resolved. The libaom oracle
 covers byte-exact packets for one- and two-layer groups on a 13-frame static
 clip at GOOD speeds 1–3 with fast-decode on and off. A 13-frame 10-bit moving
 clip matches at speeds 1–3 with fast-decode, temporal filtering and regular

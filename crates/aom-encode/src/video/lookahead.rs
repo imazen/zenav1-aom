@@ -1,12 +1,10 @@
-use std::num::NonZeroU32;
-
 use whereat::{At, at};
 
 use crate::inter_frame::RefFrame;
 use crate::inter_partition::InterPartitionModel;
 use crate::intrabc_search::SiteCfg;
 use crate::key_frame::{
-    EncodeConfig, EncodeEstimate, KeyFrameConfig, KeyFrameError, KeyFramePlanes, validate_planes,
+    EncodeConfig, EncodeEstimate, KeyFrameError, KeyFramePlanes, validate_planes,
 };
 use crate::rc::base_qindex_lowdelay_p_from_cq;
 use crate::rd::{self, EncMode, TuneMetric};
@@ -20,7 +18,8 @@ use crate::tpl_model::{
 };
 
 use super::{
-    FramePlan, LowDelayGoodEncoder, REFERENCE_PRIORITY, REFERENCE_SLOTS, limit_good_references,
+    FramePlan, GoodVideoConfig, LowDelayGoodEncoder, REFERENCE_PRIORITY, REFERENCE_SLOTS,
+    limit_good_references,
 };
 
 mod hierarchy;
@@ -52,18 +51,13 @@ impl LookaheadGoodEncoder {
     /// Start a stream with a two-frame lookahead window.
     /// The group can begin once two source frames have been submitted. The
     /// pending picture is encoded by [`Self::finish`] when the input ends.
-    pub fn new(
-        cfg: KeyFrameConfig,
-        fps: f64,
-        low_complexity_decode: bool,
-        frame_limit: Option<NonZeroU32>,
-    ) -> Result<Self, At<KeyFrameError>> {
-        if !(1..=3).contains(&cfg.cpu_used) {
+    pub fn new(config: GoodVideoConfig) -> Result<Self, At<KeyFrameError>> {
+        if !(1..=3).contains(&config.frame.cpu_used) {
             return Err(at!(KeyFrameError::Unsupported(
                 "GOOD lookahead speed must be 1 through 3"
             )));
         }
-        let mut encoder = LowDelayGoodEncoder::new(cfg, fps, low_complexity_decode, frame_limit)?;
+        let mut encoder = LowDelayGoodEncoder::new(config)?;
         encoder.max_gf_interval = GROUP_LENGTH;
         Ok(Self {
             encoder,
@@ -185,8 +179,10 @@ impl LookaheadGoodEncoder {
         }
     }
 
-    /// Queue a source frame and return the next temporal unit when available.
-    /// An error leaves the pending pictures and reference state intact.
+    /// Queue one source frame and return the next temporal unit when available.
+    /// `Ok(None)` means the frame was accepted and no output is ready yet.
+    /// An error leaves the pending pictures and reference state intact, so
+    /// the caller can retry with the same frame.
     pub fn encode(
         &mut self,
         planes: KeyFramePlanes<'_>,
@@ -242,7 +238,9 @@ impl LookaheadGoodEncoder {
     }
 
     /// Finish the stream and return the next pending temporal unit.
-    /// Call until this returns `None` to drain a stream with alternate references.
+    /// Call until this returns `Ok(None)`. After the first successful call,
+    /// the encoder accepts only further calls to `finish`. Retry an error
+    /// with fresh encode options when the cause has been resolved.
     pub fn finish(
         &mut self,
         opts: &EncodeConfig<'_>,

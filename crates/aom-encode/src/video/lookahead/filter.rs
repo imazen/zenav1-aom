@@ -187,10 +187,8 @@ mod tests {
 
     #[test]
     fn good_lookahead_alt_ref_filter_windows_match_libaom() {
-        let mut cfg = KeyFrameConfig::allintra_speed0(720, 720, 10, false, 1, 1, 42);
-        cfg.cpu_used = 3;
-        cfg.sb_size_128 = true;
-        let mut encoder = LowDelayGoodEncoder::new(cfg, 30.0, true, None).unwrap();
+        let config = crate::video::GoodVideoConfig::new(720, 720, 10, 42).with_fast_decode(true);
+        let mut encoder = LowDelayGoodEncoder::new(config).unwrap();
         let mut filter = AltRefFilter::new(8);
         let mut sources = VecDeque::new();
         let mut next = 0;
