@@ -133,7 +133,7 @@ fn compute_stats_lowbd_matches_c() {
 #[test]
 fn compute_stats_highbd_matches_c() {
     let mut rng = Rng(0x57A7_5EED_0002);
-    let rects: &[(i32, i32)] = &[(8, 8), (13, 9), (64, 64), (48, 20)];
+    let rects: &[(i32, i32)] = &[(8, 8), (13, 9), (64, 64), (48, 20), (129, 9), (256, 3)];
     for case in 0..24 {
         for &(rw, rh) in rects {
             for &win in &[7usize, 5] {
