@@ -67,7 +67,7 @@ pub mod video;
 #[cfg(feature = "__internals")]
 macro_rules! impl_mods { ($($m:ident),* $(,)?) => { $(pub mod $m;)* }; }
 #[cfg(not(feature = "__internals"))]
-macro_rules! impl_mods { ($($m:ident),* $(,)?) => { $(pub(crate) mod $m;)* }; }
+macro_rules! impl_mods { ($($m:ident),* $(,)?) => { $(#[allow(dead_code, unused_imports)] pub(crate) mod $m;)* }; }
 
 impl_mods!(
     allintra_vis,
@@ -857,6 +857,7 @@ pub struct XformQuantOptSummary {
 
 /// Temporary instrumentation: dump per-call-site trellis counters when
 /// `AOM_TRELLIS_CALLS` is set.
+#[cfg(feature = "__internals")]
 pub fn dump_trellis_calls() {
     let counts = TRELLIS_CALLS
         .lock()

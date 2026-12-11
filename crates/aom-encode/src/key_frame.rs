@@ -1815,6 +1815,7 @@ pub fn derive_sequence_header(cfg: &KeyFrameConfig) -> SequenceHeaderObu {
 /// `allow_screen_content_tools` is the caller's already-derived
 /// [`ScreenContentDecision`] (it needs the source pixels, which this function
 /// does not take).
+#[cfg(feature = "__internals")]
 pub fn derive_frame_header(
     cfg: &KeyFrameConfig,
     seq: &SequenceHeaderObu,
@@ -2095,7 +2096,31 @@ fn derive_frame_header_with_quantizer(
 /// through `tx_size_to_depth`, whose `depth <= MAX_TX_DEPTH` assert those
 /// placeholders tripped; the guards are still required for the count to be
 /// C's, they just no longer have an assert announcing their absence.)
+#[cfg(feature = "__internals")]
 pub fn txb_split_count(
+    trees: &[SbTree],
+    mi_rows: i32,
+    mi_cols: i32,
+    n_sb_cols: i32,
+    sb_mi: i32,
+    sb_size: usize,
+) -> u32 {
+    txb_split_count_impl(trees, mi_rows, mi_cols, n_sb_cols, sb_mi, sb_size)
+}
+
+#[cfg(not(feature = "__internals"))]
+pub(crate) fn txb_split_count(
+    trees: &[SbTree],
+    mi_rows: i32,
+    mi_cols: i32,
+    n_sb_cols: i32,
+    sb_mi: i32,
+    sb_size: usize,
+) -> u32 {
+    txb_split_count_impl(trees, mi_rows, mi_cols, n_sb_cols, sb_mi, sb_size)
+}
+
+fn txb_split_count_impl(
     trees: &[SbTree],
     mi_rows: i32,
     mi_cols: i32,
@@ -3125,6 +3150,23 @@ pub fn encode_key_frame_with(
         None,
     )
     .map(|frame| frame.unit)
+}
+
+/// [`encode_key_frame`] returning a source-located error ([`whereat::At`]).
+pub fn encode_key_frame_at(
+    planes: KeyFramePlanes<'_>,
+    cfg: &KeyFrameConfig,
+) -> Result<Vec<u8>, whereat::At<KeyFrameError>> {
+    encode_key_frame_with_at(planes, cfg, &EncodeConfig::new())
+}
+
+/// [`encode_key_frame_with`] returning a source-located error ([`whereat::At`]).
+pub fn encode_key_frame_with_at(
+    planes: KeyFramePlanes<'_>,
+    cfg: &KeyFrameConfig,
+    opts: &EncodeConfig<'_>,
+) -> Result<Vec<u8>, whereat::At<KeyFrameError>> {
+    encode_key_frame_with(planes, cfg, opts).map_err(|err| whereat::at!(err))
 }
 
 /// Encode the first temporal unit of the low-delay GOOD differential fixture.

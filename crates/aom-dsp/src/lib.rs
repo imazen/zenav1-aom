@@ -44,7 +44,7 @@
 #[cfg(feature = "__internals")]
 macro_rules! internal_mods { ($($m:ident),* $(,)?) => { $(pub mod $m;)* }; }
 #[cfg(not(feature = "__internals"))]
-macro_rules! internal_mods { ($($m:ident),* $(,)?) => { $(pub(crate) mod $m;)* }; }
+macro_rules! internal_mods { ($($m:ident),* $(,)?) => { $(#[allow(dead_code, unused_imports)] pub(crate) mod $m;)* }; }
 
 pub mod blocksize;
 pub mod cdef;

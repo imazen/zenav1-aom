@@ -110,6 +110,7 @@ const _: () = assert!(aom_dsp::txb::CDF_ARENA_LEN == 4045);
 
 /// A decoded KEY frame: cropped planes + the header facts harnesses assert on.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct FrameDecode {
     /// Cropped luma, tight `width`-strided rows, u16 at every bit depth.
     pub y: Vec<u16>,

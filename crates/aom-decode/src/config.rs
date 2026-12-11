@@ -47,6 +47,30 @@ impl DecodeLimits {
         }
     }
 
+    /// Cap total pixels (`width * height`).
+    pub const fn with_max_pixels(mut self, n: u64) -> Self {
+        self.max_pixels = Some(n);
+        self
+    }
+
+    /// Cap frame width in pixels.
+    pub const fn with_max_width(mut self, w: u32) -> Self {
+        self.max_width = Some(w);
+        self
+    }
+
+    /// Cap frame height in pixels.
+    pub const fn with_max_height(mut self, h: u32) -> Self {
+        self.max_height = Some(h);
+        self
+    }
+
+    /// Cap peak decode memory in bytes.
+    pub const fn with_max_memory_bytes(mut self, b: u64) -> Self {
+        self.max_memory_bytes = Some(b);
+        self
+    }
+
     /// The effective pixel ceiling — the caller's `max_pixels`, or
     /// [`DEFAULT_MAX_DECODE_PIXELS`] when unset.
     pub fn effective_max_pixels(&self) -> u64 {
@@ -297,11 +321,11 @@ mod tests {
 
     #[test]
     fn width_and_height_caps_are_enforced_independently() {
-        let d = DecodeLimits {
-            max_width: Some(1280),
-            max_height: Some(720),
-            ..Default::default()
-        };
+        let d = DecodeLimits::new()
+            .with_max_width(1280)
+            .with_max_height(720);
+        assert_eq!(d.max_width, Some(1280));
+        assert_eq!(d.max_height, Some(720));
         assert!(d.check_dims(1280, 720).is_ok());
         assert_eq!(
             kind_of(&d.check_dims(1281, 720).unwrap_err()),

@@ -154,6 +154,7 @@ impl FirstpassStats {
     /// oracle boundary uses. `is_flash` is excluded because it is an
     /// `int64_t`.
     #[must_use]
+    #[allow(clippy::wrong_self_convention)]
     pub fn to_doubles(&self) -> [f64; 29] {
         [
             self.frame,
@@ -721,6 +722,7 @@ impl GfGroupStats {
     /// The 17 `double` members in C's declaration order — the oracle
     /// boundary's layout. `non_zero_stdev_count` is excluded (it is an `int`).
     #[must_use]
+    #[allow(clippy::wrong_self_convention)]
     pub fn to_doubles(&self) -> [f64; 17] {
         [
             self.gf_group_err,

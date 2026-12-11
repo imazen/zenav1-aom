@@ -73,27 +73,41 @@ const WIENER_TAP_SCALE_FACTOR: i64 = 1 << 16;
 /// `NUM_WIENER_ITERS` (pickrst.c).
 const NUM_WIENER_ITERS: i32 = 5;
 
+pub(crate) mod sealed {
+    /// Crate-private SIMD load hooks for [`super::LrPixel`]. Kept sealed so
+    /// architecture-specific `archmage` tokens and `core::arch` vector types
+    /// never leak into `zenav1-aom-dsp`'s public API.
+    pub trait LrPixelSimd: Copy {
+        /// Widen 16 pixels to the `i16x16` lanes both carriers produce (u8
+        /// through `cvtepu8`, u16 as the direct load).
+        #[cfg(target_arch = "x86_64")]
+        const LD16: fn(archmage::X64V3Token, &[Self; 16]) -> archmage::intrinsics::x86_64::__m256i;
+        /// Widen 8 pixels to the `i32x8` lanes both carriers produce.
+        #[cfg(target_arch = "x86_64")]
+        const LD8: fn(archmage::X64V3Token, &[Self; 8]) -> archmage::intrinsics::x86_64::__m256i;
+        /// Widen 8 pixels to the `s16x8` lanes both carriers produce.
+        #[cfg(target_arch = "aarch64")]
+        const LD8_S16: fn(
+            archmage::NeonToken,
+            &[Self; 8],
+        ) -> archmage::intrinsics::aarch64::int16x8_t;
+    }
+}
+
 /// Pixel carrier for the lowbd restoration-statistics kernels — `u8` at
 /// bd8, `u16` for the highbd-shaped callers. The kernels' arithmetic is
 /// identical on either carrier (bd8 pixel values fit `i16`/`u8`), so the
 /// load-site conversions below are the only pixel-width surface; halving
 /// them halves the `dgd`/`src` read bandwidth the window gathers pay.
-pub trait LrPixel: Copy {
+///
+/// Sealed to `u8` and `u16`.
+#[allow(private_bounds)]
+pub trait LrPixel: sealed::LrPixelSimd + Copy {
     const ZERO: Self;
     fn to_i16(self) -> i16;
     fn to_i32(self) -> i32;
     fn to_u16(self) -> u16;
     fn to_u64(self) -> u64;
-    /// Widen 16 pixels to the `i16x16` lanes both carriers produce (u8
-    /// through `cvtepu8`, u16 as the direct load).
-    #[cfg(target_arch = "x86_64")]
-    const LD16: fn(archmage::X64V3Token, &[Self; 16]) -> archmage::intrinsics::x86_64::__m256i;
-    /// Widen 8 pixels to the `i32x8` lanes both carriers produce.
-    #[cfg(target_arch = "x86_64")]
-    const LD8: fn(archmage::X64V3Token, &[Self; 8]) -> archmage::intrinsics::x86_64::__m256i;
-    /// Widen 8 pixels to the `s16x8` lanes both carriers produce.
-    #[cfg(target_arch = "aarch64")]
-    const LD8_S16: fn(archmage::NeonToken, &[Self; 8]) -> archmage::intrinsics::aarch64::int16x8_t;
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -136,6 +150,18 @@ fn lr_ld8_s16_u16(
     vreinterpretq_s16_u16(vld1q_u16(c))
 }
 
+impl sealed::LrPixelSimd for u8 {
+    #[cfg(target_arch = "x86_64")]
+    const LD16: fn(archmage::X64V3Token, &[u8; 16]) -> archmage::intrinsics::x86_64::__m256i =
+        lr_ld16_u8;
+    #[cfg(target_arch = "x86_64")]
+    const LD8: fn(archmage::X64V3Token, &[u8; 8]) -> archmage::intrinsics::x86_64::__m256i =
+        lr_ld8_u8;
+    #[cfg(target_arch = "aarch64")]
+    const LD8_S16: fn(archmage::NeonToken, &[u8; 8]) -> archmage::intrinsics::aarch64::int16x8_t =
+        lr_ld8_s16_u8;
+}
+
 impl LrPixel for u8 {
     const ZERO: Self = 0;
     #[inline(always)]
@@ -154,15 +180,18 @@ impl LrPixel for u8 {
     fn to_u64(self) -> u64 {
         self as u64
     }
+}
+
+impl sealed::LrPixelSimd for u16 {
     #[cfg(target_arch = "x86_64")]
-    const LD16: fn(archmage::X64V3Token, &[u8; 16]) -> archmage::intrinsics::x86_64::__m256i =
-        lr_ld16_u8;
+    const LD16: fn(archmage::X64V3Token, &[u16; 16]) -> archmage::intrinsics::x86_64::__m256i =
+        lr_ld16_u16;
     #[cfg(target_arch = "x86_64")]
-    const LD8: fn(archmage::X64V3Token, &[u8; 8]) -> archmage::intrinsics::x86_64::__m256i =
-        lr_ld8_u8;
+    const LD8: fn(archmage::X64V3Token, &[u16; 8]) -> archmage::intrinsics::x86_64::__m256i =
+        lr_ld8_u16;
     #[cfg(target_arch = "aarch64")]
-    const LD8_S16: fn(archmage::NeonToken, &[u8; 8]) -> archmage::intrinsics::aarch64::int16x8_t =
-        lr_ld8_s16_u8;
+    const LD8_S16: fn(archmage::NeonToken, &[u16; 8]) -> archmage::intrinsics::aarch64::int16x8_t =
+        lr_ld8_s16_u16;
 }
 
 impl LrPixel for u16 {
@@ -183,15 +212,6 @@ impl LrPixel for u16 {
     fn to_u64(self) -> u64 {
         self as u64
     }
-    #[cfg(target_arch = "x86_64")]
-    const LD16: fn(archmage::X64V3Token, &[u16; 16]) -> archmage::intrinsics::x86_64::__m256i =
-        lr_ld16_u16;
-    #[cfg(target_arch = "x86_64")]
-    const LD8: fn(archmage::X64V3Token, &[u16; 8]) -> archmage::intrinsics::x86_64::__m256i =
-        lr_ld8_u16;
-    #[cfg(target_arch = "aarch64")]
-    const LD8_S16: fn(archmage::NeonToken, &[u16; 8]) -> archmage::intrinsics::aarch64::int16x8_t =
-        lr_ld8_s16_u16;
 }
 
 /// `find_average` (pickrst.h): the u8-truncating mean of the lowbd window.

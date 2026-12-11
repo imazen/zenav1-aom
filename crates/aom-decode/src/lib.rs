@@ -225,14 +225,17 @@ mod pixels;
 #[cfg(feature = "__internals")]
 pub mod film_grain;
 #[cfg(not(feature = "__internals"))]
+#[allow(dead_code)]
 pub(crate) mod film_grain;
 #[cfg(feature = "__internals")]
 pub mod plane;
 #[cfg(not(feature = "__internals"))]
+#[allow(dead_code)]
 pub(crate) mod plane;
 #[cfg(feature = "__internals")]
 pub mod superres;
 #[cfg(not(feature = "__internals"))]
+#[allow(dead_code)]
 pub(crate) mod superres;
 
 pub use plane::ReconPlane;

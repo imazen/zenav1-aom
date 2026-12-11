@@ -16,6 +16,7 @@ pub mod txfm2d;
 #[cfg(feature = "__internals")]
 pub use fdct::{av1_fdct4, clamp_value, half_btf};
 #[cfg(not(feature = "__internals"))]
+#[allow(unused_imports)]
 pub(crate) use fdct::{av1_fdct4, clamp_value, half_btf};
 #[cfg(feature = "__internals")]
 pub use inv_txfm1d_gen::{
