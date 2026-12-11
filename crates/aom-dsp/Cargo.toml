@@ -2,9 +2,10 @@
 name = "zenav1-aom-dsp"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Consolidated DSP kernels for the aom-rs bit-exact libaom v3.14.1 port: transform, quant, txb, cdef, restore, intra, loopfilter, dist, inter, convolve, recon, dispatch, and the MSAC entropy coder — each a module under this crate."
+description = "Consolidated DSP kernels for the pure-Rust libaom v3.15.3 port: transform, quant, txb, cdef, restore, intra, loopfilter, dist, inter, convolve, recon, dispatch, and the MSAC entropy coder."
 readme = "README.md"
 keywords = ["av1", "libaom", "codec", "simd", "dsp"]
 categories = ["multimedia::encoding", "multimedia::video", "compression"]
@@ -12,13 +13,17 @@ categories = ["multimedia::encoding", "multimedia::video", "compression"]
 # Keep snapshot docs, the apidoc runner and repo-local session files
 # out of the published crate.
 exclude = [
-    "docs/",
-    "apidoc/",
-    "CLAUDE.md",
-    "FEEDBACK.md",
-    ".claude/",
-    ".github/",
-    "justfile",
+    "/tests/**",
+    "/examples/**",
+    "/benches/**",
+    "/docs/**",
+    "/apidoc/**",
+    "/AGENTS.md",
+    "/CLAUDE.md",
+    "/FEEDBACK.md",
+    "/.claude/**",
+    "/.github/**",
+    "/justfile",
 ]
 [lib]
 # Short lib name retained after the package rename to zenav1-aom-dsp, so every
@@ -34,12 +39,13 @@ magetypes = "0.9.33"
 # frame-walk entries touch it; the historical entries delegate with `None` and
 # are byte-identical. Same version aom-decode depends on, so the `dyn Stop`
 # vtable is shared across the crate boundary.
-enough = "0.4.4"
+enough = "0.4.5"
 # Optional: run the crate's multi-worker spans on the host's shared rayon
 # pool instead of dedicated `std::thread`s (see `src/par.rs`).
 rayon = { version = "1.11", optional = true }
 
 [features]
+default = ["avx512"]
 # AVX-512 tiers (X64V4Token codegen), forwarded to archmage + magetypes.
 # Default-ON; runtime dispatch decides what executes, so the binary is portable
 # either way.

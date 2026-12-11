@@ -1,10 +1,11 @@
 [package]
 name = "zenav1-aom-encode"
-version = "0.0.1"
+version.workspace = true
 edition = "2024"
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Encoder composition layer for aom-rs: av1_xform_quant (forward transform + quantize + entropy context), bit-exact vs libaom."
+description = "Pure-Rust AV1 encoder tested against libaom v3.15.3: all-intra key-frame and GOOD video encoding with RD partition/mode/transform search, quantization, entropy coding, and bitstream packing."
 readme = "README.md"
 keywords = ["av1", "libaom", "encoder", "avif", "video"]
 categories = ["multimedia::encoding", "multimedia::video", "compression"]
@@ -12,13 +13,17 @@ categories = ["multimedia::encoding", "multimedia::video", "compression"]
 # Keep snapshot docs, the apidoc runner and repo-local session files
 # out of the published crate.
 exclude = [
-    "docs/",
-    "apidoc/",
-    "CLAUDE.md",
-    "FEEDBACK.md",
-    ".claude/",
-    ".github/",
-    "justfile",
+    "/tests/**",
+    "/examples/**",
+    "/benches/**",
+    "/docs/**",
+    "/apidoc/**",
+    "/AGENTS.md",
+    "/CLAUDE.md",
+    "/FEEDBACK.md",
+    "/.claude/**",
+    "/.github/**",
+    "/justfile",
 ]
 [lib]
 # Short lib name kept after the package rename to zenav1-aom-encode.
@@ -45,10 +50,10 @@ zenav1-aom-dsp = { path = "../aom-dsp", version = "0.0.1", default-features = fa
 # Cooperative cancellation (stop token) — zero-dep, no_std. Same version the
 # decoder depends on so the `dyn Stop` vtable is the same trait; a mismatched
 # major would not type-check across the crate boundary.
-enough = "0.4.4"
+enough = "0.4.5"
 whereat = "0.1.5"
-zenpixels = { version = "0.5.0", optional = true, default-features = false }
-bytemuck = { version = "1.25", optional = true }
+zenpixels = { version = ">=0.6.0, <0.7.0", optional = true, default-features = false }
+bytemuck = { version = "1.25.2", optional = true }
 
 [features]
 # Forwards `aom_dsp/census` and adds this crate's own hook (the coded-leaf
@@ -91,14 +96,11 @@ archmage = { version = "0.9.33", features = ["testable_dispatch"] }
 # [dependencies] on aom-encode only applies when building aom-decode itself;
 # test binaries here are a separate compilation unit).
 zenav1-aom-decode = { path = "../aom-decode", features = ["__internals", "zenpixels"] }
-# AVIF container muxer -- used ONLY by the `avif_parity` test (Gate 4,
-# zenavif integration): wraps the port's byte-exact AV1 OBU frame into an
-# AVIF still, which the harness then round-trips (parse container -> extract
-# the coded AV1 -> byte-compare) and decodes (via aom-decode). Dev-dependency
-# only; never linked into the aom-encode library. Pinned to the SAME git rev
-# the zenavif codec crate consumes (imazen/zenavif consumes it via this exact
-# rev in its [patch.crates-io]; zenavif-serialize 0.2.0 is unpublished).
-zenavif-serialize = { git = "https://github.com/imazen/zenavif-serialize", rev = "4c90d4dd02ef1684fa2230c6aaa2b5ef51e6a926" }
+# AVIF container muxer -- used ONLY by the `avif_parity` and
+# `standalone_avif_parse_readback` tests (Gate 4, zenavif integration): wraps
+# the port's byte-exact AV1 OBU frame into an AVIF still. Dev-dependency only;
+# never linked into the aom-encode library.
+zenavif-serialize = "0.2.0"
 # AVIF container PARSER -- used ONLY by the `standalone_avif_parse_readback`
 # test (issue #15's DoD: "validated by its own decode plus a zenavif-parse
 # read-back"). Independent of `avif_parity`'s hand-rolled `extract_mdat_

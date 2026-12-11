@@ -70,8 +70,7 @@ deny = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# zenavif-serialize is pinned by git rev as a dev-dependency of the encode and
-# decode harnesses (container read-back in the round-trip gates); it never
-# reaches a published crate's dependency graph.
+# `zenav1-aom-target`'s optional `census` feature (default-off, unpublished
+# harness) uses a git pin to `imazen/zensimx`; no published crate depends on it.
 [sources.allow-org]
 github = ["imazen"]

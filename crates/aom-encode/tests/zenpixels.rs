@@ -5,8 +5,9 @@ use aom_encode::key_frame::{
 use aom_encode::pixels::{encode_pixels, encode_planar, encode_planar_with};
 use aom_encode::video::{GoodVideoConfig, LookaheadGoodEncoder, LowDelayGoodEncoder};
 use zenpixels::{
-    BitPacking, ChromaSiting, Cicp, MatrixCoefficients, Orientation, PixelRect, PixelView,
-    PlanarView, PlaneFormat, PlaneRole, PlaneView, SampleStride, SampleType, SignalRange, formats,
+    BandSizing, BitPacking, ChromaSiting, Cicp, MatrixCoefficients, Orientation, PixelBuf,
+    PixelFormat, PixelRect, PixelView, PlanarView, PlaneFormat, PlaneRole, PlaneView, SampleStride,
+    SampleType, SignalRange, formats,
 };
 
 fn format(role: PlaneRole, packing: BitPacking, divisors: (u8, u8)) -> PlaneFormat {
@@ -135,7 +136,10 @@ fn padded_yuv_and_p010_encode_the_same_codes() {
     assert_eq!(decoded.chroma_siting(), ChromaSiting::TopLeft);
     assert_eq!(decoded.effective_range(), Some(SignalRange::Narrow));
     let borrowed = decoded.plane_by_role(PlaneRole::Cb).unwrap();
-    assert_eq!(borrowed.data().as_ptr(), rust.u.as_ptr().cast());
+    assert_eq!(
+        borrowed.as_strided().unwrap().0.as_ptr(),
+        rust.u.as_ptr().cast()
+    );
     assert_eq!(
         borrowed.as_code_plane(0).unwrap().encoding().code_bits(),
         10
@@ -167,6 +171,14 @@ fn packed_rgb_and_bgr_use_identity_without_a_color_transform() {
     let config = KeyFrameConfig::from_pixels(&rgb, 0).unwrap();
     let obu = encode_pixels(&rgb, &config).unwrap();
     assert_eq!(obu, encode_pixels(&bgr, &config).unwrap());
+    let mut banded =
+        PixelBuf::new_banded(w, h, PixelFormat::RGB8_SRGB, BandSizing::RowsPerBand(5)).unwrap();
+    for y_row in 0..h {
+        banded.row_mut(y_row).copy_from_slice(rgb.row(y_row));
+    }
+    let banded_view = banded.as_view();
+    assert!(banded_view.as_strided().is_none());
+    assert_eq!(obu, encode_pixels(&banded_view, &config).unwrap());
     assert!(
         encode_pixels(
             &rgb.clone().with_orientation(Orientation::Rotate90),
@@ -182,7 +194,13 @@ fn packed_rgb_and_bgr_use_identity_without_a_color_transform() {
     let planar = decoded.planar_view().unwrap();
     assert!(planar.plane_by_role(PlaneRole::Y).is_none());
     assert_eq!(
-        planar.plane_by_role(PlaneRole::R).unwrap().data().as_ptr(),
+        planar
+            .plane_by_role(PlaneRole::R)
+            .unwrap()
+            .as_strided()
+            .unwrap()
+            .0
+            .as_ptr(),
         decoded.v.as_ptr().cast()
     );
 }

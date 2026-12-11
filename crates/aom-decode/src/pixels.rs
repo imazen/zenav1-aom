@@ -106,12 +106,7 @@ impl FrameDecode {
             .with_chroma_siting(siting);
         if self.monochrome {
             if let Some(transfer) = Transfer::from_cicp(cicp.transfer_characteristics) {
-                view = view.with_color(ColorSpace::Gray {
-                    transfer,
-                    range,
-                    alpha: AlphaMode::None,
-                    diffuse_white: None,
-                });
+                view = view.with_color(ColorSpace::gray(transfer, range, AlphaMode::None, None));
             }
         } else {
             let rgb = Cicp::new(
