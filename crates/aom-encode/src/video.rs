@@ -365,10 +365,7 @@ impl LowDelayGoodEncoder {
                 }));
             }
         }
-        if let Some(stop) = opts.stop {
-            stop.check()
-                .map_err(|reason| at!(KeyFrameError::Cancelled(reason)))?;
-        }
+        opts.check_stop().map_err(|error| at!(error))?;
         let cfg = &self.cfg;
         let planned_q =
             tpl.filter(|(tpl, index)| tpl.tpl_stats_ready(*index))
@@ -626,62 +623,67 @@ impl LowDelayGoodEncoder {
             let threshold = mode
                 .and_then(|mode| mode.hd)
                 .map_or(0, |hd| hd.global_motion_error_advantage_level);
-            let search = crate::global_motion::GlobalMotionSearch::new(
-                planes.y,
-                (cfg.width, cfg.height),
-                cfg.bit_depth,
-                cfg.cpu_used,
-                threshold,
-                opts.stop,
-            )
-            .map_err(|reason| at!(KeyFrameError::Cancelled(reason)))?;
-            let boosted = matches!(update_type, FrameUpdateType::Gf | FrameUpdateType::Arf);
-            let mut candidates = std::array::from_fn::<_, 2, _>(|_| {
-                smallvec::SmallVec::<[(usize, &ReferencePicture); 7]>::new()
-            });
-            // With recoding disabled, global motion visits aliased named
-            // references even though the block search deduplicates them.
-            for index in (0..7).rev() {
-                let reference = picture(index)?;
-                if reference.map.disp_order != order
-                    && reference.map.pyr_level <= i32::from(pyramid_level)
-                    && (!boosted || !matches!(index, 1 | 2 | 5))
-                {
-                    candidates[usize::from(reference.map.disp_order > order)]
-                        .push((index, reference));
-                }
-            }
-            let closest = if candidates[1].is_empty() {
-                [2, 0]
-            } else {
-                [1, 1]
-            };
-            for (mut direction, closest_count) in candidates.into_iter().zip(closest) {
-                direction.sort_by_key(|&(_, reference)| order.abs_diff(reference.map.disp_order));
-                if !boosted {
-                    direction.truncate(closest_count);
-                }
-                for (index, reference) in direction {
-                    let previous = &header.ref_global_motion[index];
-                    let model = search
-                        .trial(
-                            &reference.frame,
-                            previous,
-                            header.allow_high_precision_mv,
-                            opts.stop,
-                        )
-                        .map_err(|reason| at!(KeyFrameError::Cancelled(reason)))?;
-                    header.global_motion[index] = aom_dsp::entropy::header::WarpedMotionParams {
-                        wmtype: model.wmtype,
-                        wmmat: model.wmmat,
-                    };
-                    if model.wmtype <= crate::global_motion::TRANSLATION
-                        && (cfg.cpu_used >= 3 || !boosted)
+            opts.with_resolved_pulse(|pulse| -> Result<(), At<KeyFrameError>> {
+                let search = crate::global_motion::GlobalMotionSearch::new(
+                    planes.y,
+                    (cfg.width, cfg.height),
+                    cfg.bit_depth,
+                    cfg.cpu_used,
+                    threshold,
+                    pulse,
+                )
+                .map_err(|reason| at!(KeyFrameError::Cancelled(reason)))?;
+                let boosted = matches!(update_type, FrameUpdateType::Gf | FrameUpdateType::Arf);
+                let mut candidates = std::array::from_fn::<_, 2, _>(|_| {
+                    smallvec::SmallVec::<[(usize, &ReferencePicture); 7]>::new()
+                });
+                // With recoding disabled, global motion visits aliased named
+                // references even though the block search deduplicates them.
+                for index in (0..7).rev() {
+                    let reference = picture(index)?;
+                    if reference.map.disp_order != order
+                        && reference.map.pyr_level <= i32::from(pyramid_level)
+                        && (!boosted || !matches!(index, 1 | 2 | 5))
                     {
-                        break;
+                        candidates[usize::from(reference.map.disp_order > order)]
+                            .push((index, reference));
                     }
                 }
-            }
+                let closest = if candidates[1].is_empty() {
+                    [2, 0]
+                } else {
+                    [1, 1]
+                };
+                for (mut direction, closest_count) in candidates.into_iter().zip(closest) {
+                    direction
+                        .sort_by_key(|&(_, reference)| order.abs_diff(reference.map.disp_order));
+                    if !boosted {
+                        direction.truncate(closest_count);
+                    }
+                    for (index, reference) in direction {
+                        let previous = &header.ref_global_motion[index];
+                        let model = search
+                            .trial(
+                                &reference.frame,
+                                previous,
+                                header.allow_high_precision_mv,
+                                pulse,
+                            )
+                            .map_err(|reason| at!(KeyFrameError::Cancelled(reason)))?;
+                        header.global_motion[index] =
+                            aom_dsp::entropy::header::WarpedMotionParams {
+                                wmtype: model.wmtype,
+                                wmmat: model.wmmat,
+                            };
+                        if model.wmtype <= crate::global_motion::TRANSLATION
+                            && (cfg.cpu_used >= 3 || !boosted)
+                        {
+                            break;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
         }
         header.might_allow_ref_frame_mvs = self.enable_reference_mvs;
         header.allow_ref_frame_mvs = self.enable_reference_mvs
@@ -786,50 +788,53 @@ impl LowDelayGoodEncoder {
             .fold([63; 2], |min, reference| {
                 std::array::from_fn(|i| min[i].min(reference.luma_filter_level[i]))
             });
-        let packed = pack_lowdelay_p_with_context(
-            planes,
-            &mut header,
-            InterFrameSettings {
-                dims: (cfg.width, cfg.height),
-                subsampling: (cfg.ss_x, cfg.ss_y),
-                bd: cfg.bit_depth,
-                cpu_used: cfg.cpu_used,
-                sharpness: cfg.quality.sharpness,
-                enable_filter_intra: cfg.tools.enable_filter_intra,
-                enable_intra_edge_filter: cfg.tools.enable_intra_edge_filter,
-                enable_global_motion: self.enable_global_motion,
-                enable_obmc: self.enable_obmc,
-                enable_palette: cfg.enable_palette,
-                do_border_pad: cfg.quality.sharpness != 3,
-            },
-            InterFrameInput {
-                references: &prediction_refs,
-                previous_lf: &self.previous_lf,
-                low_complexity_decode: mode.as_ref(),
-                keep_reference: true,
-                stop: opts.stop,
-                primary,
-                lf_context: Some(crate::lf_search::InterFilterContext {
-                    pyramid_level,
-                    min_reference_luma,
-                }),
-                update_type: rd_update,
-                frame_motion,
-                lookahead: tpl.map(|(params, index)| {
-                    let rdmult = crate::rd::LookaheadInterRdmult {
+        let packed = opts
+            .with_resolved_pulse(|pulse| {
+                pack_lowdelay_p_with_context(
+                    planes,
+                    &mut header,
+                    InterFrameSettings {
+                        dims: (cfg.width, cfg.height),
+                        subsampling: (cfg.ss_x, cfg.ss_y),
+                        bd: cfg.bit_depth,
+                        cpu_used: cfg.cpu_used,
+                        sharpness: cfg.quality.sharpness,
+                        enable_filter_intra: cfg.tools.enable_filter_intra,
+                        enable_intra_edge_filter: cfg.tools.enable_intra_edge_filter,
+                        enable_global_motion: self.enable_global_motion,
+                        enable_obmc: self.enable_obmc,
+                        enable_palette: cfg.enable_palette,
+                        do_border_pad: cfg.quality.sharpness != 3,
+                    },
+                    InterFrameInput {
+                        references: &prediction_refs,
+                        previous_lf: &self.previous_lf,
+                        low_complexity_decode: mode.as_ref(),
+                        keep_reference: true,
+                        stop: pulse,
+                        primary,
+                        lf_context: Some(crate::lf_search::InterFilterContext {
+                            pyramid_level,
+                            min_reference_luma,
+                        }),
                         update_type: rd_update,
-                        layer_depth: depth,
-                        boost_index: plan
-                            .boost_index
-                            .unwrap_or_else(|| params.low_delay_boost_index()),
-                    };
-                    (params, index, rdmult)
-                }),
-                tx_type_probs: (cfg.cpu_used >= 2 && cfg.width.min(cfg.height) >= 480)
-                    .then(|| self.tx_type_probs.for_role(rd_update)),
-            },
-        )
-        .map_err(|reason| at!(KeyFrameError::Cancelled(reason)))?;
+                        frame_motion,
+                        lookahead: tpl.map(|(params, index)| {
+                            let rdmult = crate::rd::LookaheadInterRdmult {
+                                update_type: rd_update,
+                                layer_depth: depth,
+                                boost_index: plan
+                                    .boost_index
+                                    .unwrap_or_else(|| params.low_delay_boost_index()),
+                            };
+                            (params, index, rdmult)
+                        }),
+                        tx_type_probs: (cfg.cpu_used >= 2 && cfg.width.min(cfg.height) >= 480)
+                            .then(|| self.tx_type_probs.for_role(rd_update)),
+                    },
+                )
+            })
+            .map_err(|reason| at!(KeyFrameError::Cancelled(reason)))?;
         let frame = packed
             .reference
             .ok_or_else(|| at!(KeyFrameError::InternalInvariant("missing P reconstruction")))?;

@@ -314,6 +314,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
+name = "how-far"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "090dfeab9752b8574ff7b6fcfc96af46f4e4fc5b2cd0a3462e6d419b076eb7d1"
+dependencies = [
+ "enough",
+]
+
+[[package]]
 name = "hybrid-array"
 version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1088,6 +1097,7 @@ name = "zenav1-aom-bench"
 version = "0.0.1"
 dependencies = [
  "enough",
+ "how-far",
  "zenav1-aom-decode",
  "zenav1-aom-dsp",
  "zenav1-aom-encode",
@@ -1101,6 +1111,7 @@ name = "zenav1-aom-decode"
 version = "0.0.1"
 dependencies = [
  "enough",
+ "how-far",
  "whereat",
  "zenav1-aom-dsp",
  "zenav1-aom-encode",
@@ -1114,6 +1125,7 @@ version = "0.0.1"
 dependencies = [
  "archmage",
  "enough",
+ "how-far",
  "magetypes",
  "rayon",
  "zenav1-aom-sys-ref",
@@ -1135,6 +1147,7 @@ dependencies = [
  "archmage",
  "bytemuck",
  "enough",
+ "how-far",
  "smallvec",
  "whereat",
  "zenav1-aom-decode",

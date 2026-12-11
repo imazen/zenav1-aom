@@ -1428,6 +1428,21 @@ impl KeyFrameError {
 
 impl core::error::Error for KeyFrameError {}
 
+impl From<enough::StopReason> for KeyFrameError {
+    fn from(reason: enough::StopReason) -> Self {
+        KeyFrameError::Cancelled(reason)
+    }
+}
+
+impl enough::AsStopReason for KeyFrameError {
+    fn as_stop_reason(&self) -> Option<enough::StopReason> {
+        match self {
+            KeyFrameError::Cancelled(reason) => Some(*reason),
+            _ => None,
+        }
+    }
+}
+
 impl core::fmt::Display for KeyFrameError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -2991,6 +3006,12 @@ pub struct EncodeConfig<'a> {
     /// for the oracle, and a `--cpu-used 4` cell has been observed not
     /// finishing in 40 minutes. Before this there was no way to say "stop".
     pub stop: Option<&'a dyn enough::Stop>,
+    /// Optional cooperative cancellation + progress pulse ([`how_far::Pulse`]),
+    /// a strict superset of [`enough::Stop`]. Attach one with
+    /// [`EncodeConfig::with_pulse`]. When both `pulse` and `stop` are set,
+    /// both stop policies are checked (via [`how_far::WithStop`]) and progress
+    /// reports flow to `pulse`.
+    pub pulse: Option<&'a dyn how_far::Pulse>,
 }
 
 impl<'a> EncodeConfig<'a> {
@@ -3012,6 +3033,39 @@ impl<'a> EncodeConfig<'a> {
     pub fn with_stop(mut self, stop: &'a dyn enough::Stop) -> Self {
         self.stop = Some(stop);
         self
+    }
+
+    /// Attach a cooperative [`how_far::Pulse`] for both cancellation and
+    /// weighted progress reporting (a strict superset of [`Self::with_stop`]).
+    pub fn with_pulse(mut self, pulse: &'a dyn how_far::Pulse) -> Self {
+        self.pulse = Some(pulse);
+        self
+    }
+
+    /// Resolve the configured `pulse` and/or `stop` into a single borrowed
+    /// `Option<&dyn how_far::Pulse>` without heap allocation, passing `None`
+    /// when neither can stop or report.
+    pub(crate) fn with_resolved_pulse<R>(
+        &self,
+        f: impl FnOnce(Option<&dyn how_far::Pulse>) -> R,
+    ) -> R {
+        use how_far::prelude::*;
+        match (self.pulse, self.stop) {
+            (Some(pulse), Some(stop)) => {
+                let combined = how_far::WithStop::borrowed(pulse, stop);
+                f(Some(&combined))
+            }
+            (Some(pulse), None) => f(pulse.live()),
+            (None, Some(stop)) => {
+                if stop.may_stop() {
+                    let wrapped = how_far::StopOnly::borrowed(stop);
+                    f(Some(&wrapped))
+                } else {
+                    f(None)
+                }
+            }
+            (None, None) => f(None),
+        }
     }
 
     /// Attach resource caps (builder style).
@@ -3040,8 +3094,8 @@ impl<'a> EncodeConfig<'a> {
     }
 
     pub(crate) fn check_stop(&self) -> Result<(), KeyFrameError> {
-        self.stop.map_or(Ok(()), |stop| {
-            stop.check().map_err(KeyFrameError::Cancelled)
+        self.with_resolved_pulse(|pulse| {
+            pulse.map_or(Ok(()), |p| p.check().map_err(KeyFrameError::Cancelled))
         })
     }
 
@@ -3072,7 +3126,10 @@ impl<'a> EncodeConfig<'a> {
 impl core::fmt::Debug for EncodeConfig<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("EncodeConfig")
+            .field("limits", &self.limits)
+            .field("alloc", &self.alloc)
             .field("stop", &self.stop.map(|_| "Some(<dyn Stop>)"))
+            .field("pulse", &self.pulse.map(|_| "Some(<dyn Pulse>)"))
             .finish()
     }
 }
@@ -3129,23 +3186,56 @@ impl enough::Stop for Deadline {
 struct LatchedStop<'a> {
     inner: &'a dyn enough::Stop,
     fired: std::sync::atomic::AtomicBool,
+    reason: std::sync::Mutex<Option<enough::StopReason>>,
+}
+
+impl<'a> LatchedStop<'a> {
+    fn new(inner: &'a dyn enough::Stop) -> Self {
+        Self {
+            inner,
+            fired: std::sync::atomic::AtomicBool::new(false),
+            reason: std::sync::Mutex::new(None),
+        }
+    }
 }
 
 impl enough::Stop for LatchedStop<'_> {
     fn check(&self) -> Result<(), enough::StopReason> {
-        if self.fired.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(enough::StopReason::Cancelled);
+        if self.fired.load(std::sync::atomic::Ordering::Acquire) {
+            let reason = self
+                .reason
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or(enough::StopReason::Cancelled);
+            return Err(reason);
         }
         match self.inner.check() {
             Err(e) => {
-                self.fired.store(true, std::sync::atomic::Ordering::Relaxed);
-                Err(e)
+                let mut guard = self
+                    .reason
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let first = *guard.get_or_insert(e);
+                drop(guard);
+                self.fired.store(true, std::sync::atomic::Ordering::Release);
+                Err(first)
             }
             ok => ok,
         }
     }
     fn may_stop(&self) -> bool {
         self.inner.may_stop()
+    }
+}
+
+fn finish_opt_stage<T, E: enough::AsStopReason>(
+    res: Result<T, E>,
+    stage: Option<how_far::Stage<'_, '_>>,
+) -> Result<T, E> {
+    use how_far::prelude::*;
+    match stage {
+        Some(s) => res.finish_phase(s),
+        None => res,
     }
 }
 
@@ -3357,6 +3447,7 @@ pub(crate) fn validate_plane_layout(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_key_frame_impl(
     planes: KeyFramePlanes<'_>,
     cfg: &KeyFrameConfig,
@@ -3367,24 +3458,57 @@ fn encode_key_frame_impl(
     tpl: Option<(&crate::tpl_model::TplParams, i32, i32)>,
     unfiltered_luma: Option<&[u16]>,
 ) -> Result<EncodedKeyFrame, KeyFrameError> {
+    // Polls inside the encode go through ONE latch so a fire-once token
+    // (budget style: `Err` once, then `Ok` again) cancels deterministically
+    // instead of producing a silently truncated bitstream, while preserving
+    // the exact first `StopReason`. `None` stays `None` — byte-inert for
+    // non-stop/non-reporting callers.
+    opts.with_resolved_pulse(|resolved_pulse| {
+        if let Some(p) = resolved_pulse {
+            let latched = LatchedStop::new(p);
+            let latched_pulse = how_far::WithStop::replacing_borrowed(p, &latched);
+            encode_key_frame_body(
+                planes,
+                cfg,
+                opts,
+                seq,
+                low_complexity_decode,
+                keep_reference,
+                tpl,
+                unfiltered_luma,
+                Some(&latched_pulse),
+            )
+        } else {
+            encode_key_frame_body(
+                planes,
+                cfg,
+                opts,
+                seq,
+                low_complexity_decode,
+                keep_reference,
+                tpl,
+                unfiltered_luma,
+                None,
+            )
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_key_frame_body(
+    planes: KeyFramePlanes<'_>,
+    cfg: &KeyFrameConfig,
+    opts: &EncodeConfig<'_>,
+    seq: SequenceHeaderObu,
+    low_complexity_decode: Option<crate::low_complexity_decode::HdOverrides>,
+    keep_reference: bool,
+    tpl: Option<(&crate::tpl_model::TplParams, i32, i32)>,
+    unfiltered_luma: Option<&[u16]>,
+    pulse: Option<&dyn how_far::Pulse>,
+) -> Result<EncodedKeyFrame, KeyFrameError> {
     cfg.check_limits(&opts.limits)?;
     opts.check_alloc_budget(cfg.estimate().peak_memory_bytes)?;
     validate_planes(planes, cfg)?;
-    // Polls inside the encode go through ONE latch so a fire-once token
-    // (budget style: `Err` once, then `Ok` again) cancels deterministically
-    // instead of producing a silently truncated bitstream. `None` stays
-    // `None` — byte-inert for non-stop callers.
-    let latched;
-    let stop = match opts.stop {
-        Some(s) => {
-            latched = LatchedStop {
-                inner: s,
-                fired: std::sync::atomic::AtomicBool::new(false),
-            };
-            Some(&latched as &dyn enough::Stop)
-        }
-        None => None,
-    };
     let (w, h) = (cfg.width, cfg.height);
     let (cw, ch) = cfg.chroma_dims();
     // ---- headers ---------------------------------------------------------
@@ -4244,953 +4368,1039 @@ fn encode_key_frame_impl(
     })
     .max(1)
     .min(n_tile_rows.max(1));
-    if n_workers <= 1 {
-        for &(r0, c0, r1, c1, n_tr, n_tc) in &tile_grid {
-            env.tile_row_start = r0;
-            env.tile_col_start = c0;
-            env.tile_row_end = r1;
-            env.tile_col_end = c1;
-            let mut kf_tile = KfFrameContext::default_for_qindex(qindex);
-            let mut scratch = OdEcEnc::new();
-            let t = crate::pack::pack_tile_stop(
-                &mut scratch,
-                &env,
-                &pick_cfg,
-                &phase1_pack_cfg,
-                &mut kf_tile,
-                &mut recon_y,
-                &mut recon_u,
-                &mut recon_v,
-                r0,
-                c0,
-                n_tr,
-                n_tc,
-                sb_mi,
-                sb_block,
-                stop,
-            )
-            .map_err(KeyFrameError::Cancelled)?;
-            let _ = scratch.done();
-            let (sb_r0, sb_c0) = (r0 / sb_mi, c0 / sb_mi);
-            for (i, tree) in t.into_iter().enumerate() {
-                let sb_r = sb_r0 + i as i32 / n_tc;
-                let sb_c = sb_c0 + i as i32 % n_tc;
-                frame_trees[(sb_r * n_sb_x + sb_c) as usize] = Some(tree);
-            }
-        }
-    } else {
-        let n_tr = n_tile_rows;
-        let n_tc = n_tile_cols;
-        // Band bounds per tile-row, in PLANE elements. Tile rows partition
-        // the mi grid, and their starts are SB-aligned, so `r*4 >> ss_y`
-        // chroma rows also partition exactly. The LAST band runs to the end
-        // of the plane: `buf_h`/`stride` carry border-extension padding past
-        // `mi_rows*4`, and the bottom (possibly partial) SB row's HOG window
-        // and recon writes legitimately reach into it. Interior bands end
-        // exactly at their tile-row bound — recon writes never cross a tile
-        // row, so disjoint `&mut` bands suffice.
-        let band_y: Vec<(usize, usize)> = (0..n_tr)
-            .map(|tr| {
-                let t = &tile_grid[tr * n_tc];
-                let end = if tr == n_tr - 1 {
-                    recon_y.len()
-                } else {
-                    t.2 as usize * 4 * stride
-                };
-                (t.0 as usize * 4 * stride, end)
-            })
-            .collect();
-        let band_uv: Vec<(usize, usize)> = (0..n_tr)
-            .map(|tr| {
-                let t = &tile_grid[tr * n_tc];
-                let end = if tr == n_tr - 1 {
-                    recon_u.len()
-                } else {
-                    ((t.2 as usize * 4) >> cfg.ss_y) * stride
-                };
-                (((t.0 as usize * 4) >> cfg.ss_y) * stride, end)
-            })
-            .collect();
-        let y_bands = split_row_bands(&mut recon_y, &band_y);
-        let u_bands = split_row_bands(&mut recon_u, &band_uv);
-        let v_bands = split_row_bands(&mut recon_v, &band_uv);
-        let workers = n_workers.min(n_tr);
-        let env = &env;
-        let pick_cfg = &pick_cfg;
-        let phase1_pack_cfg = &phase1_pack_cfg;
-        // Move closures capture by value — rebind every shared input as a
-        // `Copy` slice/ref so all workers see the same data.
-        let tile_grid = tile_grid.as_slice();
-        let band_y = band_y.as_slice();
-        let band_uv = band_uv.as_slice();
-        let src_y = src_y.as_slice();
-        let src_u = src_u.as_slice();
-        let src_v = src_v.as_slice();
-        // Bands are handed out through a shared cursor instead of a static
-        // assignment: a worker that finishes a cheap row early pulls the next
-        // untaken row rather than idling behind whoever drew the heavy chunk.
-        // Each `&mut` band comes out of its `Vec::into_iter` exactly once, so
-        // ownership stays disjoint; the merge below keys on the tile index,
-        // so the schedule can vary run to run while the OUTPUT stays
-        // deterministic. All three iterators hold exactly `n_tr` bands and
-        // advance under the same lock, so they exhaust together — `None`
-        // means the grid is fully claimed, not an error path.
-        let bands = std::sync::Mutex::new((
-            y_bands.into_iter().enumerate(),
-            u_bands.into_iter(),
-            v_bands.into_iter(),
-        ));
-        // `par::map_workers` = std::thread::scope by default, or the host's
-        // rayon pool under the `rayon` feature — same tasks either way.
-        let worker_results = aom_dsp::par::map_workers(workers, move |_w| {
-            let mut out: Vec<(usize, Vec<SbTree>)> = Vec::new();
-            loop {
-                let Some((tr, wy, wu, wv)) = ({
-                    let mut g = bands.lock().unwrap_or_else(|p| p.into_inner());
-                    let (y, u, v) = &mut *g;
-                    match (y.next(), u.next(), v.next()) {
-                        (Some((tr, wy)), Some(wu), Some(wv)) => Some((tr, wy, wu, wv)),
-                        _ => None,
-                    }
-                }) else {
-                    break;
-                };
-                for tc in 0..n_tc {
-                    let &(r0, c0, r1, c1, n_tr_s, n_tc_s) = &tile_grid[tr * n_tc + tc];
-                    let env_w = crate::encode_sb::SbEncodeEnv {
-                        stop: None,
-                        tile_row_start: r0,
-                        tile_col_start: c0,
-                        tile_row_end: r1,
-                        tile_col_end: c1,
-                        base_y: band_y[tr].0,
-                        base_uv: band_uv[tr].0,
-                        // Source reads are immutable — the slice may
-                        // safely run past the band end (reads below a
-                        // tile row, e.g. the bottom SB's padded
-                        // region, stay correct). Reads ABOVE the band
-                        // start are still impossible; the one such
-                        // reader uses `src_y_frame` instead.
-                        src_y: &src_y[band_y[tr].0..],
-                        src_u: &src_u[band_uv[tr].0..],
-                        src_v: &src_v[band_uv[tr].0..],
-                        ..*env
-                    };
+    let total_sbs = (n_sb_x * n_sb_y) as u64;
+    let mut stages_state = pulse.map(|p| {
+        let (st, [k0, k1, k2, k3, k4]) = how_far::Stages::define(
+            p,
+            [
+                how_far::PhaseSpec::new("tile_search", 70, how_far::Total::Exact(total_sbs))
+                    .units("superblocks"),
+                how_far::PhaseSpec::new("loop_filter", 10, how_far::Total::Unknown).units("rows"),
+                how_far::PhaseSpec::new("cdef", 5, how_far::Total::Unknown).units("rows"),
+                how_far::PhaseSpec::new("restoration", 10, how_far::Total::Unknown).units("rows"),
+                how_far::PhaseSpec::new("pack", 5, how_far::Total::Exact(total_sbs))
+                    .units("superblocks"),
+            ],
+        );
+        (st, [Some(k0), Some(k1), Some(k2), Some(k3), Some(k4)])
+    });
+    let frame_result = (|| -> Result<EncodedKeyFrame, KeyFrameError> {
+        let tile_stage = stages_state
+            .as_mut()
+            .map(|(st, keys)| st.begin(keys[0].take().expect("tile_search phase started once")));
+        let tile_res = (|| -> Result<(), KeyFrameError> {
+            let stop: Option<&dyn how_far::Pulse> =
+                tile_stage.as_ref().map(|s| s as &dyn how_far::Pulse);
+            if n_workers <= 1 {
+                for &(r0, c0, r1, c1, n_tr, n_tc) in &tile_grid {
+                    env.tile_row_start = r0;
+                    env.tile_col_start = c0;
+                    env.tile_row_end = r1;
+                    env.tile_col_end = c1;
                     let mut kf_tile = KfFrameContext::default_for_qindex(qindex);
                     let mut scratch = OdEcEnc::new();
                     let t = crate::pack::pack_tile_stop(
                         &mut scratch,
-                        &env_w,
-                        pick_cfg,
-                        phase1_pack_cfg,
+                        &env,
+                        &pick_cfg,
+                        &phase1_pack_cfg,
                         &mut kf_tile,
-                        &mut wy[..],
-                        &mut wu[..],
-                        &mut wv[..],
+                        &mut recon_y,
+                        &mut recon_u,
+                        &mut recon_v,
                         r0,
                         c0,
-                        n_tr_s,
-                        n_tc_s,
+                        n_tr,
+                        n_tc,
                         sb_mi,
                         sb_block,
                         stop,
-                    )?;
+                    )
+                    .map_err(KeyFrameError::Cancelled)?;
                     let _ = scratch.done();
-                    out.push((tr * n_tc + tc, t));
+                    let (sb_r0, sb_c0) = (r0 / sb_mi, c0 / sb_mi);
+                    for (i, tree) in t.into_iter().enumerate() {
+                        let sb_r = sb_r0 + i as i32 / n_tc;
+                        let sb_c = sb_c0 + i as i32 % n_tc;
+                        frame_trees[(sb_r * n_sb_x + sb_c) as usize] = Some(tree);
+                    }
+                }
+            } else {
+                let n_tr = n_tile_rows;
+                let n_tc = n_tile_cols;
+                // Band bounds per tile-row, in PLANE elements. Tile rows partition
+                // the mi grid, and their starts are SB-aligned, so `r*4 >> ss_y`
+                // chroma rows also partition exactly. The LAST band runs to the end
+                // of the plane: `buf_h`/`stride` carry border-extension padding past
+                // `mi_rows*4`, and the bottom (possibly partial) SB row's HOG window
+                // and recon writes legitimately reach into it. Interior bands end
+                // exactly at their tile-row bound — recon writes never cross a tile
+                // row, so disjoint `&mut` bands suffice.
+                let band_y: Vec<(usize, usize)> = (0..n_tr)
+                    .map(|tr| {
+                        let t = &tile_grid[tr * n_tc];
+                        let end = if tr == n_tr - 1 {
+                            recon_y.len()
+                        } else {
+                            t.2 as usize * 4 * stride
+                        };
+                        (t.0 as usize * 4 * stride, end)
+                    })
+                    .collect();
+                let band_uv: Vec<(usize, usize)> = (0..n_tr)
+                    .map(|tr| {
+                        let t = &tile_grid[tr * n_tc];
+                        let end = if tr == n_tr - 1 {
+                            recon_u.len()
+                        } else {
+                            ((t.2 as usize * 4) >> cfg.ss_y) * stride
+                        };
+                        (((t.0 as usize * 4) >> cfg.ss_y) * stride, end)
+                    })
+                    .collect();
+                let y_bands = split_row_bands(&mut recon_y, &band_y);
+                let u_bands = split_row_bands(&mut recon_u, &band_uv);
+                let v_bands = split_row_bands(&mut recon_v, &band_uv);
+                let workers = n_workers.min(n_tr);
+                let env = &env;
+                let pick_cfg = &pick_cfg;
+                let phase1_pack_cfg = &phase1_pack_cfg;
+                // Move closures capture by value — rebind every shared input as a
+                // `Copy` slice/ref so all workers see the same data.
+                let tile_grid = tile_grid.as_slice();
+                let band_y = band_y.as_slice();
+                let band_uv = band_uv.as_slice();
+                let src_y = src_y.as_slice();
+                let src_u = src_u.as_slice();
+                let src_v = src_v.as_slice();
+                // Bands are handed out through a shared cursor instead of a static
+                // assignment: a worker that finishes a cheap row early pulls the next
+                // untaken row rather than idling behind whoever drew the heavy chunk.
+                // Each `&mut` band comes out of its `Vec::into_iter` exactly once, so
+                // ownership stays disjoint; the merge below keys on the tile index,
+                // so the schedule can vary run to run while the OUTPUT stays
+                // deterministic. All three iterators hold exactly `n_tr` bands and
+                // advance under the same lock, so they exhaust together — `None`
+                // means the grid is fully claimed, not an error path.
+                let bands = std::sync::Mutex::new((
+                    y_bands.into_iter().enumerate(),
+                    u_bands.into_iter(),
+                    v_bands.into_iter(),
+                ));
+                // `par::map_workers` = std::thread::scope by default, or the host's
+                // rayon pool under the `rayon` feature — same tasks either way.
+                let worker_results = aom_dsp::par::map_workers(workers, move |_w| {
+                    let mut out: Vec<(usize, Vec<SbTree>)> = Vec::new();
+                    loop {
+                        let Some((tr, wy, wu, wv)) = ({
+                            let mut g = bands.lock().unwrap_or_else(|p| p.into_inner());
+                            let (y, u, v) = &mut *g;
+                            match (y.next(), u.next(), v.next()) {
+                                (Some((tr, wy)), Some(wu), Some(wv)) => Some((tr, wy, wu, wv)),
+                                _ => None,
+                            }
+                        }) else {
+                            break;
+                        };
+                        for tc in 0..n_tc {
+                            let &(r0, c0, r1, c1, n_tr_s, n_tc_s) = &tile_grid[tr * n_tc + tc];
+                            let env_w = crate::encode_sb::SbEncodeEnv {
+                                stop: None,
+                                tile_row_start: r0,
+                                tile_col_start: c0,
+                                tile_row_end: r1,
+                                tile_col_end: c1,
+                                base_y: band_y[tr].0,
+                                base_uv: band_uv[tr].0,
+                                // Source reads are immutable — the slice may
+                                // safely run past the band end (reads below a
+                                // tile row, e.g. the bottom SB's padded
+                                // region, stay correct). Reads ABOVE the band
+                                // start are still impossible; the one such
+                                // reader uses `src_y_frame` instead.
+                                src_y: &src_y[band_y[tr].0..],
+                                src_u: &src_u[band_uv[tr].0..],
+                                src_v: &src_v[band_uv[tr].0..],
+                                ..*env
+                            };
+                            let mut kf_tile = KfFrameContext::default_for_qindex(qindex);
+                            let mut scratch = OdEcEnc::new();
+                            let t = crate::pack::pack_tile_stop(
+                                &mut scratch,
+                                &env_w,
+                                pick_cfg,
+                                phase1_pack_cfg,
+                                &mut kf_tile,
+                                &mut wy[..],
+                                &mut wu[..],
+                                &mut wv[..],
+                                r0,
+                                c0,
+                                n_tr_s,
+                                n_tc_s,
+                                sb_mi,
+                                sb_block,
+                                stop,
+                            )?;
+                            let _ = scratch.done();
+                            out.push((tr * n_tc + tc, t));
+                        }
+                    }
+                    Ok::<_, enough::StopReason>(out)
+                });
+                for tile_results in worker_results {
+                    for (tile_idx, t) in tile_results.map_err(KeyFrameError::Cancelled)? {
+                        let (r0, c0, _, _, _, n_tc_s) = tile_grid[tile_idx];
+                        let (sb_r0, sb_c0) = (r0 / sb_mi, c0 / sb_mi);
+                        for (i, tree) in t.into_iter().enumerate() {
+                            let sb_r = sb_r0 + i as i32 / n_tc_s;
+                            let sb_c = sb_c0 + i as i32 % n_tc_s;
+                            frame_trees[(sb_r * n_sb_x + sb_c) as usize] = Some(tree);
+                        }
+                    }
                 }
             }
-            Ok::<_, enough::StopReason>(out)
-        });
-        for tile_results in worker_results {
-            for (tile_idx, t) in tile_results.map_err(KeyFrameError::Cancelled)? {
-                let (r0, c0, _, _, _, n_tc_s) = tile_grid[tile_idx];
-                let (sb_r0, sb_c0) = (r0 / sb_mi, c0 / sb_mi);
-                for (i, tree) in t.into_iter().enumerate() {
-                    let sb_r = sb_r0 + i as i32 / n_tc_s;
-                    let sb_c = sb_c0 + i as i32 % n_tc_s;
-                    frame_trees[(sb_r * n_sb_x + sb_c) as usize] = Some(tree);
-                }
+            Ok(())
+        })();
+        finish_opt_stage(tile_res, tile_stage)?;
+        let trees: Vec<SbTree> = frame_trees
+            .into_iter()
+            .map(|t| {
+                t.ok_or(KeyFrameError::InternalInvariant(
+                    "a superblock was not covered by any tile",
+                ))
+            })
+            .collect::<Result<_, _>>()?;
+
+        // `av1_encode_frame` (encodeframe.c:2796-2799): the frame codes
+        // TX_MODE_LARGEST when the search ran at TX_MODE_SELECT and NO block split
+        // its transform. Counted off this port's own winner trees.
+        let splits = txb_split_count(&trees, mi_rows, mi_cols, n_sb_x, sb_mi, sb_block);
+        p.tx_mode_select = search_tx_mode_is_select && splits > 0;
+
+        // `av1_encode_frame`'s closing flip (encodeframe.c:2442): the header codes
+        // `allow_intrabc = 1` only if a block ACTUALLY used IntraBC. Exactly the
+        // same shape as `tx_mode_select` above — a header field the search decides
+        // and the pack then writes — which is why both are set here off this port's
+        // own winner trees rather than guessed before the walk.
+        p.allow_intrabc = search_allow_intrabc && trees.iter().any(SbTree::any_intrabc);
+        // The delta-q header omits the delta-loop-filter flag on IntraBC frames.
+        p.delta_q.allow_intrabc = p.allow_intrabc;
+        // `uncompressed_header` SKIPS loop_filter_params, cdef_params and
+        // lr_params entirely when `allow_intrabc` is set (`write_uncompressed_header`
+        // gates all three; the DECODER skips them the same way). The three sub-header
+        // structs carry their own copy of the bit, so failing to propagate it here
+        // does not merely mis-size the header — it emits three syntax elements the
+        // decoder never reads, desynchronising the tile group that follows in the
+        // same OBU_FRAME. Caught by `screen_content_tools_byte_match_real_aomenc`
+        // as a constant +3 bytes with a byte-IDENTICAL tile payload, which is the
+        // signature of a header-length bug rather than an RD divergence.
+        p.loopfilter.allow_intrabc = p.allow_intrabc;
+        p.cdef.allow_intrabc = p.allow_intrabc;
+        p.restoration.allow_intrabc = p.allow_intrabc;
+
+        phase_mark!("lf_pick");
+        let lf_stage = stages_state
+            .as_mut()
+            .map(|(st, keys)| st.begin(keys[1].take().expect("loop_filter phase started once")));
+        let postfilter = !p.allow_intrabc && (cfg.enable_cdef || seq.seq_header.enable_restoration);
+        let mut deblocked_y = Vec::new();
+        let mut deblocked_u = Vec::new();
+        let mut deblocked_v = Vec::new();
+        let mut mi_grid = Vec::new();
+        let lf_res = (|| -> Result<(), KeyFrameError> {
+            let stop: Option<&dyn how_far::Pulse> =
+                lf_stage.as_ref().map(|s| s as &dyn how_far::Pulse);
+            if let Some(s) = stop {
+                s.check().map_err(KeyFrameError::Cancelled)?;
             }
-        }
-    }
-    let trees: Vec<SbTree> = frame_trees
-        .into_iter()
-        .map(|t| {
-            t.ok_or(KeyFrameError::InternalInvariant(
-                "a superblock was not covered by any tile",
-            ))
-        })
-        .collect::<Result<_, _>>()?;
-
-    // `av1_encode_frame` (encodeframe.c:2796-2799): the frame codes
-    // TX_MODE_LARGEST when the search ran at TX_MODE_SELECT and NO block split
-    // its transform. Counted off this port's own winner trees.
-    let splits = txb_split_count(&trees, mi_rows, mi_cols, n_sb_x, sb_mi, sb_block);
-    p.tx_mode_select = search_tx_mode_is_select && splits > 0;
-
-    // `av1_encode_frame`'s closing flip (encodeframe.c:2442): the header codes
-    // `allow_intrabc = 1` only if a block ACTUALLY used IntraBC. Exactly the
-    // same shape as `tx_mode_select` above — a header field the search decides
-    // and the pack then writes — which is why both are set here off this port's
-    // own winner trees rather than guessed before the walk.
-    p.allow_intrabc = search_allow_intrabc && trees.iter().any(SbTree::any_intrabc);
-    // The delta-q header omits the delta-loop-filter flag on IntraBC frames.
-    p.delta_q.allow_intrabc = p.allow_intrabc;
-    // `uncompressed_header` SKIPS loop_filter_params, cdef_params and
-    // lr_params entirely when `allow_intrabc` is set (`write_uncompressed_header`
-    // gates all three; the DECODER skips them the same way). The three sub-header
-    // structs carry their own copy of the bit, so failing to propagate it here
-    // does not merely mis-size the header — it emits three syntax elements the
-    // decoder never reads, desynchronising the tile group that follows in the
-    // same OBU_FRAME. Caught by `screen_content_tools_byte_match_real_aomenc`
-    // as a constant +3 bytes with a byte-IDENTICAL tile payload, which is the
-    // signature of a header-length bug rather than an RD divergence.
-    p.loopfilter.allow_intrabc = p.allow_intrabc;
-    p.cdef.allow_intrabc = p.allow_intrabc;
-    p.restoration.allow_intrabc = p.allow_intrabc;
-
-    phase_mark!("lf_pick");
-    if let Some(s) = stop {
-        s.check().map_err(KeyFrameError::Cancelled)?;
-    }
-    // ---- loop-filter level: derived from THIS port's reconstruction -------
-    let mut mi_grid = crate::lf_search::build_lf_mi_grid_mt(
-        &trees, mi_rows, mi_cols, n_sb_x, sb_mi, sb_block, n_workers,
-    );
-    // `--delta-lf-mode=1`: the LF trial deblock reads per-SB `delta_lf_from_base`
-    // through `get_filter_level`; it is `((delta_qindex / 4 + res / 2) & ~(res - 1))`
-    // clamped, `res = DEFAULT_DELTA_LF_RES = 2` (encodeframe.c:380), off the SAME
-    // per-SB qindex the pack coded (tile order, KB-39).
-    if delta_lf_present {
-        let dlf_per_sb: Vec<i32> = sb_qindex
-            .iter()
-            .map(|&adj| ((((adj - qindex) / 4) + 1) & !1).clamp(-63, 63))
-            .collect();
-        crate::lf_search::stamp_lf_delta_lf(
-            &mut mi_grid,
-            &dlf_per_sb,
-            mi_rows,
-            mi_cols,
-            n_sb_x,
-            sb_mi,
-        );
-    }
-    let lf_frame = LfSearchFrame {
-        recon_y: &recon_y,
-        recon_u: &recon_u,
-        recon_v: &recon_v,
-        src_y: &src_y,
-        src_u: &src_u,
-        src_v: &src_v,
-        stride,
-        crop_width: enc_w as u32,
-        crop_height: h as u32,
-        ss_x: cfg.ss_x,
-        ss_y: cfg.ss_y,
-        bd: i32::from(bd),
-        monochrome: cfg.monochrome,
-        mi: &mi_grid,
-        mi_rows,
-        mi_cols,
-        delta_lf_present,
-    };
-    // `frame_lf_sharpness` (picklpf.c:220-247): `--sharpness` under ALLINTRA,
-    // with the optional qindex-adaptive cap `--enable-adaptive-sharpness`.
-    let lf_sharpness = crate::lf_search::frame_lf_sharpness(
-        allintra,
-        quality.tune != Tune::Psnr,
-        quality.sharpness,
-        quality.adaptive_sharpness,
-        qindex,
-    );
-    // `lpf_sf.lpf_pick`: LPF_PICK_FROM_FULL_IMAGE (DUAL) at allintra speed
-    // 0..=3, ..._NON_DUAL at 4/5 (speed_features.c:496), and the CLOSED-FORM
-    // LPF_PICK_FROM_Q at speed >= 6 (:559) — no search at all, the level is a
-    // fit on the AC quantizer. `loopfilter_frame` (encoder.c:2875-2886) runs
-    // `av1_pick_filter_level` only when `is_loopfilter_used(cm)` =
-    // `!coded_lossless && !large_scale`, so a coded-lossless frame keeps
-    // `cm->lf`'s zeroed levels (byte-inert — the header writer skips the whole
-    // loop-filter block — but running a search C never runs would be a lie
-    // about what this models).
-    // bd8 only: the staged u8 planes, kept past the pick so the deblock
-    // APPLY can filter the u8 recon natively and widen once into
-    // `deblocked` (the u16 clone + narrow + widen round trip collapses to
-    // one widen).
-    let mut recon8: Option<crate::lf_search::LfSearchFrameU8Bufs> = None;
-    let derived_lf = if coded_lossless {
-        LoopFilterLevels {
-            filter_level: [0, 0],
-            filter_level_u: 0,
-            filter_level_v: 0,
-            sharpness: 0,
-        }
-    } else if speed >= 6 {
-        pick_filter_level_from_q(qindex, bd, true, lf_sharpness)
-    } else if bd == 8 {
-        // bd8 lowbd staging: narrow the six planes u8 ONCE so each trial
-        // copies/filters u8 natively — the u16 path's per-trial u16 copy +
-        // narrow + u8 filter + widen + scalar u16 SSE collapses to a u8
-        // copy + the SAME u8 filter walk + SIMD u8 SSE (picked levels are
-        // bit-identical: every trial SSE is the same integer either way).
-        let lf_bufs = lf_frame.stage_lowbd();
-        let lf_frame8 = lf_frame.as_lowbd(&lf_bufs);
-        let levels = pick_filter_level_mt_stop(
-            &lf_frame8,
-            allintra,
-            lf_sharpness,
-            speed >= 4,
-            n_workers,
-            stop,
-        )
-        .map_err(KeyFrameError::Cancelled)?;
-        recon8 = Some(lf_bufs);
-        levels
-    } else {
-        pick_filter_level_mt_stop(
-            &lf_frame,
-            allintra,
-            lf_sharpness,
-            speed >= 4,
-            n_workers,
-            stop,
-        )
-        .map_err(KeyFrameError::Cancelled)?
-    };
-    // `loopfilter_frame` is wrapped whole in `if (!cm->features.allow_intrabc)`
-    // (encoder.c:3780), so an IntraBC frame never runs `av1_pick_filter_level`
-    // and keeps `cm->lf`'s zeroed levels — the DECODER applies the same rule, so
-    // deriving a level here would be a divergence, not a refinement. KB-41
-    // root #14 is the other half of the same gate (the LR stage below).
-    if p.allow_intrabc {
-        p.loopfilter.filter_level = [0, 0];
-        p.loopfilter.filter_level_u = 0;
-        p.loopfilter.filter_level_v = 0;
-    } else {
-        p.loopfilter.filter_level = derived_lf.filter_level;
-        p.loopfilter.filter_level_u = derived_lf.filter_level_u;
-        p.loopfilter.filter_level_v = derived_lf.filter_level_v;
-    }
-    p.loopfilter.sharpness_level = derived_lf.sharpness;
-    if aom_dsp::trace_on!(aom_dsp::trace::Trace::Sct) {
-        aom_dsp::trace_out!(
-            "[lf-port] derived={:?} lf_sharpness={} qindex={} quality.sharpness={}",
-            derived_lf,
-            lf_sharpness,
-            qindex,
-            quality.sharpness
-        );
-    }
-
-    phase_mark!("deblock");
-    if let Some(s) = stop {
-        s.check().map_err(KeyFrameError::Cancelled)?;
-    }
-    // ---- post-filter stages: deblock -> CDEF -> loop restoration ----------
-    // C's order (`encoder.c` `loopfilter_frame` -> `cdef_restoration_frame`):
-    // apply the picked deblock levels, then `av1_cdef_search` + `av1_cdef_frame`
-    // on the deblocked recon, then `av1_pick_filter_restoration` on the
-    // POST-CDEF recon. `allow_intrabc` disables the whole block
-    // (`encoder.c:3780` wraps all of `loopfilter_frame`; KB-41 root #14 —
-    // without that gate the LR repack writes units the header never announces
-    // and both decoders reject the stream).
-    let postfilter = !p.allow_intrabc && (cfg.enable_cdef || seq.seq_header.enable_restoration);
-    // The deblocked reconstruction, kept separate from the phase-1 recon so the
-    // LR search can see BOTH `deblocked` and the post-CDEF `cur` (C saves
-    // boundary lines from each: `av1_loop_restoration_save_boundary_lines`
-    // calls 0 and 1).
-    let mut deblocked_y = Vec::new();
-    let mut deblocked_u = Vec::new();
-    let mut deblocked_v = Vec::new();
-    if postfilter || (keep_reference && !p.allow_intrabc && !coded_lossless) {
-        // `loop_filter_frame` no-ops per plane on a zero level, exactly like
-        // C's apply site (`encoder.c:2887`).
-        let lf_runs = derived_lf.filter_level[0] != 0 || derived_lf.filter_level[1] != 0;
-        if bd == 8 && lf_runs {
-            let params = LfParams {
-                filter_level: derived_lf.filter_level,
-                filter_level_u: derived_lf.filter_level_u,
-                filter_level_v: derived_lf.filter_level_v,
-                sharpness: derived_lf.sharpness,
-                mode_ref_delta_enabled: true,
-                ref_deltas: KF_REF_DELTAS,
-                mode_deltas: KF_MODE_DELTAS,
-                delta_lf_present,
-                delta_lf_multi: false,
-                lossless: [false; 8],
-                seg: Default::default(),
-            };
-            let grid = LfMiGrid {
-                mi: &mi_grid,
-                stride: mi_cols as usize,
-                mi_rows,
-                mi_cols,
-            };
-            // bd8: filter the staged-u8 recon natively (the lf pick's
-            // `stage_lowbd` output, or a fresh narrow when the pick was
-            // skipped), then widen ONCE into the u16 `deblocked` planes the
-            // CDEF/LR searches read — identical pixels to the u16 path's
-            // clone + narrow + u8 filter + widen.
-            let (mut y8, mut u8p, mut v8) = match recon8.take() {
-                Some(b) => (b.recon_y, b.recon_u, b.recon_v),
-                None => (
-                    aom_dsp::lowbd::narrow_u16_to_u8(&recon_y),
-                    aom_dsp::lowbd::narrow_u16_to_u8(&recon_u),
-                    aom_dsp::lowbd::narrow_u16_to_u8(&recon_v),
-                ),
-            };
-            let mut buf8 = aom_dsp::loopfilter::frame::LfFrameBufU8 {
-                y: &mut y8,
-                y_stride: stride,
-                u: &mut u8p,
-                v: &mut v8,
-                uv_stride: stride,
-                crop_width: enc_w as u32,
-                crop_height: h as u32,
-                ss_x: cfg.ss_x,
-                ss_y: cfg.ss_y,
-            };
-            loop_filter_frame_u8_opt_stop(&mut buf8, &grid, &params, 0, cfg.num_planes(), stop)
-                .map_err(KeyFrameError::Cancelled)?;
-            deblocked_y = vec![0u16; y8.len()];
-            deblocked_u = vec![0u16; u8p.len()];
-            deblocked_v = vec![0u16; v8.len()];
-            aom_dsp::lowbd::widen_u8_to_u16(&y8, &mut deblocked_y);
-            aom_dsp::lowbd::widen_u8_to_u16(&u8p, &mut deblocked_u);
-            aom_dsp::lowbd::widen_u8_to_u16(&v8, &mut deblocked_v);
-        } else {
-            deblocked_y = recon_y.clone();
-            deblocked_u = recon_u.clone();
-            deblocked_v = recon_v.clone();
-            if lf_runs {
-                let params = LfParams {
-                    filter_level: derived_lf.filter_level,
-                    filter_level_u: derived_lf.filter_level_u,
-                    filter_level_v: derived_lf.filter_level_v,
-                    sharpness: derived_lf.sharpness,
-                    mode_ref_delta_enabled: true,
-                    ref_deltas: KF_REF_DELTAS,
-                    mode_deltas: KF_MODE_DELTAS,
-                    delta_lf_present,
-                    delta_lf_multi: false,
-                    lossless: [false; 8],
-                    seg: Default::default(),
-                };
-                let grid = LfMiGrid {
-                    mi: &mi_grid,
-                    stride: mi_cols as usize,
+            // ---- loop-filter level: derived from THIS port's reconstruction -------
+            mi_grid = crate::lf_search::build_lf_mi_grid_mt(
+                &trees, mi_rows, mi_cols, n_sb_x, sb_mi, sb_block, n_workers,
+            );
+            // `--delta-lf-mode=1`: the LF trial deblock reads per-SB `delta_lf_from_base`
+            // through `get_filter_level`; it is `((delta_qindex / 4 + res / 2) & ~(res - 1))`
+            // clamped, `res = DEFAULT_DELTA_LF_RES = 2` (encodeframe.c:380), off the SAME
+            // per-SB qindex the pack coded (tile order, KB-39).
+            if delta_lf_present {
+                let dlf_per_sb: Vec<i32> = sb_qindex
+                    .iter()
+                    .map(|&adj| ((((adj - qindex) / 4) + 1) & !1).clamp(-63, 63))
+                    .collect();
+                crate::lf_search::stamp_lf_delta_lf(
+                    &mut mi_grid,
+                    &dlf_per_sb,
                     mi_rows,
                     mi_cols,
-                };
-                let mut buf = LfFrameBuf {
-                    y: &mut deblocked_y,
-                    y_stride: stride,
-                    u: &mut deblocked_u,
-                    v: &mut deblocked_v,
-                    uv_stride: stride,
-                    crop_width: enc_w as u32,
-                    crop_height: h as u32,
-                    ss_x: cfg.ss_x,
-                    ss_y: cfg.ss_y,
-                    bd: i32::from(bd),
-                };
-                loop_filter_frame_opt_stop(&mut buf, &grid, &params, 0, cfg.num_planes(), stop)
-                    .map_err(KeyFrameError::Cancelled)?;
+                    n_sb_x,
+                    sb_mi,
+                );
             }
-        }
-    }
-
-    phase_mark!("cdef");
-    if let Some(s) = stop {
-        s.check().map_err(KeyFrameError::Cancelled)?;
-    }
-    // ---- CDEF: search on the deblocked recon, then APPLY it ---------------
-    let mut post_cdef = None;
-    let cdef_pack = if postfilter && cfg.enable_cdef {
-        // `CDEF_ADAPTIVE` (`--enable-cdef=3`, the tune bundle): `apply_adaptive_cdef`
-        // needs AOM_Q (always here). C compares `rc_cfg.cq_level`, which
-        // `set_encoder_config` fills with `av1_quantizer_to_qindex(cq_level)`
-        // (av1_cx_iface.c:1256) — a QINDEX, not the 0..=63 dial — so both the
-        // <= 32 off arm and the <= 220 halve arm gate on the mapped value
-        // (KB-57). `zero_low_cdef_strengths` is the qindex-dependent
-        // ALLINTRA/IQ/SSIMULACRA2 arm at `base_qindex <= 140`
-        // (speed_features.c:2886-2891).
-        let adaptive = quality
-            .cdef_adaptive
-            .then_some(crate::pickcdef::CdefAdaptive {
-                cq_level: crate::rc::quantizer_to_qindex(cfg.cq_level),
-                zero_low_strengths: (allintra || quality.tune != Tune::Psnr) && qindex <= 140,
-            });
-        let cdef_res = crate::pickcdef::av1_cdef_search_with_decode_adaptation_stop(
-            &CdefSearchFrame {
-                recon_y: &deblocked_y,
-                recon_u: &deblocked_u,
-                recon_v: &deblocked_v,
+            let lf_frame = LfSearchFrame {
+                recon_y: &recon_y,
+                recon_u: &recon_u,
+                recon_v: &recon_v,
                 src_y: &src_y,
                 src_u: &src_u,
                 src_v: &src_v,
                 stride,
+                crop_width: enc_w as u32,
+                crop_height: h as u32,
+                ss_x: cfg.ss_x,
+                ss_y: cfg.ss_y,
+                bd: i32::from(bd),
+                monochrome: cfg.monochrome,
                 mi: &mi_grid,
                 mi_rows,
                 mi_cols,
-                ss_x: cfg.ss_x,
-                ss_y: cfg.ss_y,
-                monochrome: cfg.monochrome,
-                bd,
-                base_qindex: qindex,
-                rdmult,
-            },
-            sf.cdef_pick_method,
-            adaptive,
-            low_complexity_decode
-                .filter(|sf| sf.adaptive_cdef_mode > 0)
-                .map(|_| 1),
-            stop,
-        )
-        .map_err(KeyFrameError::Cancelled)?;
-        p.cdef.cdef_damping = cdef_res.cdef_damping;
-        p.cdef.cdef_bits = cdef_res.cdef_bits;
-        p.cdef.nb_cdef_strengths = cdef_res.nb_cdef_strengths;
-        p.cdef.cdef_strengths = cdef_res.cdef_strengths;
-        p.cdef.cdef_uv_strengths = cdef_res.cdef_uv_strengths;
-        // CDEF output feeds restoration search and the video reference.
-        let do_cdef = cdef_res.cdef_bits != 0
-            || cdef_res.cdef_strengths[0] != 0
-            || cdef_res.cdef_uv_strengths[0] != 0;
-        if seq.seq_header.enable_restoration || (keep_reference && do_cdef) {
-            let [mut cur_y, mut cur_u, mut cur_v] = [
-                deblocked_y.clone(),
-                deblocked_u.clone(),
-                deblocked_v.clone(),
-            ];
-            let skip: Vec<bool> = mi_grid.iter().map(|m| m.skip_txfm).collect();
-            cdef_frame_stop(
-                &mut cur_y,
-                stride,
-                &mut cur_u,
-                &mut cur_v,
-                stride,
-                &CdefFrameParams {
-                    mi_rows,
-                    mi_cols,
-                    num_planes: cfg.num_planes(),
-                    ss_x: cfg.ss_x,
-                    ss_y: cfg.ss_y,
-                    bit_depth: i32::from(bd),
-                    damping: cdef_res.cdef_damping,
-                    cdef_strengths: cdef_res.cdef_strengths,
-                    cdef_uv_strengths: cdef_res.cdef_uv_strengths,
-                    skip_txfm: &skip,
-                    unit_strength: &cdef_res.unit_strength,
-                },
-                stop,
-            )
-            .map_err(KeyFrameError::Cancelled)?;
-            post_cdef = Some([cur_y, cur_u, cur_v]);
-        }
-        Some(CdefPackState {
-            cdef_bits: cdef_res.cdef_bits as u32,
-            unit_strength: cdef_res.unit_strength.clone(),
-            nhfb: cdef_res.nhfb,
-        })
-    } else {
-        None
-    };
+                delta_lf_present,
+            };
+            // `frame_lf_sharpness` (picklpf.c:220-247): `--sharpness` under ALLINTRA,
+            // with the optional qindex-adaptive cap `--enable-adaptive-sharpness`.
+            let lf_sharpness = crate::lf_search::frame_lf_sharpness(
+                allintra,
+                quality.tune != Tune::Psnr,
+                quality.sharpness,
+                quality.adaptive_sharpness,
+                qindex,
+            );
+            // `lpf_sf.lpf_pick`: LPF_PICK_FROM_FULL_IMAGE (DUAL) at allintra speed
+            // 0..=3, ..._NON_DUAL at 4/5 (speed_features.c:496), and the CLOSED-FORM
+            // LPF_PICK_FROM_Q at speed >= 6 (:559) — no search at all, the level is a
+            // fit on the AC quantizer. `loopfilter_frame` (encoder.c:2875-2886) runs
+            // `av1_pick_filter_level` only when `is_loopfilter_used(cm)` =
+            // `!coded_lossless && !large_scale`, so a coded-lossless frame keeps
+            // `cm->lf`'s zeroed levels (byte-inert — the header writer skips the whole
+            // loop-filter block — but running a search C never runs would be a lie
+            // about what this models).
+            // bd8 only: the staged u8 planes, kept past the pick so the deblock
+            // APPLY can filter the u8 recon natively and widen once into
+            // `deblocked` (the u16 clone + narrow + widen round trip collapses to
+            // one widen).
+            let mut recon8: Option<crate::lf_search::LfSearchFrameU8Bufs> = None;
+            let derived_lf = if coded_lossless {
+                LoopFilterLevels {
+                    filter_level: [0, 0],
+                    filter_level_u: 0,
+                    filter_level_v: 0,
+                    sharpness: 0,
+                }
+            } else if speed >= 6 {
+                pick_filter_level_from_q(qindex, bd, true, lf_sharpness)
+            } else if bd == 8 {
+                // bd8 lowbd staging: narrow the six planes u8 ONCE so each trial
+                // copies/filters u8 natively — the u16 path's per-trial u16 copy +
+                // narrow + u8 filter + widen + scalar u16 SSE collapses to a u8
+                // copy + the SAME u8 filter walk + SIMD u8 SSE (picked levels are
+                // bit-identical: every trial SSE is the same integer either way).
+                let lf_bufs = lf_frame.stage_lowbd();
+                let lf_frame8 = lf_frame.as_lowbd(&lf_bufs);
+                let levels = pick_filter_level_mt_stop(
+                    &lf_frame8,
+                    allintra,
+                    lf_sharpness,
+                    speed >= 4,
+                    n_workers,
+                    stop,
+                )
+                .map_err(KeyFrameError::Cancelled)?;
+                recon8 = Some(lf_bufs);
+                levels
+            } else {
+                pick_filter_level_mt_stop(
+                    &lf_frame,
+                    allintra,
+                    lf_sharpness,
+                    speed >= 4,
+                    n_workers,
+                    stop,
+                )
+                .map_err(KeyFrameError::Cancelled)?
+            };
+            // `loopfilter_frame` is wrapped whole in `if (!cm->features.allow_intrabc)`
+            // (encoder.c:3780), so an IntraBC frame never runs `av1_pick_filter_level`
+            // and keeps `cm->lf`'s zeroed levels — the DECODER applies the same rule, so
+            // deriving a level here would be a divergence, not a refinement. KB-41
+            // root #14 is the other half of the same gate (the LR stage below).
+            if p.allow_intrabc {
+                p.loopfilter.filter_level = [0, 0];
+                p.loopfilter.filter_level_u = 0;
+                p.loopfilter.filter_level_v = 0;
+            } else {
+                p.loopfilter.filter_level = derived_lf.filter_level;
+                p.loopfilter.filter_level_u = derived_lf.filter_level_u;
+                p.loopfilter.filter_level_v = derived_lf.filter_level_v;
+            }
+            p.loopfilter.sharpness_level = derived_lf.sharpness;
+            if aom_dsp::trace_on!(aom_dsp::trace::Trace::Sct) {
+                aom_dsp::trace_out!(
+                    "[lf-port] derived={:?} lf_sharpness={} qindex={} quality.sharpness={}",
+                    derived_lf,
+                    lf_sharpness,
+                    qindex,
+                    quality.sharpness
+                );
+            }
 
-    phase_mark!("lr_search");
-    if let Some(s) = stop {
-        s.check().map_err(KeyFrameError::Cancelled)?;
-    }
-    // ---- loop restoration: `av1_pick_filter_restoration` ------------------
-    // `is_restoration_used` (`encoder.h:4431`) = `enable_restoration &&
-    // !all_lossless && !large_scale`, plus the `allow_intrabc` gate folded into
-    // `postfilter` above.
-    // `is_restoration_used` reads the SEQUENCE bit, which speed >= 5 clears
-    // (see `derive_sequence_header`) — not the raw `--enable-restoration` knob.
-    let lr_stage = postfilter && seq.seq_header.enable_restoration && !coded_lossless;
-    let lr_outcome = if lr_stage {
-        // With CDEF off the post-CDEF frame IS the deblocked frame.
-        let [lr_cur_y, lr_cur_u, lr_cur_v] = post_cdef
-            .as_ref()
-            .map_or([&deblocked_y, &deblocked_u, &deblocked_v], |p| p.each_ref());
-        // Costs come from the FRAME-INIT LR CDFs (nothing adapts them before
-        // the search in C); rdmult is the frame rdmult.
-        let fc0 = KfFrameContext::default_for_qindex(qindex);
-        let mut wiener_cost = [0i32; 2];
-        let mut sgrproj_cost = [0i32; 2];
-        let mut switchable_cost = [0i32; 3];
-        cost_tokens_from_cdf(&mut wiener_cost, &fc0.wiener_restore, None);
-        cost_tokens_from_cdf(&mut sgrproj_cost, &fc0.sgrproj_restore, None);
-        cost_tokens_from_cdf(&mut switchable_cost, &fc0.switchable_restore, None);
-        let planes = if cfg.monochrome {
-            vec![LrPlanePixels {
-                src: &src_y,
-                deblocked: &deblocked_y,
-                cur: lr_cur_y,
-                stride,
-            }]
-        } else {
-            vec![
-                LrPlanePixels {
-                    src: &src_y,
-                    deblocked: &deblocked_y,
-                    cur: lr_cur_y,
-                    stride,
-                },
-                LrPlanePixels {
-                    src: &src_u,
-                    deblocked: &deblocked_u,
-                    cur: lr_cur_u,
-                    stride,
-                },
-                LrPlanePixels {
-                    src: &src_v,
-                    deblocked: &deblocked_v,
-                    cur: lr_cur_v,
-                    stride,
-                },
-            ]
-        };
-        let outcome = pick_filter_restoration_stop(
-            &LrSearchInput {
-                planes,
-                crop_width: enc_w as i32,
-                crop_height: h as i32,
-                ss_x: cfg.ss_x,
-                ss_y: cfg.ss_y,
-                bit_depth: i32::from(bd),
-                highbd: bd > 8,
-                rdmult: i64::from(rdmult),
-                dc_quant_qtx: i32::from(av1_dc_quant_qtx(qindex, 0, bd)),
-                mib_size_log2: mib_size_log2 as i32,
-                mi_rows,
-                mi_cols,
-                // `av1_pick_filter_restoration` walks tiles outer / SBs inner and
-                // resets the per-RU delta-coding references at every tile start, so
-                // the spans must be the REAL ones.
-                tile_sb_rows: (0..n_tile_rows)
-                    .map(|t| (p.tile_info.row_start_sb[t], p.tile_info.row_start_sb[t + 1]))
-                    .collect(),
-                tile_sb_cols: (0..n_tile_cols)
-                    .map(|t| (p.tile_info.col_start_sb[t], p.tile_info.col_start_sb[t + 1]))
-                    .collect(),
-                wiener_restore_cost: wiener_cost,
-                sgrproj_restore_cost: sgrproj_cost,
-                switchable_restore_cost: switchable_cost,
-                threads: n_workers,
-                sf: if !allintra {
-                    let mut sf = crate::speed_features::lr_search_sf_good(
-                        speed,
-                        qindex,
-                        enc_w,
-                        h,
-                        sct.allow_screen_content_tools,
-                    );
-                    if let Some(decode) = low_complexity_decode {
-                        decode.apply_restoration(&mut sf);
-                    }
-                    sf
-                } else {
-                    crate::speed_features::lr_search_sf_allintra(
-                        speed,
-                        qindex,
-                        enc_w,
-                        h,
-                        sct.allow_screen_content_tools,
-                    )
-                },
-            },
-            stop,
-        )
-        .map_err(KeyFrameError::Cancelled)?;
-        p.restoration.frame_restoration_type = outcome.frame_restoration_type;
-        p.restoration.restoration_unit_size = [outcome.unit_size; 3];
-        Some(outcome)
-    } else {
-        None
-    };
-
-    let reference = if keep_reference {
-        let deblocked = if deblocked_y.is_empty() {
-            [recon_y.as_slice(), recon_u.as_slice(), recon_v.as_slice()]
-        } else {
-            [
-                deblocked_y.as_slice(),
-                deblocked_u.as_slice(),
-                deblocked_v.as_slice(),
-            ]
-        };
-        let cdef = &p.cdef;
-        let do_cdef =
-            cdef.cdef_bits != 0 || cdef.cdef_strengths[0] != 0 || cdef.cdef_uv_strengths[0] != 0;
-        Some(
-            crate::inter_frame::RefFrame::from_reconstruction(
-                &p,
-                deblocked,
-                post_cdef.filter(|_| do_cdef),
-                lr_outcome.as_ref(),
-                stride,
-                (w, h),
-                (cfg.ss_x, cfg.ss_y),
-                bd,
-                stop,
-            )
-            .map_err(KeyFrameError::Cancelled)?,
-        )
-    } else {
-        None
-    };
-
-    phase_mark!("pack2");
-    // ---- phase 2: the real pack over the already-picked trees -------------
-    // `av1_pack_bitstream` seeds a SECOND fresh tile context from `cm->fc` and
-    // re-writes every symbol, now with the FINAL `tx_mode`. `search_tx_mode_is
-    // _select` keeps the tx-size CDF adapting exactly as the search's did even
-    // when the flip removed the coded symbol (KB-42).
-    let pack_cfg = PackCfg {
-        tx_mode_is_select: p.tx_mode_select,
-        // The FINAL header bit, after `av1_encode_frame`'s flip. When the search
-        // ran with IntraBC allowed but no block took it, this is false while
-        // `search_allow_intrabc` stays true — which is exactly the asymmetry
-        // `PackCfg::search_allow_intrabc` exists for (KB-41 root #8): the writer
-        // codes no `use_intrabc` symbol, and the pack still adapts `kf.intrabc`
-        // with the symbol C's `update_stats` adapted during the search.
-        allow_intrabc: p.allow_intrabc,
-        ..phase1_pack_cfg
-    };
-    // The repack's re-encodes must see the SAME recon the phase-1 winner walk
-    // produced — seeding from `src` left source pixels where replayed leaves
-    // never wrote their reconstruction, and an IntraBC leaf whose DV landed on
-    // such a region read `src` instead of the coded recon (residual collapses
-    // to 0 -> eob 0 -> a false skip_txfm flip on re-encode). Phase-2 encodes
-    // re-derive identical content at their own positions, so mutating the
-    // phase-1 buffer in place is sound; nothing reads `recon_*` after this.
-    let mut recon2_y = recon_y;
-    let mut recon2_u = recon_u;
-    let mut recon2_v = recon_v;
-    let lr_restores = lr_outcome.as_ref().is_some_and(|o| {
-        o.frame_restoration_type
-            .iter()
-            .any(|&t| t != LR_RESTORE_NONE)
-    });
-    // An all-NONE restoration outcome codes no LR symbols at all, so it takes
-    // the same path as restoration-off.
-    let lr_pack = lr_restores.then(|| {
-        let outcome = lr_outcome.as_ref().expect("lr_restores implies an outcome");
-        LrPackParams {
-            cfg: LrFrameConfig {
-                frame_restoration_type: outcome.frame_restoration_type,
-                unit_size: [outcome.unit_size; 3],
-                crop_width: enc_w as i32,
-                crop_height: h as i32,
-                superres_denom: 0,
-            },
-            units: [&outcome.units[0], &outcome.units[1], &outcome.units[2]],
-            num_planes: cfg.num_planes(),
-        }
-    });
-    let mut tile_payloads: Vec<Vec<u8>> = Vec::with_capacity(tile_grid.len());
-    tile_payloads.resize_with(tile_grid.len(), Vec::new);
-    let mut context = None;
-    if n_workers <= 1 {
-        for (tile_idx, &(r0, c0, r1, c1, n_tr, n_tc)) in tile_grid.iter().enumerate() {
-            env.tile_row_start = r0;
-            env.tile_col_start = c0;
-            env.tile_row_end = r1;
-            env.tile_col_end = c1;
-            // This tile's slice of the frame-raster trees, in the tile-local
-            // raster order `pack_tile_from_trees_lr` indexes by.
-            let (sb_r0, sb_c0) = (r0 / sb_mi, c0 / sb_mi);
-            let mut tile_trees: Vec<SbTree> = (0..n_tr)
-                .flat_map(|r| (0..n_tc).map(move |c| (r, c)))
-                .map(|(r, c)| trees[((sb_r0 + r) * n_sb_x + sb_c0 + c) as usize].clone())
-                .collect();
-            let mut kf_tile = KfFrameContext::default_for_qindex(qindex);
-            let mut enc = OdEcEnc::new();
+            phase_mark!("deblock");
             if let Some(s) = stop {
                 s.check().map_err(KeyFrameError::Cancelled)?;
             }
-            pack_tile_from_trees_lr(
-                &mut enc,
-                &env,
-                &pick_cfg,
-                &pack_cfg,
-                &mut kf_tile,
-                &mut recon2_y,
-                &mut recon2_u,
-                &mut recon2_v,
-                &mut tile_trees,
-                r0,
-                c0,
-                n_tr,
-                n_tc,
-                sb_mi,
-                sb_block,
-                cdef_pack.clone(),
-                lr_pack.as_ref(),
-                None,
-                stop,
-            )
-            .map_err(KeyFrameError::Cancelled)?;
-            tile_payloads[tile_idx] = enc.done().to_vec();
-            if keep_reference && tile_grid.len() == 1 {
-                context = Some(crate::inter_frame::PFrameContext::saved(
-                    kf_tile,
-                    crate::inter_costs::InterFrameCdfs::defaults(),
-                ));
-            }
-        }
-    } else {
-        // Same row-band model as phase 1: the repack re-encodes each tile from
-        // the source into recon2 with the same tile-bounded read footprint, so
-        // disjoint `split_at_mut` bands of recon2 give sound `&mut` regions.
-        let n_tr = n_tile_rows;
-        let n_tc = n_tile_cols;
-        let band_y: Vec<(usize, usize)> = (0..n_tr)
-            .map(|tr| {
-                let t = &tile_grid[tr * n_tc];
-                let end = if tr == n_tr - 1 {
-                    recon2_y.len()
-                } else {
-                    t.2 as usize * 4 * stride
-                };
-                (t.0 as usize * 4 * stride, end)
-            })
-            .collect();
-        let band_uv: Vec<(usize, usize)> = (0..n_tr)
-            .map(|tr| {
-                let t = &tile_grid[tr * n_tc];
-                let end = if tr == n_tr - 1 {
-                    recon2_u.len()
-                } else {
-                    ((t.2 as usize * 4) >> cfg.ss_y) * stride
-                };
-                (((t.0 as usize * 4) >> cfg.ss_y) * stride, end)
-            })
-            .collect();
-        let y_bands = split_row_bands(&mut recon2_y, &band_y);
-        let u_bands = split_row_bands(&mut recon2_u, &band_uv);
-        let v_bands = split_row_bands(&mut recon2_v, &band_uv);
-        let workers = n_workers.min(n_tr);
-        let env = &env;
-        let pick_cfg = &pick_cfg;
-        let pack_cfg = &pack_cfg;
-        let tile_grid = tile_grid.as_slice();
-        let band_y = band_y.as_slice();
-        let band_uv = band_uv.as_slice();
-        let src_y = src_y.as_slice();
-        let src_u = src_u.as_slice();
-        let src_v = src_v.as_slice();
-        let trees = trees.as_slice();
-        let cdef_pack = &cdef_pack;
-        let lr_pack = lr_pack.as_ref();
-        // Same dynamic band cursor as phase 1; `par::map_workers` is
-        // std::thread::scope by default or the host's rayon pool under the
-        // `rayon` feature. The three iterators hold `n_tr` bands apiece and
-        // advance under one lock, so they exhaust together — `None` is the
-        // fully-claimed condition, not an error.
-        let bands = std::sync::Mutex::new((
-            y_bands.into_iter().enumerate(),
-            u_bands.into_iter(),
-            v_bands.into_iter(),
-        ));
-        let bands = &bands;
-        let worker_results = aom_dsp::par::map_workers(workers, move |_w| {
-            let mut out: Vec<(usize, Vec<u8>)> = Vec::new();
-            loop {
-                let Some((tr, wy, wu, wv)) = ({
-                    let mut g = bands.lock().unwrap_or_else(|p| p.into_inner());
-                    let (y, u, v) = &mut *g;
-                    match (y.next(), u.next(), v.next()) {
-                        (Some((tr, wy)), Some(wu), Some(wv)) => Some((tr, wy, wu, wv)),
-                        _ => None,
-                    }
-                }) else {
-                    break;
-                };
-                for tc in 0..n_tc {
-                    let &(r0, c0, r1, c1, n_tr_s, n_tc_s) = &tile_grid[tr * n_tc + tc];
-                    let env_w = crate::encode_sb::SbEncodeEnv {
-                        stop: None,
-                        tile_row_start: r0,
-                        tile_col_start: c0,
-                        tile_row_end: r1,
-                        tile_col_end: c1,
-                        base_y: band_y[tr].0,
-                        base_uv: band_uv[tr].0,
-                        src_y: &src_y[band_y[tr].0..],
-                        src_u: &src_u[band_uv[tr].0..],
-                        src_v: &src_v[band_uv[tr].0..],
-                        ..*env
+            // ---- post-filter stages: deblock -> CDEF -> loop restoration ----------
+            // C's order (`encoder.c` `loopfilter_frame` -> `cdef_restoration_frame`):
+            // apply the picked deblock levels, then `av1_cdef_search` + `av1_cdef_frame`
+            // on the deblocked recon, then `av1_pick_filter_restoration` on the
+            // POST-CDEF recon. `allow_intrabc` disables the whole block
+            // (`encoder.c:3780` wraps all of `loopfilter_frame`; KB-41 root #14 —
+            // without that gate the LR repack writes units the header never announces
+            // and both decoders reject the stream).
+            // The deblocked reconstruction, kept separate from the phase-1 recon so the
+            // LR search can see BOTH `deblocked` and the post-CDEF `cur` (C saves
+            // boundary lines from each: `av1_loop_restoration_save_boundary_lines`
+            // calls 0 and 1).
+            if postfilter || (keep_reference && !p.allow_intrabc && !coded_lossless) {
+                // `loop_filter_frame` no-ops per plane on a zero level, exactly like
+                // C's apply site (`encoder.c:2887`).
+                let lf_runs = derived_lf.filter_level[0] != 0 || derived_lf.filter_level[1] != 0;
+                if bd == 8 && lf_runs {
+                    let params = LfParams {
+                        filter_level: derived_lf.filter_level,
+                        filter_level_u: derived_lf.filter_level_u,
+                        filter_level_v: derived_lf.filter_level_v,
+                        sharpness: derived_lf.sharpness,
+                        mode_ref_delta_enabled: true,
+                        ref_deltas: KF_REF_DELTAS,
+                        mode_deltas: KF_MODE_DELTAS,
+                        delta_lf_present,
+                        delta_lf_multi: false,
+                        lossless: [false; 8],
+                        seg: Default::default(),
                     };
+                    let grid = LfMiGrid {
+                        mi: &mi_grid,
+                        stride: mi_cols as usize,
+                        mi_rows,
+                        mi_cols,
+                    };
+                    // bd8: filter the staged-u8 recon natively (the lf pick's
+                    // `stage_lowbd` output, or a fresh narrow when the pick was
+                    // skipped), then widen ONCE into the u16 `deblocked` planes the
+                    // CDEF/LR searches read — identical pixels to the u16 path's
+                    // clone + narrow + u8 filter + widen.
+                    let (mut y8, mut u8p, mut v8) = match recon8.take() {
+                        Some(b) => (b.recon_y, b.recon_u, b.recon_v),
+                        None => (
+                            aom_dsp::lowbd::narrow_u16_to_u8(&recon_y),
+                            aom_dsp::lowbd::narrow_u16_to_u8(&recon_u),
+                            aom_dsp::lowbd::narrow_u16_to_u8(&recon_v),
+                        ),
+                    };
+                    let mut buf8 = aom_dsp::loopfilter::frame::LfFrameBufU8 {
+                        y: &mut y8,
+                        y_stride: stride,
+                        u: &mut u8p,
+                        v: &mut v8,
+                        uv_stride: stride,
+                        crop_width: enc_w as u32,
+                        crop_height: h as u32,
+                        ss_x: cfg.ss_x,
+                        ss_y: cfg.ss_y,
+                    };
+                    loop_filter_frame_u8_opt_stop(
+                        &mut buf8,
+                        &grid,
+                        &params,
+                        0,
+                        cfg.num_planes(),
+                        stop,
+                    )
+                    .map_err(KeyFrameError::Cancelled)?;
+                    deblocked_y = vec![0u16; y8.len()];
+                    deblocked_u = vec![0u16; u8p.len()];
+                    deblocked_v = vec![0u16; v8.len()];
+                    aom_dsp::lowbd::widen_u8_to_u16(&y8, &mut deblocked_y);
+                    aom_dsp::lowbd::widen_u8_to_u16(&u8p, &mut deblocked_u);
+                    aom_dsp::lowbd::widen_u8_to_u16(&v8, &mut deblocked_v);
+                } else {
+                    deblocked_y = recon_y.clone();
+                    deblocked_u = recon_u.clone();
+                    deblocked_v = recon_v.clone();
+                    if lf_runs {
+                        let params = LfParams {
+                            filter_level: derived_lf.filter_level,
+                            filter_level_u: derived_lf.filter_level_u,
+                            filter_level_v: derived_lf.filter_level_v,
+                            sharpness: derived_lf.sharpness,
+                            mode_ref_delta_enabled: true,
+                            ref_deltas: KF_REF_DELTAS,
+                            mode_deltas: KF_MODE_DELTAS,
+                            delta_lf_present,
+                            delta_lf_multi: false,
+                            lossless: [false; 8],
+                            seg: Default::default(),
+                        };
+                        let grid = LfMiGrid {
+                            mi: &mi_grid,
+                            stride: mi_cols as usize,
+                            mi_rows,
+                            mi_cols,
+                        };
+                        let mut buf = LfFrameBuf {
+                            y: &mut deblocked_y,
+                            y_stride: stride,
+                            u: &mut deblocked_u,
+                            v: &mut deblocked_v,
+                            uv_stride: stride,
+                            crop_width: enc_w as u32,
+                            crop_height: h as u32,
+                            ss_x: cfg.ss_x,
+                            ss_y: cfg.ss_y,
+                            bd: i32::from(bd),
+                        };
+                        loop_filter_frame_opt_stop(
+                            &mut buf,
+                            &grid,
+                            &params,
+                            0,
+                            cfg.num_planes(),
+                            stop,
+                        )
+                        .map_err(KeyFrameError::Cancelled)?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        finish_opt_stage(lf_res, lf_stage)?;
+
+        phase_mark!("cdef");
+        let cdef_stage = stages_state
+            .as_mut()
+            .map(|(st, keys)| st.begin(keys[2].take().expect("cdef phase started once")));
+        let mut post_cdef = None;
+        let cdef_res = (|| -> Result<Option<CdefPackState>, KeyFrameError> {
+            let stop: Option<&dyn how_far::Pulse> =
+                cdef_stage.as_ref().map(|s| s as &dyn how_far::Pulse);
+            if let Some(s) = stop {
+                s.check().map_err(KeyFrameError::Cancelled)?;
+            }
+            // ---- CDEF: search on the deblocked recon, then APPLY it ---------------
+            let cdef_pack = if postfilter && cfg.enable_cdef {
+                // `CDEF_ADAPTIVE` (`--enable-cdef=3`, the tune bundle): `apply_adaptive_cdef`
+                // needs AOM_Q (always here). C compares `rc_cfg.cq_level`, which
+                // `set_encoder_config` fills with `av1_quantizer_to_qindex(cq_level)`
+                // (av1_cx_iface.c:1256) — a QINDEX, not the 0..=63 dial — so both the
+                // <= 32 off arm and the <= 220 halve arm gate on the mapped value
+                // (KB-57). `zero_low_cdef_strengths` is the qindex-dependent
+                // ALLINTRA/IQ/SSIMULACRA2 arm at `base_qindex <= 140`
+                // (speed_features.c:2886-2891).
+                let adaptive = quality
+                    .cdef_adaptive
+                    .then_some(crate::pickcdef::CdefAdaptive {
+                        cq_level: crate::rc::quantizer_to_qindex(cfg.cq_level),
+                        zero_low_strengths: (allintra || quality.tune != Tune::Psnr)
+                            && qindex <= 140,
+                    });
+                let cdef_res = crate::pickcdef::av1_cdef_search_with_decode_adaptation_stop(
+                    &CdefSearchFrame {
+                        recon_y: &deblocked_y,
+                        recon_u: &deblocked_u,
+                        recon_v: &deblocked_v,
+                        src_y: &src_y,
+                        src_u: &src_u,
+                        src_v: &src_v,
+                        stride,
+                        mi: &mi_grid,
+                        mi_rows,
+                        mi_cols,
+                        ss_x: cfg.ss_x,
+                        ss_y: cfg.ss_y,
+                        monochrome: cfg.monochrome,
+                        bd,
+                        base_qindex: qindex,
+                        rdmult,
+                    },
+                    sf.cdef_pick_method,
+                    adaptive,
+                    low_complexity_decode
+                        .filter(|sf| sf.adaptive_cdef_mode > 0)
+                        .map(|_| 1),
+                    stop,
+                )
+                .map_err(KeyFrameError::Cancelled)?;
+                p.cdef.cdef_damping = cdef_res.cdef_damping;
+                p.cdef.cdef_bits = cdef_res.cdef_bits;
+                p.cdef.nb_cdef_strengths = cdef_res.nb_cdef_strengths;
+                p.cdef.cdef_strengths = cdef_res.cdef_strengths;
+                p.cdef.cdef_uv_strengths = cdef_res.cdef_uv_strengths;
+                // CDEF output feeds restoration search and the video reference.
+                let do_cdef = cdef_res.cdef_bits != 0
+                    || cdef_res.cdef_strengths[0] != 0
+                    || cdef_res.cdef_uv_strengths[0] != 0;
+                if seq.seq_header.enable_restoration || (keep_reference && do_cdef) {
+                    let [mut cur_y, mut cur_u, mut cur_v] = [
+                        deblocked_y.clone(),
+                        deblocked_u.clone(),
+                        deblocked_v.clone(),
+                    ];
+                    let skip: Vec<bool> = mi_grid.iter().map(|m| m.skip_txfm).collect();
+                    cdef_frame_stop(
+                        &mut cur_y,
+                        stride,
+                        &mut cur_u,
+                        &mut cur_v,
+                        stride,
+                        &CdefFrameParams {
+                            mi_rows,
+                            mi_cols,
+                            num_planes: cfg.num_planes(),
+                            ss_x: cfg.ss_x,
+                            ss_y: cfg.ss_y,
+                            bit_depth: i32::from(bd),
+                            damping: cdef_res.cdef_damping,
+                            cdef_strengths: cdef_res.cdef_strengths,
+                            cdef_uv_strengths: cdef_res.cdef_uv_strengths,
+                            skip_txfm: &skip,
+                            unit_strength: &cdef_res.unit_strength,
+                        },
+                        stop,
+                    )
+                    .map_err(KeyFrameError::Cancelled)?;
+                    post_cdef = Some([cur_y, cur_u, cur_v]);
+                }
+                Some(CdefPackState {
+                    cdef_bits: cdef_res.cdef_bits as u32,
+                    unit_strength: cdef_res.unit_strength.clone(),
+                    nhfb: cdef_res.nhfb,
+                })
+            } else {
+                None
+            };
+            Ok(cdef_pack)
+        })();
+        let cdef_pack = finish_opt_stage(cdef_res, cdef_stage)?;
+
+        phase_mark!("lr_search");
+        let lr_stage_handle = stages_state
+            .as_mut()
+            .map(|(st, keys)| st.begin(keys[3].take().expect("restoration phase started once")));
+        let lr_res = (|| -> Result<_, KeyFrameError> {
+            let stop: Option<&dyn how_far::Pulse> =
+                lr_stage_handle.as_ref().map(|s| s as &dyn how_far::Pulse);
+            if let Some(s) = stop {
+                s.check().map_err(KeyFrameError::Cancelled)?;
+            }
+            // ---- loop restoration: `av1_pick_filter_restoration` ------------------
+            // `is_restoration_used` (`encoder.h:4431`) = `enable_restoration &&
+            // !all_lossless && !large_scale`, plus the `allow_intrabc` gate folded into
+            // `postfilter` above.
+            // `is_restoration_used` reads the SEQUENCE bit, which speed >= 5 clears
+            // (see `derive_sequence_header`) — not the raw `--enable-restoration` knob.
+            let lr_stage = postfilter && seq.seq_header.enable_restoration && !coded_lossless;
+            let lr_outcome = if lr_stage {
+                // With CDEF off the post-CDEF frame IS the deblocked frame.
+                let [lr_cur_y, lr_cur_u, lr_cur_v] = post_cdef
+                    .as_ref()
+                    .map_or([&deblocked_y, &deblocked_u, &deblocked_v], |p| p.each_ref());
+                // Costs come from the FRAME-INIT LR CDFs (nothing adapts them before
+                // the search in C); rdmult is the frame rdmult.
+                let fc0 = KfFrameContext::default_for_qindex(qindex);
+                let mut wiener_cost = [0i32; 2];
+                let mut sgrproj_cost = [0i32; 2];
+                let mut switchable_cost = [0i32; 3];
+                cost_tokens_from_cdf(&mut wiener_cost, &fc0.wiener_restore, None);
+                cost_tokens_from_cdf(&mut sgrproj_cost, &fc0.sgrproj_restore, None);
+                cost_tokens_from_cdf(&mut switchable_cost, &fc0.switchable_restore, None);
+                let planes = if cfg.monochrome {
+                    vec![LrPlanePixels {
+                        src: &src_y,
+                        deblocked: &deblocked_y,
+                        cur: lr_cur_y,
+                        stride,
+                    }]
+                } else {
+                    vec![
+                        LrPlanePixels {
+                            src: &src_y,
+                            deblocked: &deblocked_y,
+                            cur: lr_cur_y,
+                            stride,
+                        },
+                        LrPlanePixels {
+                            src: &src_u,
+                            deblocked: &deblocked_u,
+                            cur: lr_cur_u,
+                            stride,
+                        },
+                        LrPlanePixels {
+                            src: &src_v,
+                            deblocked: &deblocked_v,
+                            cur: lr_cur_v,
+                            stride,
+                        },
+                    ]
+                };
+                let outcome = pick_filter_restoration_stop(
+                    &LrSearchInput {
+                        planes,
+                        crop_width: enc_w as i32,
+                        crop_height: h as i32,
+                        ss_x: cfg.ss_x,
+                        ss_y: cfg.ss_y,
+                        bit_depth: i32::from(bd),
+                        highbd: bd > 8,
+                        rdmult: i64::from(rdmult),
+                        dc_quant_qtx: i32::from(av1_dc_quant_qtx(qindex, 0, bd)),
+                        mib_size_log2: mib_size_log2 as i32,
+                        mi_rows,
+                        mi_cols,
+                        // `av1_pick_filter_restoration` walks tiles outer / SBs inner and
+                        // resets the per-RU delta-coding references at every tile start, so
+                        // the spans must be the REAL ones.
+                        tile_sb_rows: (0..n_tile_rows)
+                            .map(|t| (p.tile_info.row_start_sb[t], p.tile_info.row_start_sb[t + 1]))
+                            .collect(),
+                        tile_sb_cols: (0..n_tile_cols)
+                            .map(|t| (p.tile_info.col_start_sb[t], p.tile_info.col_start_sb[t + 1]))
+                            .collect(),
+                        wiener_restore_cost: wiener_cost,
+                        sgrproj_restore_cost: sgrproj_cost,
+                        switchable_restore_cost: switchable_cost,
+                        threads: n_workers,
+                        sf: if !allintra {
+                            let mut sf = crate::speed_features::lr_search_sf_good(
+                                speed,
+                                qindex,
+                                enc_w,
+                                h,
+                                sct.allow_screen_content_tools,
+                            );
+                            if let Some(decode) = low_complexity_decode {
+                                decode.apply_restoration(&mut sf);
+                            }
+                            sf
+                        } else {
+                            crate::speed_features::lr_search_sf_allintra(
+                                speed,
+                                qindex,
+                                enc_w,
+                                h,
+                                sct.allow_screen_content_tools,
+                            )
+                        },
+                    },
+                    stop,
+                )
+                .map_err(KeyFrameError::Cancelled)?;
+                p.restoration.frame_restoration_type = outcome.frame_restoration_type;
+                p.restoration.restoration_unit_size = [outcome.unit_size; 3];
+                Some(outcome)
+            } else {
+                None
+            };
+
+            let reference = if keep_reference {
+                let deblocked = if deblocked_y.is_empty() {
+                    [recon_y.as_slice(), recon_u.as_slice(), recon_v.as_slice()]
+                } else {
+                    [
+                        deblocked_y.as_slice(),
+                        deblocked_u.as_slice(),
+                        deblocked_v.as_slice(),
+                    ]
+                };
+                let cdef = &p.cdef;
+                let do_cdef = cdef.cdef_bits != 0
+                    || cdef.cdef_strengths[0] != 0
+                    || cdef.cdef_uv_strengths[0] != 0;
+                Some(
+                    crate::inter_frame::RefFrame::from_reconstruction(
+                        &p,
+                        deblocked,
+                        post_cdef.filter(|_| do_cdef),
+                        lr_outcome.as_ref(),
+                        stride,
+                        (w, h),
+                        (cfg.ss_x, cfg.ss_y),
+                        bd,
+                        stop,
+                    )
+                    .map_err(KeyFrameError::Cancelled)?,
+                )
+            } else {
+                None
+            };
+            Ok((lr_outcome, reference))
+        })();
+        let (lr_outcome, reference) = finish_opt_stage(lr_res, lr_stage_handle)?;
+
+        phase_mark!("pack2");
+        let pack_stage = stages_state
+            .as_mut()
+            .map(|(st, keys)| st.begin(keys[4].take().expect("pack phase started once")));
+        let pack_res = (|| -> Result<EncodedKeyFrame, KeyFrameError> {
+            let stop: Option<&dyn how_far::Pulse> =
+                pack_stage.as_ref().map(|s| s as &dyn how_far::Pulse);
+            // ---- phase 2: the real pack over the already-picked trees -------------
+            // `av1_pack_bitstream` seeds a SECOND fresh tile context from `cm->fc` and
+            // re-writes every symbol, now with the FINAL `tx_mode`. `search_tx_mode_is
+            // _select` keeps the tx-size CDF adapting exactly as the search's did even
+            // when the flip removed the coded symbol (KB-42).
+            let pack_cfg = PackCfg {
+                tx_mode_is_select: p.tx_mode_select,
+                // The FINAL header bit, after `av1_encode_frame`'s flip. When the search
+                // ran with IntraBC allowed but no block took it, this is false while
+                // `search_allow_intrabc` stays true — which is exactly the asymmetry
+                // `PackCfg::search_allow_intrabc` exists for (KB-41 root #8): the writer
+                // codes no `use_intrabc` symbol, and the pack still adapts `kf.intrabc`
+                // with the symbol C's `update_stats` adapted during the search.
+                allow_intrabc: p.allow_intrabc,
+                ..phase1_pack_cfg
+            };
+            // The repack's re-encodes must see the SAME recon the phase-1 winner walk
+            // produced — seeding from `src` left source pixels where replayed leaves
+            // never wrote their reconstruction, and an IntraBC leaf whose DV landed on
+            // such a region read `src` instead of the coded recon (residual collapses
+            // to 0 -> eob 0 -> a false skip_txfm flip on re-encode). Phase-2 encodes
+            // re-derive identical content at their own positions, so mutating the
+            // phase-1 buffer in place is sound; nothing reads `recon_*` after this.
+            let mut recon2_y = recon_y;
+            let mut recon2_u = recon_u;
+            let mut recon2_v = recon_v;
+            let lr_restores = lr_outcome.as_ref().is_some_and(|o| {
+                o.frame_restoration_type
+                    .iter()
+                    .any(|&t| t != LR_RESTORE_NONE)
+            });
+            // An all-NONE restoration outcome codes no LR symbols at all, so it takes
+            // the same path as restoration-off.
+            let lr_pack = lr_restores.then(|| {
+                let outcome = lr_outcome.as_ref().expect("lr_restores implies an outcome");
+                LrPackParams {
+                    cfg: LrFrameConfig {
+                        frame_restoration_type: outcome.frame_restoration_type,
+                        unit_size: [outcome.unit_size; 3],
+                        crop_width: enc_w as i32,
+                        crop_height: h as i32,
+                        superres_denom: 0,
+                    },
+                    units: [&outcome.units[0], &outcome.units[1], &outcome.units[2]],
+                    num_planes: cfg.num_planes(),
+                }
+            });
+            let mut tile_payloads: Vec<Vec<u8>> = Vec::with_capacity(tile_grid.len());
+            tile_payloads.resize_with(tile_grid.len(), Vec::new);
+            let mut context = None;
+            if n_workers <= 1 {
+                for (tile_idx, &(r0, c0, r1, c1, n_tr, n_tc)) in tile_grid.iter().enumerate() {
+                    env.tile_row_start = r0;
+                    env.tile_col_start = c0;
+                    env.tile_row_end = r1;
+                    env.tile_col_end = c1;
+                    // This tile's slice of the frame-raster trees, in the tile-local
+                    // raster order `pack_tile_from_trees_lr` indexes by.
                     let (sb_r0, sb_c0) = (r0 / sb_mi, c0 / sb_mi);
-                    let mut tile_trees: Vec<SbTree> = (0..n_tr_s)
-                        .flat_map(|r| (0..n_tc_s).map(move |c| (r, c)))
+                    let mut tile_trees: Vec<SbTree> = (0..n_tr)
+                        .flat_map(|r| (0..n_tc).map(move |c| (r, c)))
                         .map(|(r, c)| trees[((sb_r0 + r) * n_sb_x + sb_c0 + c) as usize].clone())
                         .collect();
                     let mut kf_tile = KfFrameContext::default_for_qindex(qindex);
                     let mut enc = OdEcEnc::new();
+                    if let Some(s) = stop {
+                        s.check().map_err(KeyFrameError::Cancelled)?;
+                    }
                     pack_tile_from_trees_lr(
                         &mut enc,
-                        &env_w,
-                        pick_cfg,
-                        pack_cfg,
+                        &env,
+                        &pick_cfg,
+                        &pack_cfg,
                         &mut kf_tile,
-                        &mut wy[..],
-                        &mut wu[..],
-                        &mut wv[..],
+                        &mut recon2_y,
+                        &mut recon2_u,
+                        &mut recon2_v,
                         &mut tile_trees,
                         r0,
                         c0,
-                        n_tr_s,
-                        n_tc_s,
+                        n_tr,
+                        n_tc,
                         sb_mi,
                         sb_block,
                         cdef_pack.clone(),
-                        lr_pack,
+                        lr_pack.as_ref(),
                         None,
                         stop,
-                    )?;
-                    out.push((tr * n_tc + tc, enc.done().to_vec()));
+                    )
+                    .map_err(KeyFrameError::Cancelled)?;
+                    tile_payloads[tile_idx] = enc.done().to_vec();
+                    if keep_reference && tile_grid.len() == 1 {
+                        context = Some(crate::inter_frame::PFrameContext::saved(
+                            kf_tile,
+                            crate::inter_costs::InterFrameCdfs::defaults(),
+                        ));
+                    }
+                }
+            } else {
+                // Same row-band model as phase 1: the repack re-encodes each tile from
+                // the source into recon2 with the same tile-bounded read footprint, so
+                // disjoint `split_at_mut` bands of recon2 give sound `&mut` regions.
+                let n_tr = n_tile_rows;
+                let n_tc = n_tile_cols;
+                let band_y: Vec<(usize, usize)> = (0..n_tr)
+                    .map(|tr| {
+                        let t = &tile_grid[tr * n_tc];
+                        let end = if tr == n_tr - 1 {
+                            recon2_y.len()
+                        } else {
+                            t.2 as usize * 4 * stride
+                        };
+                        (t.0 as usize * 4 * stride, end)
+                    })
+                    .collect();
+                let band_uv: Vec<(usize, usize)> = (0..n_tr)
+                    .map(|tr| {
+                        let t = &tile_grid[tr * n_tc];
+                        let end = if tr == n_tr - 1 {
+                            recon2_u.len()
+                        } else {
+                            ((t.2 as usize * 4) >> cfg.ss_y) * stride
+                        };
+                        (((t.0 as usize * 4) >> cfg.ss_y) * stride, end)
+                    })
+                    .collect();
+                let y_bands = split_row_bands(&mut recon2_y, &band_y);
+                let u_bands = split_row_bands(&mut recon2_u, &band_uv);
+                let v_bands = split_row_bands(&mut recon2_v, &band_uv);
+                let workers = n_workers.min(n_tr);
+                let env = &env;
+                let pick_cfg = &pick_cfg;
+                let pack_cfg = &pack_cfg;
+                let tile_grid = tile_grid.as_slice();
+                let band_y = band_y.as_slice();
+                let band_uv = band_uv.as_slice();
+                let src_y = src_y.as_slice();
+                let src_u = src_u.as_slice();
+                let src_v = src_v.as_slice();
+                let trees = trees.as_slice();
+                let cdef_pack = &cdef_pack;
+                let lr_pack = lr_pack.as_ref();
+                // Same dynamic band cursor as phase 1; `par::map_workers` is
+                // std::thread::scope by default or the host's rayon pool under the
+                // `rayon` feature. The three iterators hold `n_tr` bands apiece and
+                // advance under one lock, so they exhaust together — `None` is the
+                // fully-claimed condition, not an error.
+                let bands = std::sync::Mutex::new((
+                    y_bands.into_iter().enumerate(),
+                    u_bands.into_iter(),
+                    v_bands.into_iter(),
+                ));
+                let bands = &bands;
+                let worker_results = aom_dsp::par::map_workers(workers, move |_w| {
+                    let mut out: Vec<(usize, Vec<u8>)> = Vec::new();
+                    loop {
+                        let Some((tr, wy, wu, wv)) = ({
+                            let mut g = bands.lock().unwrap_or_else(|p| p.into_inner());
+                            let (y, u, v) = &mut *g;
+                            match (y.next(), u.next(), v.next()) {
+                                (Some((tr, wy)), Some(wu), Some(wv)) => Some((tr, wy, wu, wv)),
+                                _ => None,
+                            }
+                        }) else {
+                            break;
+                        };
+                        for tc in 0..n_tc {
+                            let &(r0, c0, r1, c1, n_tr_s, n_tc_s) = &tile_grid[tr * n_tc + tc];
+                            let env_w = crate::encode_sb::SbEncodeEnv {
+                                stop: None,
+                                tile_row_start: r0,
+                                tile_col_start: c0,
+                                tile_row_end: r1,
+                                tile_col_end: c1,
+                                base_y: band_y[tr].0,
+                                base_uv: band_uv[tr].0,
+                                src_y: &src_y[band_y[tr].0..],
+                                src_u: &src_u[band_uv[tr].0..],
+                                src_v: &src_v[band_uv[tr].0..],
+                                ..*env
+                            };
+                            let (sb_r0, sb_c0) = (r0 / sb_mi, c0 / sb_mi);
+                            let mut tile_trees: Vec<SbTree> = (0..n_tr_s)
+                                .flat_map(|r| (0..n_tc_s).map(move |c| (r, c)))
+                                .map(|(r, c)| {
+                                    trees[((sb_r0 + r) * n_sb_x + sb_c0 + c) as usize].clone()
+                                })
+                                .collect();
+                            let mut kf_tile = KfFrameContext::default_for_qindex(qindex);
+                            let mut enc = OdEcEnc::new();
+                            pack_tile_from_trees_lr(
+                                &mut enc,
+                                &env_w,
+                                pick_cfg,
+                                pack_cfg,
+                                &mut kf_tile,
+                                &mut wy[..],
+                                &mut wu[..],
+                                &mut wv[..],
+                                &mut tile_trees,
+                                r0,
+                                c0,
+                                n_tr_s,
+                                n_tc_s,
+                                sb_mi,
+                                sb_block,
+                                cdef_pack.clone(),
+                                lr_pack,
+                                None,
+                                stop,
+                            )?;
+                            out.push((tr * n_tc + tc, enc.done().to_vec()));
+                        }
+                    }
+                    Ok::<_, enough::StopReason>(out)
+                });
+                for tile_results in worker_results {
+                    for (tile_idx, payload) in tile_results.map_err(KeyFrameError::Cancelled)? {
+                        tile_payloads[tile_idx] = payload;
+                    }
                 }
             }
-            Ok::<_, enough::StopReason>(out)
-        });
-        for tile_results in worker_results {
-            for (tile_idx, payload) in tile_results.map_err(KeyFrameError::Cancelled)? {
-                tile_payloads[tile_idx] = payload;
-            }
-        }
-    }
 
-    phase_mark!("assemble");
-    // ---- temporal unit ----------------------------------------------------
-    if let Some(path) = aom_dsp::trace::hdr_dump_path() {
-        std::fs::write(path, format!("{p:#?}")).ok();
+            phase_mark!("assemble");
+            // ---- temporal unit ----------------------------------------------------
+            if let Some(path) = aom_dsp::trace::hdr_dump_path() {
+                std::fs::write(path, format!("{p:#?}")).ok();
+            }
+            let frame_obu = if tile_payloads.len() == 1 {
+                assemble_obu_frame_single_tile(&p, tiles_log2, &tile_payloads[0], false, 0)
+            } else {
+                // Multi-tile, `num_tg == 1`: one `OBU_FRAME` carrying all tiles in a
+                // single tile group, with `context_update_tile_id` and
+                // `tile_size_bytes_minus_1` overwritten from the real tile sizes
+                // (`write_tile_obu_size`, bitstream.c:4053/4068) — the derived form, no
+                // header bytes spliced from anywhere.
+                wrap_obu(
+                    OBU_FRAME,
+                    &assemble_multitile_frame_obu_payload_derived(&p, &tile_payloads),
+                )
+            };
+            let td = temporal_delimiter_obu();
+            let seq_obu = sequence_header_obu(&seq);
+            let mut out = Vec::with_capacity(td.len() + seq_obu.len() + frame_obu.len());
+            out.extend_from_slice(&td);
+            out.extend_from_slice(&seq_obu);
+            out.extend_from_slice(&frame_obu);
+            Ok(EncodedKeyFrame {
+                unit: out,
+                reference: reference.map(|reference| (p, reference)),
+                context,
+            })
+        })();
+        finish_opt_stage(pack_res, pack_stage)
+    })();
+    use how_far::Complete;
+    match stages_state {
+        Some((stages, _)) => stages.complete(frame_result),
+        None => frame_result,
     }
-    let frame_obu = if tile_payloads.len() == 1 {
-        assemble_obu_frame_single_tile(&p, tiles_log2, &tile_payloads[0], false, 0)
-    } else {
-        // Multi-tile, `num_tg == 1`: one `OBU_FRAME` carrying all tiles in a
-        // single tile group, with `context_update_tile_id` and
-        // `tile_size_bytes_minus_1` overwritten from the real tile sizes
-        // (`write_tile_obu_size`, bitstream.c:4053/4068) — the derived form, no
-        // header bytes spliced from anywhere.
-        wrap_obu(
-            OBU_FRAME,
-            &assemble_multitile_frame_obu_payload_derived(&p, &tile_payloads),
-        )
-    };
-    let td = temporal_delimiter_obu();
-    let seq_obu = sequence_header_obu(&seq);
-    let mut out = Vec::with_capacity(td.len() + seq_obu.len() + frame_obu.len());
-    out.extend_from_slice(&td);
-    out.extend_from_slice(&seq_obu);
-    out.extend_from_slice(&frame_obu);
-    Ok(EncodedKeyFrame {
-        unit: out,
-        reference: reference.map(|reference| (p, reference)),
-        context,
-    })
 }
 
 /// Split a plane into one disjoint `&mut` band per `(start, end)` element

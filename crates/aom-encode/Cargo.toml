@@ -47,10 +47,11 @@ smallvec = "1"
 # loop_filter_frame as the LF-search trial primitive; the CDEF-search kernels)
 # still apply — those kernels are now aom_dsp::{convolve,loopfilter,cdef}.
 zenav1-aom-dsp = { path = "../aom-dsp", version = "0.0.1", default-features = false }
-# Cooperative cancellation (stop token) — zero-dep, no_std. Same version the
-# decoder depends on so the `dyn Stop` vtable is the same trait; a mismatched
-# major would not type-check across the crate boundary.
+# Cooperative cancellation and progress (`how_far::Pulse` is a superset of
+# `enough::Stop`) — same versions as `aom-dsp` and `aom-decode` so `dyn Pulse`
+# / `dyn Stop` vtables match across the crate boundary.
 enough = "0.4.5"
+how-far = "0.1.0"
 whereat = "0.1.5"
 zenpixels = { version = ">=0.6.0, <0.7.0", optional = true, default-features = false }
 bytemuck = { version = "1.25.2", optional = true }

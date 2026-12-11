@@ -1022,22 +1022,22 @@ pub fn loop_filter_frame_opt(
     let _ = loop_filter_frame_impl(buf, grid, p, plane_start, plane_end, None, true);
 }
 
-/// [`loop_filter_frame_opt`] with a cooperative stop token — the encoder-side
-/// `lpf_opt` walk's counterpart of [`loop_filter_frame_stop`].
+/// [`loop_filter_frame_opt`] with a cooperative [`how_far::Pulse`] — the
+/// encoder-side `lpf_opt` walk's counterpart of [`loop_filter_frame_stop`].
 pub fn loop_filter_frame_opt_stop(
     buf: &mut LfFrameBuf,
     grid: &LfMiGrid,
     p: &LfParams,
     plane_start: usize,
     plane_end: usize,
-    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<(), enough::StopReason> {
-    loop_filter_frame_impl(buf, grid, p, plane_start, plane_end, stop, true)
+    loop_filter_frame_impl(buf, grid, p, plane_start, plane_end, pulse, true)
 }
 
-/// [`loop_filter_frame`] with a cooperative stop token polled once per 32-mi
-/// (128-pixel) superblock-row strip — the outermost loop of the walk, so the
-/// poll costs one predictable branch per strip and cannot touch a pixel.
+/// [`loop_filter_frame`] with a cooperative [`how_far::Pulse`] polled once per
+/// 32-mi (128-pixel) superblock-row strip — the outermost loop of the walk, so
+/// the poll costs one predictable branch per strip and cannot touch a pixel.
 ///
 /// Exists because deblocking a whole frame is a single un-interruptible call
 /// on the decoder's critical path: **26.9 ms** on a 4096x4096 frame, over the
@@ -1051,9 +1051,9 @@ pub fn loop_filter_frame_stop(
     p: &LfParams,
     plane_start: usize,
     plane_end: usize,
-    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<(), enough::StopReason> {
-    loop_filter_frame_impl(buf, grid, p, plane_start, plane_end, stop, false)
+    loop_filter_frame_impl(buf, grid, p, plane_start, plane_end, pulse, false)
 }
 
 /// Shared `loop_filter_rows` walk behind [`loop_filter_frame`],
@@ -1066,7 +1066,7 @@ fn loop_filter_frame_impl(
     p: &LfParams,
     plane_start: usize,
     plane_end: usize,
-    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
     lpf_opt: bool,
 ) -> Result<(), enough::StopReason> {
     // check_planes_to_loop_filter / set_planes_to_loop_filter.
@@ -1089,11 +1089,10 @@ fn loop_filter_frame_impl(
     let uv_w = (buf.crop_width + buf.ss_x as u32) >> buf.ss_x;
     let uv_h = (buf.crop_height + buf.ss_y as u32) >> buf.ss_y;
 
+    use how_far::prelude::*;
+    pulse.check()?;
     let mut mi_row = 0usize;
     while (mi_row as i32) < grid.mi_rows {
-        if let Some(s) = stop {
-            s.check()?;
-        }
         #[allow(clippy::needless_range_loop)]
         for plane in 0..3 {
             if !planes_to_lf[plane] {
@@ -1129,6 +1128,7 @@ fn loop_filter_frame_impl(
                 }
             }
         }
+        pulse.step(1)?;
         mi_row += MAX_MIB_SIZE;
     }
     Ok(())
@@ -1402,7 +1402,7 @@ pub fn loop_filter_frame_u8_opt(
     let _ = loop_filter_frame_u8_impl(buf, grid, p, plane_start, plane_end, None, true);
 }
 
-/// [`loop_filter_frame_u8_opt`] with a cooperative stop token — the
+/// [`loop_filter_frame_u8_opt`] with a cooperative [`how_far::Pulse`] — the
 /// encoder-side `lpf_opt` walk's counterpart of [`loop_filter_frame_u8_stop`].
 pub fn loop_filter_frame_u8_opt_stop(
     buf: &mut LfFrameBufU8,
@@ -1410,23 +1410,23 @@ pub fn loop_filter_frame_u8_opt_stop(
     p: &LfParams,
     plane_start: usize,
     plane_end: usize,
-    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<(), enough::StopReason> {
-    loop_filter_frame_u8_impl(buf, grid, p, plane_start, plane_end, stop, true)
+    loop_filter_frame_u8_impl(buf, grid, p, plane_start, plane_end, pulse, true)
 }
 
-/// [`loop_filter_frame_u8`] with a cooperative stop token polled once per
-/// 32-mi strip — the lowbd twin of [`loop_filter_frame_stop`], and the one the
-/// bd8 decode path (every 8-bit stream) actually takes.
+/// [`loop_filter_frame_u8`] with a cooperative [`how_far::Pulse`] polled once
+/// per 32-mi strip — the lowbd twin of [`loop_filter_frame_stop`], and the one
+/// the bd8 decode path (every 8-bit stream) actually takes.
 pub fn loop_filter_frame_u8_stop(
     buf: &mut LfFrameBufU8,
     grid: &LfMiGrid,
     p: &LfParams,
     plane_start: usize,
     plane_end: usize,
-    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<(), enough::StopReason> {
-    loop_filter_frame_u8_impl(buf, grid, p, plane_start, plane_end, stop, false)
+    loop_filter_frame_u8_impl(buf, grid, p, plane_start, plane_end, pulse, false)
 }
 
 /// Shared walk behind [`loop_filter_frame_u8`], [`loop_filter_frame_u8_opt`]
@@ -1439,7 +1439,7 @@ fn loop_filter_frame_u8_impl(
     p: &LfParams,
     plane_start: usize,
     plane_end: usize,
-    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
     lpf_opt: bool,
 ) -> Result<(), enough::StopReason> {
     let planes_to_lf = [
@@ -1459,11 +1459,10 @@ fn loop_filter_frame_u8_impl(
     let uv_w = (buf.crop_width + buf.ss_x as u32) >> buf.ss_x;
     let uv_h = (buf.crop_height + buf.ss_y as u32) >> buf.ss_y;
 
+    use how_far::prelude::*;
+    pulse.check()?;
     let mut mi_row = 0usize;
     while (mi_row as i32) < grid.mi_rows {
-        if let Some(s) = stop {
-            s.check()?;
-        }
         #[allow(clippy::needless_range_loop)]
         for plane in 0..3 {
             if !planes_to_lf[plane] {
@@ -1491,6 +1490,7 @@ fn loop_filter_frame_u8_impl(
                 }
             }
         }
+        pulse.step(1)?;
         mi_row += MAX_MIB_SIZE;
     }
     Ok(())

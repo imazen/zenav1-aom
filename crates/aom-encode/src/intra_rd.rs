@@ -941,11 +941,11 @@ pub struct IntraSbySearchCfg<'a> {
     /// carries the size/colour cost tables + neighbour palette state + the
     /// palette speed-feature levels.
     pub palette: Option<PaletteModeCfg<'a>>,
-    /// Cooperative cancellation, polled per luma candidate (the 61-entry
-    /// `mode_idx` loop is the deepest pollable unit below the leaf's own
-    /// entry check — a single candidate's full tx search is the residual
-    /// unpolled span). `None` on every non-stop caller — byte-inert.
-    pub stop: Option<&'a dyn enough::Stop>,
+    /// Cooperative cancellation + progress pulse, polled per luma candidate
+    /// (the 61-entry `mode_idx` loop is the deepest pollable unit below the
+    /// leaf's own entry check — a single candidate's full tx search is the
+    /// residual unpolled span). `None` on every non-stop caller — byte-inert.
+    pub stop: Option<&'a dyn how_far::Pulse>,
 }
 
 /// The palette-search slice of [`IntraSbySearchCfg`] (present iff

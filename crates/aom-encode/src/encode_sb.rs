@@ -613,12 +613,12 @@ pub struct SbEncodeEnv<'a> {
     pub ref_frame: Option<&'a crate::inter_frame::PredictionReferences<'a>>,
     /// Extend partially visible GOOD inter transforms using their residuals.
     pub do_border_pad: bool,
-    /// Cooperative cancellation token, polled at partition-node and leaf
-    /// granularity inside the RD walk ([`crate::pack::pack_tile_lr_stop`]'s
+    /// Cooperative cancellation + progress pulse, polled at partition-node and
+    /// leaf granularity inside the RD walk ([`crate::pack::pack_tile_lr_stop`]'s
     /// per-superblock cadence alone leaves a ~850 ms blind spot at
     /// `cpu_used=0`). `None` (every non-stop caller) is byte-inert by
     /// construction.
-    pub stop: Option<&'a dyn enough::Stop>,
+    pub stop: Option<&'a dyn how_far::Pulse>,
 }
 
 impl SbEncodeEnv<'_> {

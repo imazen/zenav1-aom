@@ -90,7 +90,7 @@ pub(super) fn filter_reference(
     base: usize,
     center: usize,
     internal: bool,
-    stop: Option<&dyn enough::Stop>,
+    stop: Option<&dyn how_far::Pulse>,
 ) -> Result<(RefFrame, [i64; 2]), enough::StopReason> {
     let (before, after) = filter_window(encoder, sources, stats, base, center, internal);
     let before: Vec<_> = sources.range(center - before..center).collect();

@@ -3729,7 +3729,7 @@ fn restoration_search(
     rsc: &mut RscState,
     rusi: &mut [RestUnitSearchInfo],
     disable_lr_filter: &[bool; RESTORE_TYPES],
-    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<(), enough::StopReason> {
     rsc.reset();
     restoration_search_rows(
@@ -3741,7 +3741,7 @@ fn restoration_search(
         None,
         &input.tile_sb_rows,
         disable_lr_filter,
-        stop,
+        pulse,
     )
 }
 
@@ -3760,8 +3760,10 @@ fn restoration_search_rows(
     mut mask: Option<&mut [bool]>,
     tile_rows: &[(i32, i32)],
     disable_lr_filter: &[bool; RESTORE_TYPES],
-    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<(), enough::StopReason> {
+    use how_far::prelude::*;
+    pulse.check()?;
     let plane = ctx.plane;
     let ru_size = lr_geom.unit_size[plane];
     let ext_size = ru_size * 3 / 2;
@@ -3782,9 +3784,7 @@ fn restoration_search_rows(
             for sb_row in sb_row_start..sb_row_end {
                 let mi_row = sb_row << input.mib_size_log2;
                 for sb_col in sb_col_start..sb_col_end {
-                    if let Some(s) = stop {
-                        s.check()?;
-                    }
+                    pulse.check()?;
                     let mi_col = sb_col << input.mib_size_log2;
                     let Some((rcol0, rcol1, rrow0, rrow1)) = lr_corners_in_sb(
                         lr_geom, plane, input.ss_x, input.ss_y, mi_row, mi_col, mib_size, mib_size,
@@ -3843,6 +3843,7 @@ fn restoration_search_rows(
                         }
                     }
                 }
+                pulse.advance(1);
             }
         }
     }
@@ -3886,7 +3887,7 @@ pub fn pick_filter_restoration(input: &LrSearchInput<'_>) -> LrSearchOutcome {
 /// the frame on cancellation anyway.
 pub fn pick_filter_restoration_stop(
     input: &LrSearchInput<'_>,
-    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<LrSearchOutcome, enough::StopReason> {
     let num_planes = input.planes.len();
     let sb_wide = 1i32 << (input.mib_size_log2 + 2); // block_size_wide[sb_size]
@@ -3993,7 +3994,7 @@ pub fn pick_filter_restoration_stop(
                         Some(&mut mask_w),
                         &tile_rows,
                         &disable_lr_filter,
-                        stop,
+                        pulse,
                     )?;
                     Ok((rsc_w, rusi_w, mask_w))
                 });
@@ -4017,7 +4018,7 @@ pub fn pick_filter_restoration_stop(
                     &mut rsc,
                     &mut rusi,
                     &disable_lr_filter,
-                    stop,
+                    pulse,
                 )?;
             }
 

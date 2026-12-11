@@ -1930,7 +1930,7 @@ pub fn pack_tile_stop(
     n_sb_cols: i32,
     sb_mi: i32,
     sb_size: usize,
-    stop: Option<&dyn enough::Stop>,
+    stop: Option<&dyn how_far::Pulse>,
 ) -> Result<Vec<SbTree>, enough::StopReason> {
     pack_tile_lr_stop(
         enc, env, pick_cfg, pack_cfg, kf, recon_y, recon_u, recon_v, mi_row0, mi_col0, n_sb_rows,
@@ -2017,7 +2017,7 @@ pub fn pack_tile_lr_stop<'a>(
     sb_size: usize,
     lr: Option<&LrPackParams<'_>>,
     mut inter_cdfs: Option<&mut crate::inter_costs::InterFrameCdfs>,
-    stop: Option<&'a dyn enough::Stop>,
+    stop: Option<&'a dyn how_far::Pulse>,
     motion: Option<([i8; 8], &mut Vec<aom_dsp::entropy::motion_field::MvRefCell>)>,
 ) -> Result<Vec<SbTree>, enough::StopReason> {
     // C write_modes (bitstream.c): `w->allow_update_cdf = !large_scale_tile
@@ -2740,6 +2740,9 @@ pub fn pack_tile_lr_stop<'a>(
                 search_base_qindex = kfs.current_base_qindex;
             }
             trees.push(tree);
+            if let Some(s) = stop {
+                s.advance(1);
+            }
         }
     }
     if let (Some((_, out)), Some((_, cells))) = (motion, nbr.frame_motion) {
@@ -2841,7 +2844,7 @@ pub fn pack_tile_from_trees_lr(
     cdef: Option<CdefPackState>,
     lr: Option<&LrPackParams<'_>>,
     mut inter_cdfs: Option<&mut crate::inter_costs::InterFrameCdfs>,
-    stop: Option<&dyn enough::Stop>,
+    stop: Option<&dyn how_far::Pulse>,
 ) -> Result<(), enough::StopReason> {
     let mut lr_refs = LrRefState::default();
     // `part_sf.partition_search_type == VAR_BASED_PARTITION` — allintra
@@ -3124,6 +3127,9 @@ pub fn pack_tile_from_trees_lr(
             if env.deltaq.is_some_and(|dq| dq.objective.is_some()) && inter_cdfs.is_some() {
                 search_base_qindex = kfs.current_base_qindex;
             }
+        }
+        if let Some(s) = stop {
+            s.advance(n_sb_cols as u64);
         }
     }
     Ok(())

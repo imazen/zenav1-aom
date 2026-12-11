@@ -167,7 +167,7 @@ pub(crate) fn filter_keyframe(
     future: &[&RefFrame],
     cfg: &KeyFrameConfig,
     base_qindex: i32,
-    stop: Option<&dyn enough::Stop>,
+    stop: Option<&dyn how_far::Pulse>,
 ) -> Result<(RefFrame, bool), enough::StopReason> {
     let q_factor = av1_convert_qindex_to_q(base_qindex, cfg.bit_depth) as i32;
     let neighbors = future.len().min(if q_factor <= 10 {
@@ -185,7 +185,7 @@ pub(crate) fn filter_alt_ref(
     after: &[&RefFrame],
     cfg: &KeyFrameConfig,
     base_qindex: i32,
-    stop: Option<&dyn enough::Stop>,
+    stop: Option<&dyn how_far::Pulse>,
 ) -> Result<(RefFrame, [i64; 2]), enough::StopReason> {
     let q_factor = av1_convert_qindex_to_q(base_qindex, cfg.bit_depth) as i32;
     filter_frame(source, before, after, cfg, q_factor, false, stop)
@@ -210,7 +210,7 @@ fn filter_frame(
     cfg: &KeyFrameConfig,
     q_factor: i32,
     keyframe: bool,
-    stop: Option<&dyn enough::Stop>,
+    stop: Option<&dyn how_far::Pulse>,
 ) -> Result<(RefFrame, bool, [i64; 2]), enough::StopReason> {
     const BLOCK: usize = TF_BLOCK_DIM;
     let src = frame_planes(source);

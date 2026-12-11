@@ -798,9 +798,9 @@ pub fn cdef_frame_stop(
     v: &mut [u16],
     uv_stride: usize,
     p: &CdefFrameParams,
-    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<(), enough::StopReason> {
-    cdef_frame_generic(y, y_stride, u, v, uv_stride, p, stop)
+    cdef_frame_generic(y, y_stride, u, v, uv_stride, p, pulse)
 }
 
 /// bd8 LOWBD (`u8`) counterpart of [`cdef_frame`]. The recon planes are `u8`
@@ -849,8 +849,10 @@ fn cdef_frame_generic<P: CdefPixel>(
     v: &mut [P],
     uv_stride: usize,
     p: &CdefFrameParams,
-    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<(), enough::StopReason> {
+    use how_far::prelude::*;
+    pulse.check()?;
     let nvfb = (p.mi_rows + MI_SIZE_64X64 - 1) / MI_SIZE_64X64;
     let nhfb = (p.mi_cols + MI_SIZE_64X64 - 1) / MI_SIZE_64X64;
     let luma_stride = align16(p.mi_cols << MI_SIZE_LOG2);
@@ -935,13 +937,6 @@ fn cdef_frame_generic<P: CdefPixel>(
     };
 
     for fbr in 0..nvfb {
-        // Cooperative cancellation: one poll per 64-pixel filter-block ROW,
-        // the coarsest unit of this walk that carries no cross-iteration
-        // state a caller could observe. Placed here (not inside `fb_col`) so
-        // the cost is `nvfb` predictable branches per frame, not `nvfb*nhfb`.
-        if let Some(s) = stop {
-            s.check()?;
-        }
         // av1_cdef_fb_row: cdef_left starts TRUE each row (the fbc==0 colbuf
         // restore it triggers is then fully overwritten by the LEFT edge fill).
         let mut cdef_left = [true; 3];
@@ -974,6 +969,7 @@ fn cdef_frame_generic<P: CdefPixel>(
                 luma_stride,
             );
         }
+        pulse.step(1)?;
     }
     Ok(())
 }

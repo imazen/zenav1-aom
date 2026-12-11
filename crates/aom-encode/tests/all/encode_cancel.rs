@@ -274,3 +274,306 @@ fn deadline_token_times_out_the_encode() {
         .expect("a far-future deadline cannot cancel");
     assert_eq!(timed, baseline);
 }
+
+struct PhaseRecord {
+    name: String,
+    weight: u64,
+    total: how_far::Total,
+    advanced: AtomicUsize,
+    outcome: std::sync::Mutex<Option<how_far::Outcome>>,
+}
+
+struct RecordingPulse {
+    remaining_polls: Option<AtomicUsize>,
+    stop_reason: StopReason,
+    phases: std::sync::Mutex<Vec<std::sync::Arc<PhaseRecord>>>,
+    issues: std::sync::Mutex<Vec<how_far::PlanError>>,
+}
+
+impl RecordingPulse {
+    fn unlimited() -> Self {
+        Self {
+            remaining_polls: None,
+            stop_reason: StopReason::Cancelled,
+            phases: std::sync::Mutex::new(Vec::new()),
+            issues: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn stop_after(polls: usize, reason: StopReason) -> Self {
+        Self {
+            remaining_polls: Some(AtomicUsize::new(polls)),
+            stop_reason: reason,
+            phases: std::sync::Mutex::new(Vec::new()),
+            issues: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn snapshot(&self) -> Vec<(String, u64, how_far::Total, usize, Option<how_far::Outcome>)> {
+        self.phases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|p| {
+                (
+                    p.name.clone(),
+                    p.weight,
+                    p.total,
+                    p.advanced.load(Ordering::Relaxed),
+                    *p.outcome
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                )
+            })
+            .collect()
+    }
+
+    fn issues(&self) -> Vec<how_far::PlanError> {
+        self.issues
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+struct RecordingChild<'a> {
+    root: &'a RecordingPulse,
+    record: std::sync::Arc<PhaseRecord>,
+}
+
+impl Stop for RecordingPulse {
+    fn check(&self) -> Result<(), StopReason> {
+        if let Some(rem) = &self.remaining_polls
+            && rem.fetch_sub(1, Ordering::Relaxed) == 0
+        {
+            return Err(self.stop_reason);
+        }
+        Ok(())
+    }
+    fn may_stop(&self) -> bool {
+        self.remaining_polls.is_some()
+    }
+}
+
+impl how_far::Report for RecordingPulse {
+    fn advance(&self, _completed: u64) {}
+    fn may_report(&self) -> bool {
+        true
+    }
+}
+
+impl how_far::Pulse for RecordingPulse {
+    fn record_issue(&self, error: how_far::PlanError) {
+        self.issues
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(error);
+    }
+
+    fn split(
+        &self,
+        _execution: how_far::Execution,
+        parts: &[how_far::PhaseSpec<'_>],
+    ) -> Result<Vec<how_far::Child<'_>>, how_far::PlanError> {
+        how_far::PhaseSpec::validate_split(parts)?;
+        let mut phases = self
+            .phases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut children = Vec::with_capacity(parts.len());
+        for part in parts {
+            let record = std::sync::Arc::new(PhaseRecord {
+                name: part.name.to_string(),
+                weight: part.weight,
+                total: part.total,
+                advanced: AtomicUsize::new(0),
+                outcome: std::sync::Mutex::new(None),
+            });
+            phases.push(std::sync::Arc::clone(&record));
+            children.push(how_far::Child::new(RecordingChild { root: self, record }));
+        }
+        Ok(children)
+    }
+}
+
+impl Stop for RecordingChild<'_> {
+    fn check(&self) -> Result<(), StopReason> {
+        self.root.check()
+    }
+    fn may_stop(&self) -> bool {
+        self.root.may_stop()
+    }
+}
+
+impl how_far::Report for RecordingChild<'_> {
+    fn advance(&self, completed: u64) {
+        self.record
+            .advanced
+            .fetch_add(completed as usize, Ordering::Relaxed);
+    }
+    fn may_report(&self) -> bool {
+        true
+    }
+}
+
+impl how_far::Pulse for RecordingChild<'_> {
+    fn record_issue(&self, error: how_far::PlanError) {
+        self.root.record_issue(error);
+    }
+
+    fn split(
+        &self,
+        execution: how_far::Execution,
+        parts: &[how_far::PhaseSpec<'_>],
+    ) -> Result<Vec<how_far::Child<'_>>, how_far::PlanError> {
+        self.root.split(execution, parts)
+    }
+}
+
+impl how_far::ChildPulse for RecordingChild<'_> {
+    fn finish(self: Box<Self>, outcome: how_far::Outcome) -> Result<(), how_far::PlanError> {
+        *self
+            .record
+            .outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outcome);
+        Ok(())
+    }
+}
+
+#[test]
+fn pulse_reports_weighted_phases_for_encode_and_decode_and_is_byte_inert() {
+    let cfg = cell();
+    let (y, u, v) = planes(&cfg);
+    let p = || KeyFramePlanes::new(&y, &u, &v);
+
+    let baseline = encode_key_frame(p(), &cfg).expect("baseline encode");
+    let enc_pulse = RecordingPulse::unlimited();
+    let with_pulse = encode_key_frame_with(p(), &cfg, &EncodeConfig::new().with_pulse(&enc_pulse))
+        .expect("unlimited pulse cannot cancel");
+
+    assert_eq!(with_pulse, baseline, "Pulse must be byte-inert");
+    assert!(
+        enc_pulse.issues().is_empty(),
+        "unexpected encode pulse protocol issues: {:?}",
+        enc_pulse.issues()
+    );
+    let enc_phases = enc_pulse.snapshot();
+    let names: Vec<&str> = enc_phases.iter().map(|(n, ..)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["tile_search", "loop_filter", "cdef", "restoration", "pack"]
+    );
+    // 384x256 @ SB64 = 6x4 = 24 superblocks.
+    assert_eq!(enc_phases[0].2, how_far::Total::Exact(24));
+    assert_eq!(enc_phases[0].3, 24, "tile_search must advance all 24 SBs");
+    assert_eq!(enc_phases[4].2, how_far::Total::Exact(24));
+    assert_eq!(enc_phases[4].3, 24, "pack must advance all 24 SBs");
+    for (name, _, _, _, outcome) in &enc_phases {
+        assert_eq!(
+            *outcome,
+            Some(how_far::Outcome::Succeeded),
+            "encode phase {name} must complete cleanly"
+        );
+    }
+
+    // Round-trip decode with Pulse on DecodeConfig.
+    let dec_pulse = RecordingPulse::unlimited();
+    let decoded = aom_decode::frame::decode_frame_obus_with(
+        &with_pulse,
+        &aom_decode::DecodeConfig::new().with_pulse(&dec_pulse),
+    )
+    .expect("decode with unlimited pulse");
+    assert_eq!((decoded.width, decoded.height), (384, 256));
+    assert!(
+        dec_pulse.issues().is_empty(),
+        "unexpected decode pulse protocol issues: {:?}",
+        dec_pulse.issues()
+    );
+    let dec_phases = dec_pulse.snapshot();
+    let dec_names: Vec<&str> = dec_phases.iter().map(|(n, ..)| n.as_str()).collect();
+    assert_eq!(dec_names, vec!["tile_decode", "post_filters", "output"]);
+    assert!(
+        dec_phases[0].3 >= 4,
+        "tile_decode must advance per SB row (got {})",
+        dec_phases[0].3
+    );
+    for (name, _, _, _, outcome) in &dec_phases {
+        assert_eq!(
+            *outcome,
+            Some(how_far::Outcome::Succeeded),
+            "decode phase {name} must complete cleanly"
+        );
+    }
+
+    // Decode cancellation via Pulse.
+    let dec_cancel = RecordingPulse::stop_after(2, StopReason::TimedOut);
+    let dec_err = aom_decode::frame::decode_frame_obus_with(
+        &with_pulse,
+        &aom_decode::DecodeConfig::new().with_pulse(&dec_cancel),
+    )
+    .expect_err("stopping pulse must cancel decode");
+    assert!(
+        matches!(
+            dec_err,
+            aom_decode::DecodeError::Cancelled(StopReason::TimedOut)
+        ),
+        "expected Cancelled(TimedOut), got {dec_err:?}"
+    );
+    assert!(dec_cancel.issues().is_empty());
+    assert!(
+        dec_cancel
+            .snapshot()
+            .iter()
+            .any(|(_, _, _, _, o)| *o == Some(how_far::Outcome::Cancelled)),
+        "cancelled decode must mark active phase Cancelled"
+    );
+}
+
+#[test]
+fn pulse_latch_preserves_timed_out_and_combines_with_stop() {
+    let cfg = cell();
+    let (y, u, v) = planes(&cfg);
+    let p = || KeyFramePlanes::new(&y, &u, &v);
+
+    // Fire-once TimedOut token: fires TimedOut on poll 2, then returns Ok(()) on
+    // subsequent polls. LatchedStop must preserve TimedOut (never downgrade to Cancelled).
+    struct FireOnceTimedOut(AtomicUsize);
+    impl Stop for FireOnceTimedOut {
+        fn check(&self) -> Result<(), StopReason> {
+            if self.0.fetch_sub(1, Ordering::Relaxed) == 0 {
+                Err(StopReason::TimedOut)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let fire_once = FireOnceTimedOut(AtomicUsize::new(2));
+    let enc_pulse = RecordingPulse::unlimited();
+    let err = encode_key_frame_with(
+        p(),
+        &cfg,
+        &EncodeConfig::new()
+            .with_pulse(&enc_pulse)
+            .with_stop(&fire_once),
+    )
+    .expect_err("combined pulse + fire-once TimedOut must cancel");
+    assert_eq!(
+        err,
+        KeyFrameError::Cancelled(StopReason::TimedOut),
+        "LatchedStop must preserve StopReason::TimedOut across subsequent polls"
+    );
+    assert!(
+        enc_pulse.issues().is_empty(),
+        "cancelled encode must have 0 pulse protocol issues: {:?}",
+        enc_pulse.issues()
+    );
+    assert!(
+        enc_pulse
+            .snapshot()
+            .iter()
+            .any(|(_, _, _, _, o)| *o == Some(how_far::Outcome::Cancelled)),
+        "cancelled encode must mark active phase Cancelled"
+    );
+}

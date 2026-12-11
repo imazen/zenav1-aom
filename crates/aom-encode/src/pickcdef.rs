@@ -1005,7 +1005,7 @@ pub fn av1_cdef_search_adaptive_stop(
     f: &CdefSearchFrame,
     pick_method: i32,
     adaptive: Option<CdefAdaptive>,
-    stop: Option<&dyn enough::Stop>,
+    stop: Option<&dyn how_far::Pulse>,
 ) -> Result<CdefSearchResult, enough::StopReason> {
     av1_cdef_search_with_decode_adaptation_stop(f, pick_method, adaptive, None, stop)
 }
@@ -1033,7 +1033,7 @@ pub(crate) fn av1_cdef_search_with_decode_adaptation_stop(
     pick_method: i32,
     adaptive: Option<CdefAdaptive>,
     decode_pyramid_level: Option<u8>,
-    stop: Option<&dyn enough::Stop>,
+    stop: Option<&dyn how_far::Pulse>,
 ) -> Result<CdefSearchResult, enough::StopReason> {
     let num_planes = f.num_planes();
     let damping = 3 + (f.base_qindex >> 6);

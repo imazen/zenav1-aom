@@ -7,6 +7,7 @@
 //! hardcoded [`DEFAULT_MAX_DECODE_PIXELS`] pixel ceiling and no width/height cap.
 
 use enough::Stop;
+use how_far::Pulse;
 
 use crate::{DecodeError, LimitKind};
 
@@ -174,6 +175,12 @@ pub struct DecodeConfig<'a> {
     /// max there, because deblock (26.9 ms) and CDEF (87.9 ms) each ran as one
     /// un-interruptible call after the last tile poll.
     pub stop: Option<&'a dyn Stop>,
+    /// Optional cooperative cancellation + progress pulse ([`how_far::Pulse`]),
+    /// a strict superset of [`enough::Stop`]. Attach one with
+    /// [`DecodeConfig::with_pulse`]. When both `pulse` and `stop` are set,
+    /// both stop policies are checked (via [`how_far::WithStop`]) and progress
+    /// reports flow to `pulse`.
+    pub pulse: Option<&'a dyn Pulse>,
     /// How frame-sized buffers are allocated ([`AllocMode`]). Default
     /// [`AllocMode::Fallible`]: a pre-flight reservation gates the decode and
     /// returns [`DecodeError::AllocFailed`] rather than aborting on OOM.
@@ -198,6 +205,36 @@ impl<'a> DecodeConfig<'a> {
     pub fn with_stop(mut self, stop: &'a dyn Stop) -> Self {
         self.stop = Some(stop);
         self
+    }
+
+    /// Attach a cooperative [`how_far::Pulse`] for both cancellation and
+    /// weighted progress reporting (a strict superset of [`Self::with_stop`]).
+    pub fn with_pulse(mut self, pulse: &'a dyn Pulse) -> Self {
+        self.pulse = Some(pulse);
+        self
+    }
+
+    /// Resolve the configured `pulse` and/or `stop` into a single borrowed
+    /// `Option<&dyn Pulse>` without heap allocation, passing `None` when
+    /// neither can stop or report.
+    pub(crate) fn with_resolved_pulse<R>(&self, f: impl FnOnce(Option<&dyn Pulse>) -> R) -> R {
+        use how_far::prelude::*;
+        match (self.pulse, self.stop) {
+            (Some(pulse), Some(stop)) => {
+                let combined = how_far::WithStop::borrowed(pulse, stop);
+                f(Some(&combined))
+            }
+            (Some(pulse), None) => f(pulse.live()),
+            (None, Some(stop)) => {
+                if stop.may_stop() {
+                    let wrapped = how_far::StopOnly::borrowed(stop);
+                    f(Some(&wrapped))
+                } else {
+                    f(None)
+                }
+            }
+            (None, None) => f(None),
+        }
     }
 
     /// Set the allocation mode (builder style).
@@ -249,6 +286,14 @@ impl core::fmt::Debug for DecodeConfig<'_> {
                     "<none>"
                 },
             )
+            .field(
+                "pulse",
+                &if self.pulse.is_some() {
+                    "<set>"
+                } else {
+                    "<none>"
+                },
+            )
             .field("alloc", &self.alloc)
             .finish()
     }
@@ -256,14 +301,12 @@ impl core::fmt::Debug for DecodeConfig<'_> {
 
 impl DecodeConfig<'_> {
     #[cfg(test)]
-    /// Poll the stop token, if one is set. Returns [`DecodeError::Cancelled`]
-    /// carrying the [`enough::StopReason`] when the token requests a stop, else
-    /// `Ok(())` (no token, or "continue").
+    /// Poll the configured pulse/stop token, if set. Returns
+    /// [`DecodeError::Cancelled`] carrying the [`enough::StopReason`] when
+    /// requested to stop, else `Ok(())`.
     pub(crate) fn check_stop(&self) -> Result<(), DecodeError> {
-        if let Some(s) = self.stop {
-            s.check()?;
-        }
-        Ok(())
+        use how_far::prelude::*;
+        self.with_resolved_pulse(|p| Ok(p.check()?))
     }
 }
 
@@ -401,5 +444,48 @@ mod tests {
             Err(DecodeError::Cancelled(StopReason::Cancelled)) => {}
             other => panic!("expected Cancelled(Cancelled), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn pulse_plumbing_and_combined_stop_policy() {
+        use enough::{StopReason, Unstoppable};
+        use how_far::{NoPulse, StopOnly};
+
+        struct AlwaysTimedOut;
+        impl Stop for AlwaysTimedOut {
+            fn check(&self) -> Result<(), StopReason> {
+                Err(StopReason::TimedOut)
+            }
+        }
+
+        // NoPulse and Unstoppable resolve to None (zero overhead).
+        assert!(
+            DecodeConfig::new()
+                .with_pulse(&NoPulse)
+                .with_resolved_pulse(|p| p.is_none())
+        );
+        assert!(
+            DecodeConfig::new()
+                .with_stop(&Unstoppable)
+                .with_resolved_pulse(|p| p.is_none())
+        );
+
+        // Pulse-only stop propagates exact StopReason.
+        let timed_out_pulse = StopOnly::borrowed(&AlwaysTimedOut);
+        assert!(matches!(
+            DecodeConfig::new()
+                .with_pulse(&timed_out_pulse)
+                .check_stop(),
+            Err(DecodeError::Cancelled(StopReason::TimedOut))
+        ));
+
+        // Combined with_pulse + with_stop checks both policies.
+        assert!(matches!(
+            DecodeConfig::new()
+                .with_pulse(&NoPulse)
+                .with_stop(&AlwaysTimedOut)
+                .check_stop(),
+            Err(DecodeError::Cancelled(StopReason::TimedOut))
+        ));
     }
 }

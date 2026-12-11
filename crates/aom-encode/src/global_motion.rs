@@ -441,7 +441,7 @@ fn warp_error_at_depth(
     p_height: usize,
     best_error: i64,
     bit_depth: u8,
-    stop: Option<&dyn enough::Stop>,
+    stop: Option<&dyn how_far::Pulse>,
 ) -> Result<i64, enough::StopReason> {
     let error_bsize_w = p_width.min(WARP_ERROR_BLOCK);
     let error_bsize_h = p_height.min(WARP_ERROR_BLOCK);
@@ -631,7 +631,7 @@ fn refine_params_at_depth(
     ref_frame_error: i64,
     gm_erroradv_tr: f64,
     bit_depth: u8,
-    stop: Option<&dyn enough::Stop>,
+    stop: Option<&dyn how_far::Pulse>,
 ) -> Result<i64, enough::StopReason> {
     let border = ERRORADV_BORDER;
     let n_params = MAX_TRANS_MODEL_PARAMS[wmtype as usize];
@@ -739,7 +739,7 @@ impl<'a> GlobalMotionSearch<'a> {
         bit_depth: u8,
         speed: i32,
         threshold_index: i32,
-        stop: Option<&dyn enough::Stop>,
+        stop: Option<&dyn how_far::Pulse>,
     ) -> Result<Self, enough::StopReason> {
         let source_pyramid = disflow::FlowPyramid::new(source, dims.0, dims, bit_depth, stop)?;
         let features = source_pyramid.features(stop)?;
@@ -763,7 +763,7 @@ impl<'a> GlobalMotionSearch<'a> {
         reference: &crate::inter_frame::RefFrame,
         previous: &aom_dsp::entropy::header::WarpedMotionParams,
         allow_hp: bool,
-        stop: Option<&dyn enough::Stop>,
+        stop: Option<&dyn how_far::Pulse>,
     ) -> Result<WarpedMotionParams, enough::StopReason> {
         use aom_dsp::entropy::{header::write_global_motion_params, wb::WriteBitBuffer};
 

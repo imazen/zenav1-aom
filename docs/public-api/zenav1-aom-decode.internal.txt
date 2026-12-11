@@ -38,7 +38,7 @@ pub fn aom_decode::DecodedBlockKf::assert_fields_are_eq(&self)
 pub fn aom_decode::LimitKind::assert_fields_are_eq(&self)
 pub fn aom_decode::TileBoundsKf::assert_fields_are_eq(&self)
 pub fn aom_decode::film_grain::add_film_grain(&aom_dsp::entropy::header::FilmGrainParams, i32, bool, i32, i32, bool, usize, usize, &[u16], &[u16], &[u16]) -> (alloc::vec::Vec<u16>, alloc::vec::Vec<u16>, alloc::vec::Vec<u16>)
-pub fn aom_decode::film_grain::add_film_grain_stop(&aom_dsp::entropy::header::FilmGrainParams, i32, bool, i32, i32, bool, usize, usize, &[u16], &[u16], &[u16], core::option::Option<&dyn enough::Stop>) -> core::result::Result<(alloc::vec::Vec<u16>, alloc::vec::Vec<u16>, alloc::vec::Vec<u16>), enough::reason::StopReason>
+pub fn aom_decode::film_grain::add_film_grain_stop(&aom_dsp::entropy::header::FilmGrainParams, i32, bool, i32, i32, bool, usize, usize, &[u16], &[u16], &[u16], core::option::Option<&dyn how_far::pulse::Pulse>) -> core::result::Result<(alloc::vec::Vec<u16>, alloc::vec::Vec<u16>, alloc::vec::Vec<u16>), enough::reason::StopReason>
 pub fn aom_decode::frame::apply_cdef(&mut aom_decode::KfTileDecode, &aom_decode::KfTileConfig, &aom_dsp::entropy::header::FrameHeaderObu)
 pub fn aom_decode::frame::apply_deblock(&mut aom_decode::KfTileDecode, &aom_decode::KfTileConfig, &aom_dsp::entropy::header::FrameHeaderObu)
 pub fn aom_decode::frame::apply_restoration(&mut aom_decode::KfTileDecode, &aom_decode::KfTileConfig, core::option::Option<&(alloc::vec::Vec<u16>, alloc::vec::Vec<u16>, alloc::vec::Vec<u16>)>, bool)

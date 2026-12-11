@@ -580,8 +580,10 @@ fn add_film_grain_run(
     ss_y: i32,
     ss_x: i32,
     mc_identity: bool,
-    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<(), enough::StopReason> {
+    use how_far::prelude::*;
+    pulse.check()?;
     let mut scaling_lut = ScalingLut {
         y: [0; 256],
         cb: [0; 256],
@@ -692,9 +694,7 @@ fn add_film_grain_run(
         // The RNG is re-seeded from `y` at the top of every iteration
         // (`init_random_generator` below), so the walk carries no state across
         // rows that a poll could disturb.
-        if let Some(s) = stop {
-            s.check()?;
-        }
+        pulse.check()?;
         init_random_generator(&mut rng, y * 2, p.random_seed as u16);
 
         let mut x = 0i32;
@@ -1148,8 +1148,9 @@ pub fn add_film_grain_stop(
     src_y: &[u16],
     src_u: &[u16],
     src_v: &[u16],
-    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<(Vec<u16>, Vec<u16>, Vec<u16>), enough::StopReason> {
+    use how_far::prelude::*;
     // av1_add_film_grain rounds the working dims up to even.
     let width = if d_w % 2 == 1 { d_w + 1 } else { d_w };
     let height = if d_h % 2 == 1 { d_h + 1 } else { d_h };
@@ -1210,12 +1211,10 @@ pub fn add_film_grain_stop(
         css_y,
         css_x,
         mc_identity,
-        stop,
+        pulse,
     )?;
 
-    if let Some(s) = stop {
-        s.check()?;
-    }
+    pulse.check()?;
     // Crop back to the coded dims. Polled per 64-row strip for the same reason
     // the reconstruction crop is (`frame::CROP_ROWS_PER_POLL`): these two copies
     // run AFTER the grain walk's last poll, so without a poll of their own they
@@ -1225,10 +1224,8 @@ pub fn add_film_grain_stop(
     const ROWS_PER_POLL: usize = 64;
     let mut out_y = vec![0u16; d_w * d_h];
     for r in 0..d_h {
-        if r % ROWS_PER_POLL == 0
-            && let Some(s) = stop
-        {
-            s.check()?;
+        if r % ROWS_PER_POLL == 0 {
+            pulse.check()?;
         }
         for c in 0..d_w {
             out_y[r * d_w + c] = luma[r * luma_stride + c];
@@ -1240,10 +1237,8 @@ pub fn add_film_grain_stop(
         out_u = vec![0u16; src_cw * src_ch];
         out_v = vec![0u16; src_cw * src_ch];
         for r in 0..src_ch {
-            if r % ROWS_PER_POLL == 0
-                && let Some(s) = stop
-            {
-                s.check()?;
+            if r % ROWS_PER_POLL == 0 {
+                pulse.check()?;
             }
             for c in 0..src_cw {
                 out_u[r * src_cw + c] = cb[r * chroma_stride + c];

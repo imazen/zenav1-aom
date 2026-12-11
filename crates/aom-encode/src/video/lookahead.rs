@@ -220,10 +220,7 @@ impl LookaheadGoodEncoder {
         opts.check_alloc_budget(self.estimate().peak_memory_bytes)
             .map_err(|error| at!(error))?;
         validate_planes(planes, cfg).map_err(|error| at!(error))?;
-        if let Some(stop) = opts.stop {
-            stop.check()
-                .map_err(|reason| at!(KeyFrameError::Cancelled(reason)))?;
-        }
+        opts.check_stop().map_err(|error| at!(error))?;
         let (cw, ch) = if cfg.monochrome {
             (0, 0)
         } else {
@@ -304,13 +301,15 @@ impl LookaheadGoodEncoder {
             && let Some(next) = next
         {
             Some(
-                filter_keyframe(
-                    pending,
-                    &[next],
-                    &self.encoder.cfg,
-                    base_qindex_lowdelay_p_from_cq(self.encoder.cfg.cq_level),
-                    opts.stop,
-                )
+                opts.with_resolved_pulse(|pulse| {
+                    filter_keyframe(
+                        pending,
+                        &[next],
+                        &self.encoder.cfg,
+                        base_qindex_lowdelay_p_from_cq(self.encoder.cfg.cq_level),
+                        pulse,
+                    )
+                })
                 .map_err(|reason| at!(KeyFrameError::Cancelled(reason)))?,
             )
         } else {
@@ -350,13 +349,15 @@ impl LookaheadGoodEncoder {
                     source,
                 ));
             }
-            Some(Self::analyze_group(
-                &self.encoder,
-                &sources,
-                self.previous_group_reference.as_ref(),
-                None,
-                opts.stop,
-            )?)
+            Some(opts.with_resolved_pulse(|pulse| {
+                Self::analyze_group(
+                    &self.encoder,
+                    &sources,
+                    self.previous_group_reference.as_ref(),
+                    None,
+                    pulse,
+                )
+            })?)
         } else {
             None
         };
@@ -386,7 +387,7 @@ impl LookaheadGoodEncoder {
         sources: &[(FramePlan, &RefFrame)],
         previous_group_reference: Option<&(RefFrame, RefFrame)>,
         first_pass: Option<(i32, bool)>,
-        stop: Option<&dyn enough::Stop>,
+        stop: Option<&dyn how_far::Pulse>,
     ) -> Result<TplGroup, At<KeyFrameError>> {
         let mut tpl = TplParams::default();
         tpl.set_tpl_stats_block_size();

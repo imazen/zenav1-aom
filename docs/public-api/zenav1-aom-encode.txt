@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenav1-aom-encode.txt 334 lines (supported surface) | zenav1-aom-encode.features.txt 11 added (features: avx512,census,rayon,trace-env,zenpixels) | zenav1-aom-encode.internal.txt 5159 lines (352 hidden + 8132 excluded-feature)
+# files: zenav1-aom-encode.txt 336 lines (supported surface) | zenav1-aom-encode.features.txt 11 added (features: avx512,census,rayon,trace-env,zenpixels) | zenav1-aom-encode.internal.txt 5168 lines (352 hidden + 8137 excluded-feature)
 # arch-unique surface: (none — portable on every target)
 
 ## summary
@@ -15,19 +15,19 @@
 #   pub types (struct/enum/trait/alias)        31
 #   pub consts/statics                         12
 #   free functions                             23
-#   inherent methods                           63
-#   struct fields                             143
+#   inherent methods                           64
+#   struct fields                             144
 #   enum variants                              26
 #   re-exports                                  1
-#   trait roster entries (type × trait)       134
+#   trait roster entries (type × trait)       136
 #   auto-trait-complete types                  30
 #   auto-trait exceptions                       1
 #
 # per-module pub lines:
 #   (root)                            8
-#   aom_encode                      294
+#   aom_encode                      296
 
-## items (302 lines)
+## items (304 lines)
 
 pub mod aom_encode
 pub use aom_encode::reconstruct_txb
@@ -115,10 +115,12 @@ pub fn aom_encode::key_frame::Deadline::at(std::time::Instant) -> Self
 #[non_exhaustive] pub struct aom_encode::key_frame::EncodeConfig<'a>
 pub aom_encode::key_frame::EncodeConfig::alloc: aom_encode::key_frame::AllocMode
 pub aom_encode::key_frame::EncodeConfig::limits: aom_encode::key_frame::EncodeLimits
+pub aom_encode::key_frame::EncodeConfig::pulse: core::option::Option<&'a dyn how_far::pulse::Pulse>
 pub aom_encode::key_frame::EncodeConfig::stop: core::option::Option<&'a dyn enough::Stop>
 pub fn aom_encode::key_frame::EncodeConfig<'a>::new() -> Self
 pub fn aom_encode::key_frame::EncodeConfig<'a>::with_alloc(self, aom_encode::key_frame::AllocMode) -> Self
 pub fn aom_encode::key_frame::EncodeConfig<'a>::with_limits(self, aom_encode::key_frame::EncodeLimits) -> Self
+pub fn aom_encode::key_frame::EncodeConfig<'a>::with_pulse(self, &'a dyn how_far::pulse::Pulse) -> Self
 pub fn aom_encode::key_frame::EncodeConfig<'a>::with_stop(self, &'a dyn enough::Stop) -> Self
 #[non_exhaustive] pub struct aom_encode::key_frame::EncodeEstimate
 pub aom_encode::key_frame::EncodeEstimate::peak_memory_bytes: u64
@@ -357,7 +359,7 @@ aom_encode::key_frame::EncodeConfig<'a>: Clone, Copy, Default
 aom_encode::key_frame::EncodeEstimate: Clone, Copy, Debug, Eq, PartialEq
 aom_encode::key_frame::EncodeLimits: Clone, Copy, Debug, Default, Eq, PartialEq
 aom_encode::key_frame::KeyFrameConfig: Clone, Copy, Debug
-aom_encode::key_frame::KeyFrameError: Clone, Debug, Display, Eq, Error, PartialEq
+aom_encode::key_frame::KeyFrameError: Clone, Debug, Display, Eq, Error, From<enough::reason::StopReason>, PartialEq, enough::reason::AsStopReason
 aom_encode::key_frame::KeyFrameMode: Clone, Copy, Debug, Default, Eq, PartialEq
 aom_encode::key_frame::KeyFramePlanes<'a>: Clone, Copy, Debug
 aom_encode::key_frame::QualityTools: Clone, Copy, Debug, Default, Eq, PartialEq

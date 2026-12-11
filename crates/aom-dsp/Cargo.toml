@@ -35,11 +35,12 @@ name = "aom_dsp"
 # dispatch module's AOM_FORCE_SCALAR process-wide pin reaches every kernel.
 archmage = "0.9.33"
 magetypes = "0.9.33"
-# Cooperative cancellation (`no_std`, zero-dependency). Only the `*_stop`
-# frame-walk entries touch it; the historical entries delegate with `None` and
-# are byte-identical. Same version aom-decode depends on, so the `dyn Stop`
-# vtable is shared across the crate boundary.
+# Cooperative cancellation and progress (`no_std`, zero transitive deps beyond
+# `enough`). `how_far::Pulse` is a superset of `enough::Stop`; only the `*_stop`
+# frame-walk entries touch it, while historical entries delegate with `None` and
+# are byte-identical.
 enough = "0.4.5"
+how-far = "0.1.0"
 # Optional: run the crate's multi-worker spans on the host's shared rayon
 # pool instead of dedicated `std::thread`s (see `src/par.rs`).
 rayon = { version = "1.11", optional = true }

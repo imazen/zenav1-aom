@@ -145,7 +145,7 @@ impl RefFrame {
         (width, height): (usize, usize),
         (ss_x, ss_y): (usize, usize),
         bd: u8,
-        stop: Option<&dyn enough::Stop>,
+        stop: Option<&dyn how_far::Pulse>,
     ) -> Result<Self, enough::StopReason> {
         use aom_dsp::entropy::lr::{LrFrameConfig, RESTORE_NONE};
         use aom_dsp::restore::frame::{LrPlaneInput, loop_restoration_filter_frame_stop};
@@ -506,7 +506,7 @@ pub fn pack_lowdelay_p(
     do_border_pad: bool,
     low_complexity_decode: Option<&crate::low_complexity_decode::FrameOverrides>,
     keep_reference: bool,
-    stop: Option<&dyn enough::Stop>,
+    stop: Option<&dyn how_far::Pulse>,
 ) -> Result<(Vec<u8>, Option<RefFrame>), enough::StopReason> {
     let mut references = [None; 7];
     references[0] = Some(reference);
@@ -623,7 +623,7 @@ pub(crate) struct InterFrameInput<'a> {
     pub(crate) previous_lf: &'a LoopfilterHeader,
     pub(crate) low_complexity_decode: Option<&'a crate::low_complexity_decode::FrameOverrides>,
     pub(crate) keep_reference: bool,
-    pub(crate) stop: Option<&'a dyn enough::Stop>,
+    pub(crate) stop: Option<&'a dyn how_far::Pulse>,
     pub(crate) primary: Option<&'a PFrameContext>,
     pub(crate) lf_context: Option<crate::lf_search::InterFilterContext>,
     pub(crate) update_type: crate::rd::FrameUpdateType,

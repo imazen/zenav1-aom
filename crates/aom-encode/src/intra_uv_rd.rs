@@ -1934,7 +1934,7 @@ pub fn rd_pick_intra_sbuv_mode(
     pol: &TxTypeSearchPolicy,
     lp: &UvLoopPolicy,
     palette: Option<&crate::palette_search::UvPaletteArgs>,
-    stop: Option<&dyn enough::Stop>,
+    stop: Option<&dyn how_far::Pulse>,
 ) -> (UvModeResult, Vec<UvModeVisit>) {
     // init_sbuv_mode: uv_mode = UV_DC_PRED, palette_size[1] = 0.
     let mut best = UvModeResult {

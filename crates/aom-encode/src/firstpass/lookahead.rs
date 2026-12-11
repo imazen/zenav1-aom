@@ -71,7 +71,7 @@ impl LookaheadFirstPass {
         source: &RefFrame,
         cfg: &KeyFrameConfig,
         duration: i64,
-        stop: Option<&dyn enough::Stop>,
+        stop: Option<&dyn how_far::Pulse>,
     ) -> Result<FirstpassStats, enough::StopReason> {
         let (width, height) = (source.width, source.height);
         let (mi_cols, mi_rows) = (width.div_ceil(8) * 2, height.div_ceil(8) * 2);

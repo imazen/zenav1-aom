@@ -89,16 +89,16 @@ pub fn loop_restoration_filter_frame_stop(
     ss_y: usize,
     bit_depth: i32,
     optimized_lr: bool,
-    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<(), enough::StopReason> {
+    use how_far::prelude::*;
+    pulse.check()?;
     for (plane, p) in planes.iter_mut().enumerate() {
         if lr.frame_restoration_type[plane] == RESTORE_NONE {
             continue;
         }
-        if let Some(s) = stop {
-            s.check()?;
-        }
-        filter_plane(p, lr, plane, ss_x, ss_y, bit_depth, optimized_lr, stop)?;
+        pulse.check()?;
+        filter_plane(p, lr, plane, ss_x, ss_y, bit_depth, optimized_lr, pulse)?;
     }
     Ok(())
 }
@@ -293,8 +293,9 @@ fn filter_plane(
     ss_y: usize,
     bit_depth: i32,
     optimized_lr: bool,
-    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<(), enough::StopReason> {
+    use how_far::prelude::*;
     let (pw, ph) = lr.plane_size(plane, ss_x, ss_y);
     let (pw, ph) = (pw as usize, ph as usize);
     let (sx, sy) = if plane > 0 { (ss_x, ss_y) } else { (0, 0) };
@@ -336,12 +337,8 @@ fn filter_plane(
     let voffset = RESTORATION_UNIT_OFFSET >> sy;
     let mut y0 = 0i32;
     let mut row_number = 0i32;
+    pulse.check()?;
     while y0 < ph as i32 {
-        // Cooperative cancellation: one poll per restoration-unit row (the
-        // `av1_foreach_rest_unit_in_row` granularity). Cannot alter a pixel.
-        if let Some(s) = stop {
-            s.check()?;
-        }
         let remaining_h = ph as i32 - y0;
         let h = if remaining_h < ext_size {
             remaining_h
@@ -388,6 +385,7 @@ fn filter_plane(
         }
         y0 += h;
         row_number += 1;
+        pulse.step(1)?;
     }
 
     // loop_restoration_copy_planes: the filtered crop back to the caller.

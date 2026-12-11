@@ -486,7 +486,7 @@ fn search_filter_level<P: LfTrialPixel>(
     scratch: &mut Vec<P>,
     start: LfSearchStart,
     par: bool,
-    stop: Option<&dyn enough::Stop>,
+    stop: Option<&dyn how_far::Pulse>,
 ) -> Result<(i32, i64), enough::StopReason> {
     const MIN_FILTER_LEVEL: i32 = 0;
     let max_filter_level = MAX_LOOP_FILTER; // one-pass envelope: always 63 (module docs)
@@ -632,7 +632,7 @@ pub fn pick_filter_level_stop<P: LfTrialPixel>(
     allintra: bool,
     sharpness_cfg: i32,
     non_dual: bool,
-    stop: Option<&dyn enough::Stop>,
+    stop: Option<&dyn how_far::Pulse>,
 ) -> Result<LoopFilterLevels, enough::StopReason> {
     let sharpness = if allintra { sharpness_cfg } else { 0 };
     pick_filter_level_serial(f, sharpness, non_dual, LfSearchStart::default(), stop)
@@ -677,7 +677,7 @@ pub(crate) fn pick_inter_filter_level<P: LfTrialPixel>(
     f: &LfSearchFrame<P>,
     previous: &LoopfilterHeader,
     coarse: bool,
-    stop: Option<&dyn enough::Stop>,
+    stop: Option<&dyn how_far::Pulse>,
 ) -> Result<(LoopfilterHeader, [i64; 3]), enough::StopReason> {
     let start = LfSearchStart {
         previous: [
@@ -711,7 +711,7 @@ fn pick_filter_level_serial<P: LfTrialPixel>(
     sharpness: i32,
     non_dual: bool,
     start: LfSearchStart,
-    stop: Option<&dyn enough::Stop>,
+    stop: Option<&dyn how_far::Pulse>,
 ) -> Result<(LoopFilterLevels, [i64; 3]), enough::StopReason> {
     // Y: combined search first (both directions equal), then -- for the DUAL
     // methods (`LPF_PICK_FROM_FULL_IMAGE`, the speed 0..=3 allintra default) --
@@ -787,7 +787,7 @@ pub fn pick_filter_level_mt_stop<P: LfTrialPixel>(
     sharpness_cfg: i32,
     non_dual: bool,
     workers: usize,
-    stop: Option<&dyn enough::Stop>,
+    stop: Option<&dyn how_far::Pulse>,
 ) -> Result<LoopFilterLevels, enough::StopReason> {
     if workers <= 1 || f.monochrome {
         return pick_filter_level_stop(f, allintra, sharpness_cfg, non_dual, stop);

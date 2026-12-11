@@ -3,7 +3,7 @@
 use aom_dsp::entropy::partition::intra_avail;
 use aom_dsp::quant::{Dequants, Quants, av1_build_quantizer, set_q_index};
 use aom_dsp::transform::inv_txfm2d::av1_inverse_transform_add_into;
-use enough::{Stop, StopReason};
+use enough::StopReason;
 use smallvec::SmallVec;
 
 use crate::inter_frame::RefFrame;
@@ -128,7 +128,7 @@ pub fn analyze_single_reference_frame(
     source: &RefFrame,
     references: [Option<(&RefFrame, &RefFrame)>; INTER_REFS_PER_FRAME],
     config: &TplAnalysisConfig,
-    stop: Option<&dyn Stop>,
+    stop: Option<&dyn how_far::Pulse>,
 ) -> Result<(TplDepFrame, RefFrame), StopReason> {
     let (w, h) = (source.width, source.height);
     let ss_x = usize::from(source.width_uv != 0 && source.width_uv < w);

@@ -133,7 +133,7 @@ const CIRCLE: [(i32, i32); 16] = [
 /// FAST-9 corners after strict 3×3 non-maximum suppression.
 fn corners(
     image: &Image,
-    stop: Option<&dyn enough::Stop>,
+    stop: Option<&dyn how_far::Pulse>,
 ) -> Result<Vec<((i32, i32), u8)>, enough::StopReason> {
     let (w, h) = (image.width, image.height);
     if w <= 6 || h <= 6 {
@@ -293,7 +293,7 @@ impl FlowField {
 fn flow_field(
     source: &[Image],
     reference: &[Image],
-    stop: Option<&dyn enough::Stop>,
+    stop: Option<&dyn how_far::Pulse>,
 ) -> Result<FlowField, enough::StopReason> {
     let top = source.last().unwrap();
     let mut field = FlowField::empty(top.width >> FLOW_SHIFT, top.height >> FLOW_SHIFT);
@@ -330,7 +330,7 @@ impl FlowPyramid {
         stride: usize,
         (width, height): (usize, usize),
         bit_depth: u8,
-        stop: Option<&dyn enough::Stop>,
+        stop: Option<&dyn how_far::Pulse>,
     ) -> Result<Self, enough::StopReason> {
         let levels = width.min(height).ilog2().saturating_sub(3).clamp(1, 12);
         let mut pyramid = Vec::with_capacity(levels as usize);
@@ -379,7 +379,7 @@ impl FlowPyramid {
 
     pub(super) fn features(
         &self,
-        stop: Option<&dyn enough::Stop>,
+        stop: Option<&dyn how_far::Pulse>,
     ) -> Result<Vec<(i32, i32)>, enough::StopReason> {
         const MAX_CORNERS: usize = 4096;
         let corners = corners(&self.0[0], stop)?;
@@ -414,7 +414,7 @@ impl FlowPyramid {
         &self,
         reference: &Self,
         features: &[(i32, i32)],
-        stop: Option<&dyn enough::Stop>,
+        stop: Option<&dyn how_far::Pulse>,
     ) -> Result<Option<super::ransac::MotionModel>, enough::StopReason> {
         let field = flow_field(&self.0, &reference.0, stop)?;
         let mut points = Vec::with_capacity(features.len());

@@ -91,8 +91,10 @@ impl AltRefLookahead {
             let time = |order: f64| (order * 10_000_000.0 / encoder.fps) as i64;
             let order = f64::from(source.order_hint);
             let duration = time(order + 1.0) - time(order);
-            let stats = first_pass
-                .analyze(&source, &encoder.cfg, duration, opts.stop)
+            let stats = opts
+                .with_resolved_pulse(|pulse| {
+                    first_pass.analyze(&source, &encoder.cfg, duration, pulse)
+                })
                 .map_err(|reason| at!(KeyFrameError::Cancelled(reason)))?;
             filter
                 .stats
@@ -163,13 +165,15 @@ impl AltRefLookahead {
                 .take(self.key_filter_neighbors())
                 .collect();
             Some(
-                filter_keyframe(
-                    &self.sources[0],
-                    &future,
-                    &encoder.cfg,
-                    base_qindex_lowdelay_p_from_cq(encoder.cfg.cq_level),
-                    opts.stop,
-                )
+                opts.with_resolved_pulse(|pulse| {
+                    filter_keyframe(
+                        &self.sources[0],
+                        &future,
+                        &encoder.cfg,
+                        base_qindex_lowdelay_p_from_cq(encoder.cfg.cq_level),
+                        pulse,
+                    )
+                })
                 .map_err(|reason| at!(KeyFrameError::Cancelled(reason)))?,
             )
         } else {
@@ -182,15 +186,17 @@ impl AltRefLookahead {
                 .find(|plan| plan.update == FrameUpdateType::Arf)
         {
             Some(
-                filter_reference(
-                    encoder,
-                    &self.sources,
-                    stats,
-                    0,
-                    (plan.display_order - start) as usize,
-                    false,
-                    opts.stop,
-                )
+                opts.with_resolved_pulse(|pulse| {
+                    filter_reference(
+                        encoder,
+                        &self.sources,
+                        stats,
+                        0,
+                        (plan.display_order - start) as usize,
+                        false,
+                        pulse,
+                    )
+                })
                 .map_err(|reason| at!(KeyFrameError::Cancelled(reason)))?,
             )
         } else {
@@ -226,15 +232,17 @@ impl AltRefLookahead {
                         .is_some_and(|key| key.prefix.allow_screen_content_tools));
             (boost, graphics)
         });
-        let group = LookaheadGoodEncoder::analyze_group(
-            encoder,
-            &sources,
-            self.previous_reference.as_ref(),
-            first_pass
-                .as_ref()
-                .map(|(boost, graphics)| (boost.score, *graphics)),
-            opts.stop,
-        )?;
+        let group = opts.with_resolved_pulse(|pulse| {
+            LookaheadGoodEncoder::analyze_group(
+                encoder,
+                &sources,
+                self.previous_reference.as_ref(),
+                first_pass
+                    .as_ref()
+                    .map(|(boost, graphics)| (boost.score, *graphics)),
+                pulse,
+            )
+        })?;
         let mut new_output = VecDeque::with_capacity(length as usize);
         let mut hidden = Vec::new();
         let key_uses_filter = keyframe_filter
@@ -286,15 +294,17 @@ impl AltRefLookahead {
                 && let Some(stats) = stats.as_deref()
             {
                 Some(
-                    filter_reference(
-                        &staged,
-                        &self.sources,
-                        stats,
-                        (staged.next_display_order - start) as usize,
-                        center,
-                        true,
-                        opts.stop,
-                    )
+                    opts.with_resolved_pulse(|pulse| {
+                        filter_reference(
+                            &staged,
+                            &self.sources,
+                            stats,
+                            (staged.next_display_order - start) as usize,
+                            center,
+                            true,
+                            pulse,
+                        )
+                    })
                     .map_err(|reason| at!(KeyFrameError::Cancelled(reason)))?
                     .0,
                 )

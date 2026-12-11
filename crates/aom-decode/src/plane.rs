@@ -128,15 +128,14 @@ impl ReconPlane {
     /// be, being O(1).
     pub(crate) fn take_wide_stop(
         &mut self,
-        stop: Option<&dyn enough::Stop>,
+        pulse: Option<&dyn how_far::Pulse>,
     ) -> Result<Vec<u16>, enough::StopReason> {
+        use how_far::prelude::*;
         match self {
             ReconPlane::LowBd(p) => {
                 let mut out = Vec::with_capacity(p.len());
                 for chunk in p.chunks(WIDEN_SAMPLES_PER_POLL) {
-                    if let Some(s) = stop {
-                        s.check()?;
-                    }
+                    pulse.check()?;
                     out.extend(chunk.iter().map(|&v| v as u16));
                 }
                 Ok(out)
@@ -155,16 +154,15 @@ impl ReconPlane {
     pub(crate) fn put_wide_stop(
         &mut self,
         v: Vec<u16>,
-        stop: Option<&dyn enough::Stop>,
+        pulse: Option<&dyn how_far::Pulse>,
     ) -> Result<(), enough::StopReason> {
+        use how_far::prelude::*;
         match self {
             ReconPlane::LowBd(p) => {
                 p.clear();
                 p.reserve(v.len());
                 for chunk in v.chunks(WIDEN_SAMPLES_PER_POLL) {
-                    if let Some(s) = stop {
-                        s.check()?;
-                    }
+                    pulse.check()?;
                     p.extend(chunk.iter().map(|&x| narrow(x)));
                 }
                 Ok(())

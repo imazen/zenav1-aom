@@ -34,9 +34,11 @@ name = "aom_decode"
 # Consolidated DSP/entropy kernels (was: aom-cdef/entropy/inter/intra/loopfilter/
 # quant/recon/restore/transform/txb — folded into aom-dsp per GitHub #2).
 zenav1-aom-dsp = { path = "../aom-dsp", version = "0.0.1", default-features = false }
-# Cooperative cancellation (stop token) — zero-dep, no_std; threaded through the
-# `*_with` decode entries and polled at SB-row / tile / frame boundaries.
+# Cooperative cancellation and progress (`how_far::Pulse` is a superset of
+# `enough::Stop`) — threaded through the `*_with` decode entries and polled at
+# SB-row / tile / post-filter / frame boundaries.
 enough = "0.4.5"
+how-far = "0.1.0"
 # Optional source-location tracking for decode errors (default off). When on,
 # the `*_at` entries return `whereat::At<DecodeError>` linking the failure to
 # this crate + commit + decode-boundary location.
