@@ -1799,6 +1799,7 @@ impl EncodeCell {
             };
         }
         let mut env = SbEncodeEnv {
+            stop: None,
             ref_frame: None,
             do_border_pad: false,
             sb_size: sb_block,

@@ -486,7 +486,8 @@ fn search_filter_level<P: LfTrialPixel>(
     scratch: &mut Vec<P>,
     start: LfSearchStart,
     par: bool,
-) -> (i32, i64) {
+    stop: Option<&dyn enough::Stop>,
+) -> Result<(i32, i64), enough::StopReason> {
     const MIN_FILTER_LEVEL: i32 = 0;
     let max_filter_level = MAX_LOOP_FILTER; // one-pass envelope: always 63 (module docs)
     let mut filt_mid = start.level(plane, dir);
@@ -510,6 +511,9 @@ fn search_filter_level<P: LfTrialPixel>(
     let mut filt_best = filt_mid;
 
     while filter_step > min_filter_step {
+        if let Some(s) = stop {
+            s.check()?;
+        }
         let filt_high = (filt_mid + filter_step).min(max_filter_level);
         let filt_low = (filt_mid - filter_step).max(MIN_FILTER_LEVEL);
 
@@ -565,7 +569,7 @@ fn search_filter_level<P: LfTrialPixel>(
             filt_mid = filt_best;
         }
     }
-    (filt_best, ss_err[filt_best as usize])
+    Ok((filt_best, ss_err[filt_best as usize]))
 }
 
 /// `av1_pick_filter_level` (picklpf.c) for this port's envelope — see the
@@ -616,8 +620,23 @@ pub fn pick_filter_level<P: LfTrialPixel>(
     sharpness_cfg: i32,
     non_dual: bool,
 ) -> LoopFilterLevels {
+    pick_filter_level_stop(f, allintra, sharpness_cfg, non_dual, None)
+        .expect("a None stop token never fires")
+}
+
+/// [`pick_filter_level`] with a cooperative stop token polled once per
+/// step-search iteration — each iteration runs one or two full-plane trial
+/// filters, so the poll cadence stays at coarse millisecond grain.
+pub fn pick_filter_level_stop<P: LfTrialPixel>(
+    f: &LfSearchFrame<P>,
+    allintra: bool,
+    sharpness_cfg: i32,
+    non_dual: bool,
+    stop: Option<&dyn enough::Stop>,
+) -> Result<LoopFilterLevels, enough::StopReason> {
     let sharpness = if allintra { sharpness_cfg } else { 0 };
-    pick_filter_level_serial(f, sharpness, non_dual, LfSearchStart::default()).0
+    pick_filter_level_serial(f, sharpness, non_dual, LfSearchStart::default(), stop)
+        .map(|(levels, _)| levels)
 }
 
 #[derive(Clone, Copy)]
@@ -658,7 +677,8 @@ pub(crate) fn pick_inter_filter_level<P: LfTrialPixel>(
     f: &LfSearchFrame<P>,
     previous: &LoopfilterHeader,
     coarse: bool,
-) -> (LoopfilterHeader, [i64; 3]) {
+    stop: Option<&dyn enough::Stop>,
+) -> Result<(LoopfilterHeader, [i64; 3]), enough::StopReason> {
     let start = LfSearchStart {
         previous: [
             previous.filter_level[0],
@@ -668,8 +688,8 @@ pub(crate) fn pick_inter_filter_level<P: LfTrialPixel>(
         ],
         coarse,
     };
-    let (levels, error) = pick_filter_level_serial(f, 0, false, start);
-    (
+    let (levels, error) = pick_filter_level_serial(f, 0, false, start, stop)?;
+    Ok((
         LoopfilterHeader {
             filter_level: levels.filter_level,
             filter_level_u: levels.filter_level_u,
@@ -683,7 +703,7 @@ pub(crate) fn pick_inter_filter_level<P: LfTrialPixel>(
             ..Default::default()
         },
         error,
-    )
+    ))
 }
 
 fn pick_filter_level_serial<P: LfTrialPixel>(
@@ -691,7 +711,8 @@ fn pick_filter_level_serial<P: LfTrialPixel>(
     sharpness: i32,
     non_dual: bool,
     start: LfSearchStart,
-) -> (LoopFilterLevels, [i64; 3]) {
+    stop: Option<&dyn enough::Stop>,
+) -> Result<(LoopFilterLevels, [i64; 3]), enough::StopReason> {
     // Y: combined search first (both directions equal), then -- for the DUAL
     // methods (`LPF_PICK_FROM_FULL_IMAGE`, the speed 0..=3 allintra default) --
     // refine vertical alone (horizontal held at the combined winner) then
@@ -715,22 +736,23 @@ fn pick_filter_level_serial<P: LfTrialPixel>(
             &mut scratch,
             start,
             false,
+            stop,
         )
     };
-    let (combined, mut error_y) = search(0, 2, 0, 0);
+    let (combined, mut error_y) = search(0, 2, 0, 0)?;
     let mut filter_level = [combined, combined];
     if !non_dual {
-        filter_level[0] = search(0, 0, 0, filter_level[1]).0;
-        (filter_level[1], error_y) = search(0, 1, filter_level[0], 0);
+        filter_level[0] = search(0, 0, 0, filter_level[1])?.0;
+        (filter_level[1], error_y) = search(0, 1, filter_level[0], 0)?;
     }
 
     let ((filter_level_u, error_u), (filter_level_v, error_v)) = if f.monochrome {
         ((0, 0), (0, 0))
     } else {
-        (search(1, 0, 0, 0), search(2, 0, 0, 0))
+        (search(1, 0, 0, 0)?, search(2, 0, 0, 0)?)
     };
 
-    (
+    Ok((
         LoopFilterLevels {
             filter_level,
             filter_level_u,
@@ -738,7 +760,7 @@ fn pick_filter_level_serial<P: LfTrialPixel>(
             sharpness,
         },
         [error_y, error_u, error_v],
-    )
+    ))
 }
 
 /// `pick_filter_level` with the independent passes on workers: the luma
@@ -753,8 +775,22 @@ pub fn pick_filter_level_mt<P: LfTrialPixel>(
     non_dual: bool,
     workers: usize,
 ) -> LoopFilterLevels {
+    pick_filter_level_mt_stop(f, allintra, sharpness_cfg, non_dual, workers, None)
+        .expect("a None stop token never fires")
+}
+
+/// [`pick_filter_level_mt`] with a cooperative stop token — every worker's
+/// step-search loop polls it, so a fire unwinds all three disjoint walks.
+pub fn pick_filter_level_mt_stop<P: LfTrialPixel>(
+    f: &LfSearchFrame<P>,
+    allintra: bool,
+    sharpness_cfg: i32,
+    non_dual: bool,
+    workers: usize,
+    stop: Option<&dyn enough::Stop>,
+) -> Result<LoopFilterLevels, enough::StopReason> {
     if workers <= 1 || f.monochrome {
-        return pick_filter_level(f, allintra, sharpness_cfg, non_dual);
+        return pick_filter_level_stop(f, allintra, sharpness_cfg, non_dual, stop);
     }
     let sharpness = if allintra { sharpness_cfg } else { 0 };
     let start = LfSearchStart::default();
@@ -765,35 +801,49 @@ pub fn pick_filter_level_mt<P: LfTrialPixel>(
         || {
             let mut scratch = Vec::new();
             let mut search = |dir, vert, horiz| {
-                search_filter_level(f, 0, dir, vert, horiz, sharpness, &mut scratch, start, true).0
+                search_filter_level(
+                    f,
+                    0,
+                    dir,
+                    vert,
+                    horiz,
+                    sharpness,
+                    &mut scratch,
+                    start,
+                    true,
+                    stop,
+                )
+                .map(|(level, _)| level)
             };
-            let combined = search(2, 0, 0);
+            let combined = search(2, 0, 0)?;
             let mut fl = [combined, combined];
             if !non_dual {
-                fl[0] = search(0, 0, fl[1]);
-                fl[1] = search(1, fl[0], 0);
+                fl[0] = search(0, 0, fl[1])?;
+                fl[1] = search(1, fl[0], 0)?;
             }
-            fl
+            Ok(fl)
         },
         || {
             aom_dsp::par::join(
                 || {
                     let mut scratch = Vec::new();
-                    search_filter_level(f, 1, 0, 0, 0, sharpness, &mut scratch, start, false).0
+                    search_filter_level(f, 1, 0, 0, 0, sharpness, &mut scratch, start, false, stop)
+                        .map(|(level, _)| level)
                 },
                 || {
                     let mut scratch = Vec::new();
-                    search_filter_level(f, 2, 0, 0, 0, sharpness, &mut scratch, start, false).0
+                    search_filter_level(f, 2, 0, 0, 0, sharpness, &mut scratch, start, false, stop)
+                        .map(|(level, _)| level)
                 },
             )
         },
     );
-    LoopFilterLevels {
-        filter_level: level_y,
-        filter_level_u: level_u,
-        filter_level_v: level_v,
+    Ok(LoopFilterLevels {
+        filter_level: level_y?,
+        filter_level_u: level_u?,
+        filter_level_v: level_v?,
         sharpness,
-    }
+    })
 }
 
 /// `av1_pick_filter_level`'s `method >= LPF_PICK_FROM_Q` arm (picklpf.c:

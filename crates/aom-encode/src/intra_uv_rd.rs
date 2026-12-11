@@ -1934,6 +1934,7 @@ pub fn rd_pick_intra_sbuv_mode(
     pol: &TxTypeSearchPolicy,
     lp: &UvLoopPolicy,
     palette: Option<&crate::palette_search::UvPaletteArgs>,
+    stop: Option<&dyn enough::Stop>,
 ) -> (UvModeResult, Vec<UvModeVisit>) {
     // init_sbuv_mode: uv_mode = UV_DC_PRED, palette_size[1] = 0.
     let mut best = UvModeResult {
@@ -1958,7 +1959,18 @@ pub fn rd_pick_intra_sbuv_mode(
     let sqr_up = crate::tx_search::TXSIZE_SQR_UP_MAP[max_tx_size];
     let _ = sqr_up; // the caller resolved intra_uv_mode_mask by this class
 
-    for &uv_mode in UV_RD_SEARCH_MODE_ORDER.iter() {
+    let mut cancelled = false;
+    for (uv_idx, &uv_mode) in UV_RD_SEARCH_MODE_ORDER.iter().enumerate() {
+        // Strided candidate poll — see `IntraSbySearchCfg::stop`. A fire
+        // exits the sweep with whatever partial result stands; the caller's
+        // next check unwinds before the outcome can be emitted.
+        if uv_idx % 16 == 0
+            && let Some(s) = stop
+            && s.check().is_err()
+        {
+            cancelled = true;
+            break;
+        }
         let mut visit = UvModeVisit {
             uv_mode,
             this_rd: None,
@@ -2129,15 +2141,18 @@ pub fn rd_pick_intra_sbuv_mode(
 
     // try_palette = enable_palette && av1_allow_palette(..)
     // (intra_mode_search.c:1012): the UV palette search.
-    if let Some(pal_args) = palette {
-        if lp.try_palette {
-            crate::palette_search::rd_pick_palette_intra_sbuv(
-                env, recon_u, recon_v, pal_args, costs, &mut best,
-            );
-        }
+    if !cancelled
+        && let Some(pal_args) = palette
+        && lp.try_palette
+    {
+        crate::palette_search::rd_pick_palette_intra_sbuv(
+            env, recon_u, recon_v, pal_args, costs, &mut best,
+        );
     }
     TXS_POOL_UV.with(|c| *c.borrow_mut() = txs);
-    // *mbmi = best_mbmi; assert a mode was chosen.
-    assert!(best.best_rd < i64::MAX, "sbuv search must choose a mode");
+    // *mbmi = best_mbmi; assert a mode was chosen (unless cancelled before uv_idx == 0).
+    if !cancelled {
+        assert!(best.best_rd < i64::MAX, "sbuv search must choose a mode");
+    }
     (best, visits)
 }

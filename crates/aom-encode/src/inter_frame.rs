@@ -840,6 +840,7 @@ pub(crate) fn pack_lowdelay_p_with_context(
     let env = SbEncodeEnv {
         ref_frame: Some(references),
         do_border_pad,
+        stop,
         sb_size: sb_block,
         mi_rows,
         mi_cols,
@@ -1102,10 +1103,15 @@ pub(crate) fn pack_lowdelay_p_with_context(
     let coarse_lf_search = cpu_used >= 3;
     let (loopfilter_seed, filtered_sse) = if bd == 8 {
         let lowbd = lf_frame.stage_lowbd();
-        pick_inter_filter_level(&lf_frame.as_lowbd(&lowbd), previous_lf, coarse_lf_search)
+        pick_inter_filter_level(
+            &lf_frame.as_lowbd(&lowbd),
+            previous_lf,
+            coarse_lf_search,
+            stop,
+        )
     } else {
-        pick_inter_filter_level(&lf_frame, previous_lf, coarse_lf_search)
-    };
+        pick_inter_filter_level(&lf_frame, previous_lf, coarse_lf_search, stop)
+    }?;
     header.loopfilter = loopfilter_seed;
     if let Some(mode) = low_complexity_decode {
         if let Some(context) = lf_context {

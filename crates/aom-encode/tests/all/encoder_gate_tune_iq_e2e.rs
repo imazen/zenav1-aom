@@ -547,6 +547,7 @@ fn run_tune_case(
         )
     });
     let env = SbEncodeEnv {
+        stop: None,
         ref_frame: None,
         do_border_pad: false,
         sb_size: SB,
