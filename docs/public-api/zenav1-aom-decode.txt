@@ -6,14 +6,14 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenav1-aom-decode.txt 261 lines (supported surface) | zenav1-aom-decode.features.txt 4 added (features: avx512,experimental-video,trace-env,whereat,zenpixels) | zenav1-aom-decode.internal.txt 51 lines (22 hidden + 61 excluded-feature)
+# files: zenav1-aom-decode.txt 265 lines (supported surface) | zenav1-aom-decode.features.txt 4 added (features: avx512,experimental-video,trace-env,whereat,zenpixels) | zenav1-aom-decode.internal.txt 51 lines (22 hidden + 61 excluded-feature)
 # arch-unique surface: (none — portable on every target)
 
 ## summary
 #
 #   pub modules                                 2
 #   pub types (struct/enum/trait/alias)        15
-#   pub consts/statics                         28
+#   pub consts/statics                         32
 #   free functions                             20
 #   inherent methods                           15
 #   struct fields                             146
@@ -24,15 +24,15 @@
 #   auto-trait exceptions                       1
 #
 # per-module pub lines:
-#   (root)                            2
+#   (root)                            6
 #   aom_decode                      241
 
-## items (243 lines)
+## items (247 lines)
 
 pub mod aom_decode
 pub use aom_decode::MvRefCell
 pub mod aom_decode::frame
-pub struct aom_decode::frame::FrameDecode
+#[non_exhaustive] pub struct aom_decode::frame::FrameDecode
 pub aom_decode::frame::FrameDecode::base_qindex: i32
 pub aom_decode::frame::FrameDecode::bit_depth: i32
 pub aom_decode::frame::FrameDecode::cdef_bits: i32
@@ -116,6 +116,10 @@ pub aom_decode::DecodeLimits::max_pixels: core::option::Option<u64>
 pub aom_decode::DecodeLimits::max_width: core::option::Option<u32>
 pub fn aom_decode::DecodeLimits::effective_max_pixels(&self) -> u64
 pub const fn aom_decode::DecodeLimits::new() -> Self
+pub const fn aom_decode::DecodeLimits::with_max_height(self, u32) -> Self
+pub const fn aom_decode::DecodeLimits::with_max_memory_bytes(self, u64) -> Self
+pub const fn aom_decode::DecodeLimits::with_max_pixels(self, u64) -> Self
+pub const fn aom_decode::DecodeLimits::with_max_width(self, u32) -> Self
 pub struct aom_decode::DecodedBlockKf
 pub aom_decode::DecodedBlockKf::bsize: usize
 pub aom_decode::DecodedBlockKf::info: aom_dsp::entropy::partition::MbModeInfoKf
