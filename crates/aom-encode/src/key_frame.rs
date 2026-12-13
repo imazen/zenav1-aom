@@ -694,6 +694,8 @@ pub struct KeyFrameConfig {
     /// detector-negative frame; `None` falls back to the built-in
     /// detector's own margin. Inert under [`KeyFrameMode::LibaomExact`].
     pub screen_likelihood: Option<f32>,
+    #[cfg(feature = "zencodec")]
+    pub(crate) decode_filter_override: Option<crate::params::DecodeFilterOverride>,
 }
 
 impl KeyFrameConfig {
@@ -740,6 +742,8 @@ impl KeyFrameConfig {
             superres_denom: 0,
             mode: KeyFrameMode::LibaomExact,
             screen_likelihood: None,
+            #[cfg(feature = "zencodec")]
+            decode_filter_override: None,
         }
     }
 

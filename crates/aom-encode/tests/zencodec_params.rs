@@ -361,6 +361,45 @@ fn still_decode_profiles_signal_the_requested_av1_filters() {
 }
 
 #[test]
+fn native_decode_profile_survives_reresolution_and_restores_configured_filters() {
+    use DecodeComplexity::{Fast, Fastest, Normal};
+
+    let (width, height) = (32, 32);
+    let pixels: Vec<u8> = (0..width * height).map(|i| (i * 37) as u8).collect();
+    let format = PixelFormat::GRAY8_SRGB;
+    let view = PixelView::new(&pixels, width, height, width as usize, &format).unwrap();
+
+    for baseline in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut config = KeyFrameConfig::from_pixels(&view, 30).unwrap();
+        (config.enable_restoration, config.enable_cdef) = baseline;
+
+        for (requested, expected, level, filters) in [
+            (Some(Fastest), Fastest, 2, (false, false)),
+            (None, Fastest, 2, (false, false)),
+            (Some(Normal), Normal, 0, baseline),
+            (Some(Fastest), Fastest, 2, (false, false)),
+            (Some(Fast), Fast, 1, (false, baseline.1)),
+            (Some(Normal), Normal, 0, baseline),
+        ] {
+            let mut params = EncodeParams::new();
+            if let Some(tier) = requested {
+                params = params.with_decode_complexity(tier);
+            }
+            let (resolved, point) = config.try_resolve_operating_point(&params).unwrap();
+            assert_eq!(point.requested_decode_complexity(), requested);
+            assert_eq!(point.effective_decode_complexity(), expected);
+            assert_eq!(point.effective_decode_level(), Some(level));
+            assert_eq!((resolved.enable_restoration, resolved.enable_cdef), filters);
+
+            let obus = aom_encode::pixels::encode_pixels(&view, &resolved).unwrap();
+            assert_eq!(sequence_filters(&obus), filters);
+            decode_with_oracle(&obus, width as usize, height as usize);
+            config = resolved;
+        }
+    }
+}
+
+#[test]
 fn good_fastest_disables_both_filters_outside_native_tuning_range() {
     let (width, height) = (64, 64);
     let y: Vec<u16> = (0..width * height)

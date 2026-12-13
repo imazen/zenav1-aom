@@ -5,6 +5,21 @@
 Record real bugs here immediately with file:line refs (survives context loss). Do NOT close
 an entry by relaxing/excluding a test — only by a landed fix verified on `origin/main`.
 
+### KB-72 — Native decode profile chaining loses filter settings
+
+`KeyFrameConfig::try_resolve_operating_point` in
+`crates/aom-encode/src/params.rs:108` reapplied requests with an inherited
+Normal profile, even after Fast or Fastest had suppressed native filters.
+An empty follow-up after Fastest reported Normal while emitting the same
+disabled sequence flags. An explicit Normal request also lost the original
+filter settings.
+
+The candidate fix tracks the selected override and restores the suppressed
+flags before resolving the next request. The regression test
+`native_decode_profile_survives_reresolution_and_restores_configured_filters`
+checks the operating point, sequence flags and decoded pixels across all four
+baseline filter combinations. Main-branch verification is pending.
+
 ### KB-71 — Encoder: `src_var`'s stride-0 zero reference was sized for the RU size, not the max unit width — every plane width `256k+r`, `k>=1`, `r in 1..=127` PANICKED `highbd_variance` — FIXED ✅ 2026-10-28
 
 **Where it came from.** The zenmetrics fleet's `jxlav1-enc-20261028` wave

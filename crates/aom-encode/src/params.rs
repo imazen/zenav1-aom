@@ -95,6 +95,12 @@ impl CustomCodecParams for AomParams {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DecodeFilterOverride {
+    Fast { restoration: bool },
+    Fastest { restoration: bool, cdef: bool },
+}
+
 impl KeyFrameConfig {
     /// Apply zencodec parameters to an ALLINTRA planar configuration.
     pub fn try_with_params(self, params: &EncodeParams) -> Result<Self, EncodeParamsError> {
@@ -105,13 +111,39 @@ impl KeyFrameConfig {
     /// Apply the request and report the effective native settings.
     ///
     /// Fast disables loop restoration. Fastest also disables CDEF.
+    /// A request without a decode tier retains the previous profile. Normal
+    /// (or Unconstrained) restores the filters suppressed by that profile.
+    /// To change the baseline filter flags, select Normal before editing them.
     pub fn try_resolve_operating_point(
         self,
         params: &EncodeParams,
     ) -> Result<(Self, OperatingPoint), EncodeParamsError> {
         let mut frame = self;
-        let point = resolve(&mut frame, None, DecodeComplexity::Normal, params)?;
-        apply_still_filters(&mut frame, point.effective_decode_complexity());
+        let inherited = match frame.decode_filter_override {
+            Some(DecodeFilterOverride::Fast { restoration }) => {
+                frame.enable_restoration |= restoration;
+                DecodeComplexity::Fast
+            }
+            Some(DecodeFilterOverride::Fastest { restoration, cdef }) => {
+                frame.enable_restoration |= restoration;
+                frame.enable_cdef |= cdef;
+                DecodeComplexity::Fastest
+            }
+            None => DecodeComplexity::Normal,
+        };
+        let point = resolve(&mut frame, None, inherited, params)?;
+        let tier = point.effective_decode_complexity();
+        frame.decode_filter_override = match tier {
+            DecodeComplexity::Fast => Some(DecodeFilterOverride::Fast {
+                restoration: frame.enable_restoration,
+            }),
+            DecodeComplexity::Fastest => Some(DecodeFilterOverride::Fastest {
+                restoration: frame.enable_restoration,
+                cdef: frame.enable_cdef,
+            }),
+            _ => None,
+        };
+        apply_still_filters(&mut frame, tier);
         frame
             .validate_configuration()
             .map_err(|error| EncodeParamsError::Codec(Box::new(whereat::at!(error))))?;
