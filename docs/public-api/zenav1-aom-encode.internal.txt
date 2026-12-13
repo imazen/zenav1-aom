@@ -13,21 +13,21 @@
 #   pub types (struct/enum/trait/alias)       306
 #   pub consts/statics                        641
 #   free functions                            645
-#   inherent methods                         1024
+#   inherent methods                         1025
 #   struct fields                            2047
 #   enum variants                             179
 #   re-exports                                  1
-#   trait roster entries (type × trait)      1194
+#   trait roster entries (type × trait)      1195
 #   auto-trait-complete types                 279
 #   auto-trait exceptions                      14
 #
 # per-module pub lines:
 #   (root)                           22
-#   aom_encode                     4896
+#   aom_encode                     4897
 #   u16                               4
 #   u8                                4
 
-## items (4890 lines)
+## items (4891 lines)
 
 #[non_exhaustive] pub enum aom_encode::low_complexity_decode::SplitPartitionPenalty
 #[non_exhaustive] pub enum aom_encode::partition_pick::PartitionModeCache
@@ -3642,6 +3642,7 @@ pub fn aom_encode::palette_search::palette_y_extra_rate(&aom_encode::tx_search::
 pub fn aom_encode::palette_search::rd_pick_palette_intra_sbuv(&aom_encode::intra_uv_rd::UvRdEnv<'_>, &mut [u16], &mut [u16], &aom_encode::palette_search::UvPaletteArgs<'_>, &aom_encode::mode_costs::IntraModeCosts, &mut aom_encode::intra_uv_rd::UvModeResult)
 pub fn aom_encode::palette_search::rd_pick_palette_intra_sby(&mut aom_encode::tx_search::TxfmYrdEnv<'_>, &mut [u16], &aom_encode::palette_search::PaletteSearchArgs<'_>, &mut i64, &mut core::option::Option<aom_encode::intra_rd::IntraSbyBest>, &mut alloc::vec::Vec<aom_encode::intra_rd::WinnerModeEntry>) -> bool
 pub fn aom_encode::palette_search::remove_duplicates(&mut [i16], usize) -> usize
+pub fn aom_encode::params::AomParams::assert_fields_are_eq(&self)
 pub fn aom_encode::part4_prune::predict_4partition_prune(usize, i32, i64, [[i64; 2]; 2], [i64; 4], u32, [u32; 4], [u32; 4], usize, i32, bool, bool) -> (bool, bool)
 pub fn aom_encode::partition::PartRdStats::assert_fields_are_eq(&self)
 pub fn aom_encode::partition::PartRdStats::clone(&self) -> aom_encode::partition::PartRdStats
@@ -4920,7 +4921,7 @@ pub type aom_encode::tx_search::TxbWinners = smallvec::SmallVec<[aom_encode::tx_
 pub type aom_encode::var_part::Leaf8x8 = (u32, i32)
 pub use aom_encode::intrabc_search::DEFAULT_TXFM_PARTITION_CDF
 
-## trait impls (263 types)
+## trait impls (264 types)
 
 aom_encode::BlockContext<'a>: TrivialClone
 aom_encode::OptimizeInputs<'a>: TrivialClone
@@ -5060,6 +5061,7 @@ aom_encode::pack::CdefPackState: Clone, Debug
 aom_encode::pack::PackCfg: Clone, Copy, Debug, TrivialClone
 aom_encode::palette_search::PaletteUvInfo: Clone, Debug, Eq, PartialEq
 aom_encode::palette_search::PaletteYInfo: Clone, Debug, Eq, PartialEq
+aom_encode::params::AomParams: TrivialClone
 aom_encode::partition::PartRdStats: Clone, Copy, Debug, Eq, PartialEq, TrivialClone
 aom_encode::partition::PartTree: Clone, Debug, Eq, PartialEq
 aom_encode::partition_pick::FrameSizeSf: Clone, Copy, Debug, Default, Eq, PartialEq, TrivialClone

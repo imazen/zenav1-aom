@@ -186,6 +186,17 @@ impl LowDelayGoodEncoder {
     /// Start a low-delay stream at GOOD speed 0–3.
     pub fn new(config: GoodVideoConfig) -> Result<Self, At<KeyFrameError>> {
         let frame_limit = config.validate().map_err(|err| at!(err))?;
+        #[cfg(feature = "zencodec")]
+        let config = {
+            let mut config = config;
+            if config.fastest_decode {
+                crate::params::apply_still_filters(
+                    &mut config.frame,
+                    zencodec::encode::DecodeComplexity::Fastest,
+                );
+            }
+            config
+        };
         let GoodVideoConfig {
             frame: cfg,
             frame_rate: fps,

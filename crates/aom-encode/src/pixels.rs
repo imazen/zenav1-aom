@@ -6,8 +6,8 @@ use std::borrow::Cow;
 use whereat::{At, at};
 use zenpixels::{
     BitPacking, ChannelOrder, ChromaSiting, Cicp, CicpTag, ColorSpace, MatrixCoefficients,
-    Orientation, PixelView, PlanarView, PlaneRole, PlaneView, SampleEncoding, SampleType,
-    SignalRange,
+    Orientation, PixelFormat, PixelView, PlanarView, PlaneRole, PlaneView, SampleEncoding,
+    SampleType, SignalRange,
 };
 
 use crate::key_frame::{
@@ -189,13 +189,7 @@ impl<'a> Channel<'a> {
     }
 
     fn depth(self) -> Result<u8, KeyFrameError> {
-        let bits = self.encoding()?.code_bits();
-        if !matches!(bits, 8 | 10 | 12) {
-            return Err(KeyFrameError::Unsupported(
-                "zenpixels AV1 code depth must be 8, 10 or 12",
-            ));
-        }
-        Ok(bits)
+        av1_depth(self.encoding()?.code_bits())
     }
 
     fn borrow_u16(
@@ -319,6 +313,78 @@ impl<'a> Channel<'a> {
     }
 }
 
+struct PackedFormat {
+    encoding: SampleEncoding,
+    monochrome: bool,
+    components: usize,
+    order: [Option<usize>; 3],
+    color: ColorDescription,
+}
+
+impl PackedFormat {
+    fn new(format: &PixelFormat, mut color: ColorDescription) -> Result<Self, KeyFrameError> {
+        let layout = format.layout();
+        let (monochrome, components, order) = match layout.order() {
+            ChannelOrder::Gray => (true, 1usize, [Some(0), None, None]),
+            ChannelOrder::Rgb => (false, 3usize, [Some(1), Some(2), Some(0)]),
+            ChannelOrder::Bgr => (false, 3usize, [Some(1), Some(0), Some(2)]),
+            _ => {
+                return Err(KeyFrameError::Unsupported(
+                    "zenpixels packed input must be gray, RGB or BGR",
+                ));
+            }
+        };
+        let encoding = sample_encoding_for(layout.sample(), layout.packing())
+            .ok_or(KeyFrameError::Unsupported("zenpixels packed sample layout"))?;
+        av1_depth(encoding.code_bits())?;
+        let space = format.color();
+        apply_color_space(space, &mut color, monochrome)?;
+        if let Some(range) = space.range() {
+            color.full_range = range == SignalRange::Full;
+        }
+        if !monochrome {
+            color.matrix_coefficients = 0;
+        }
+        Ok(Self {
+            encoding,
+            monochrome,
+            components,
+            order,
+            color,
+        })
+    }
+
+    fn shifts(&self) -> (usize, usize) {
+        if self.monochrome { (1, 1) } else { (0, 0) }
+    }
+}
+
+fn av1_depth(bits: u8) -> Result<u8, KeyFrameError> {
+    match bits {
+        8 | 10 | 12 => Ok(bits),
+        _ => Err(KeyFrameError::Unsupported(
+            "zenpixels AV1 code depth must be 8, 10 or 12",
+        )),
+    }
+}
+
+#[cfg(feature = "zencodec")]
+pub(crate) fn packed_config(
+    mut frame: KeyFrameConfig,
+    width: u32,
+    height: u32,
+    format: &PixelFormat,
+) -> Result<KeyFrameConfig, KeyFrameError> {
+    let packed = PackedFormat::new(format, frame.color)?;
+    frame.width = width as usize;
+    frame.height = height as usize;
+    frame.bit_depth = packed.encoding.code_bits();
+    frame.monochrome = packed.monochrome;
+    (frame.ss_x, frame.ss_y) = packed.shifts();
+    frame.color = packed.color;
+    Ok(frame)
+}
+
 pub(crate) struct PlanarInput<'a> {
     channels: [Option<Channel<'a>>; 3],
     width: usize,
@@ -335,47 +401,22 @@ impl<'a> PlanarInput<'a> {
         fallback: ColorDescription,
     ) -> Result<Self, KeyFrameError> {
         check_side_data(view.orientation(), view.hdr_ref().is_some())?;
-        let layout = view.format().layout();
-        let (monochrome, components, order) = match layout.order() {
-            ChannelOrder::Gray => (true, 1usize, [Some(0), None, None]),
-            ChannelOrder::Rgb => (false, 3usize, [Some(1), Some(2), Some(0)]),
-            ChannelOrder::Bgr => (false, 3usize, [Some(1), Some(0), Some(2)]),
-            _ => {
-                return Err(KeyFrameError::Unsupported(
-                    "zenpixels packed input must be gray, RGB or BGR",
-                ));
-            }
-        };
-        let encoding = sample_encoding_for(layout.sample(), layout.packing())
-            .ok_or(KeyFrameError::Unsupported("zenpixels packed sample layout"))?;
+        let format = PackedFormat::new(view.format(), fallback)?;
         let source = ChannelSource::Packed {
             view,
-            encoding,
-            components,
+            encoding: format.encoding,
+            components: format.components,
         };
-        let mut color = fallback;
-        let space = view.format().color();
-        apply_color_space(space, &mut color, monochrome)?;
-        if let Some(range) = space.range() {
-            color.full_range = range == SignalRange::Full;
-        }
-        if !monochrome {
-            color.matrix_coefficients = 0;
-        }
-        let bits = Channel {
-            source,
-            component: 0,
-        }
-        .depth()?;
         Ok(Self {
-            channels: order
+            channels: format
+                .order
                 .map(|component| component.map(|component| Channel { source, component })),
             width: view.width() as usize,
             height: view.height() as usize,
-            bits,
-            monochrome,
-            shifts: if monochrome { (1, 1) } else { (0, 0) },
-            color,
+            bits: format.encoding.code_bits(),
+            monochrome: format.monochrome,
+            shifts: format.shifts(),
+            color: format.color,
         })
     }
 

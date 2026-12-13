@@ -10,6 +10,8 @@ pub struct GoodVideoConfig {
     pub(super) frame_rate: f64,
     pub(super) frame_limit: Option<NonZeroU32>,
     pub(super) fast_decode: bool,
+    #[cfg(feature = "zencodec")]
+    pub(super) fastest_decode: bool,
 }
 
 impl GoodVideoConfig {
@@ -43,6 +45,8 @@ impl GoodVideoConfig {
             frame_rate: 30.0,
             frame_limit: None,
             fast_decode: false,
+            #[cfg(feature = "zencodec")]
+            fastest_decode: false,
         }
     }
 
@@ -145,6 +149,46 @@ impl GoodVideoConfig {
     pub fn with_cdf_update_mode(mut self, mode: u32) -> Self {
         self.frame.tools.cdf_update_mode = mode;
         self
+    }
+
+    /// Apply a zencodec request for GOOD encoding. Lookahead requires speed 1–3.
+    #[cfg(feature = "zencodec")]
+    pub fn try_with_params(
+        self,
+        params: &zencodec::encode::EncodeParams,
+    ) -> Result<Self, zencodec::encode::EncodeParamsError> {
+        self.try_resolve_operating_point(params)
+            .map(|(config, _)| config)
+    }
+
+    /// Apply a zencodec request and report its effective speed, CQ and decode tier.
+    ///
+    /// Fast requires eligibility for libaom's GOOD low-complexity tuning.
+    /// Fastest disables loop restoration and CDEF, and uses the GOOD tuning
+    /// where eligible.
+    #[cfg(feature = "zencodec")]
+    pub fn try_resolve_operating_point(
+        mut self,
+        params: &zencodec::encode::EncodeParams,
+    ) -> Result<(Self, zencodec::encode::OperatingPoint), zencodec::encode::EncodeParamsError> {
+        use zencodec::encode::DecodeComplexity;
+
+        let inherited = if self.fastest_decode {
+            DecodeComplexity::Fastest
+        } else {
+            DecodeComplexity::Normal
+        };
+        let point = crate::params::resolve(
+            &mut self.frame,
+            Some(&mut self.fast_decode),
+            inherited,
+            params,
+        )?;
+        self.fastest_decode = point.effective_decode_complexity() == DecodeComplexity::Fastest;
+        self.validate().map_err(|error| {
+            zencodec::encode::EncodeParamsError::Codec(Box::new(whereat::at!(error)))
+        })?;
+        Ok((self, point))
     }
 
     pub(super) fn validate(&self) -> Result<Option<i32>, KeyFrameError> {

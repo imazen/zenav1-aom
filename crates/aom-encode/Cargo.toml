@@ -55,6 +55,7 @@ how-far = "0.1.0"
 whereat = "0.1.5"
 zenpixels = { version = ">=0.6.0, <0.7.0", optional = true, default-features = false }
 bytemuck = { version = "1.25.2", optional = true }
+zencodec = { version = "0.2.0", default-features = false, optional = true }
 
 [features]
 # Forwards `aom_dsp/census` and adds this crate's own hook (the coded-leaf
@@ -69,6 +70,7 @@ default = ["avx512"]
 zenpixels = ["dep:zenpixels", "dep:bytemuck"]
 avx512 = ["zenav1-aom-dsp/avx512"]
 census = ["zenav1-aom-dsp/census"]
+zencodec = ["dep:zencodec", "zenpixels"]
 # Run the encoder's multi-worker spans (phase-1/phase-2 tile-row bands, the
 # loop-restoration search, the loop-filter level pick) on the host's shared
 # rayon pool instead of dedicated `std::thread`s. Behaviour is byte-identical
@@ -84,6 +86,7 @@ __internals = ["trace-env", "zenav1-aom-dsp/__internals"]
 trace-env = ["zenav1-aom-dsp/trace-env"]
 
 [dev-dependencies]
+zencodec-testkit = "0.2.0"
 zenav1-aom-sys-ref = { path = "../aom-sys-ref" }
 # Tier-correct oracle selection in quantize differentials (see
 # tests/all/xform_quant_diff.rs's fp_oracle): X64V3Token::summon() mirrors the
@@ -129,6 +132,10 @@ required-features = ["__internals"]
 [[test]]
 name = "zenpixels"
 required-features = ["zenpixels"]
+
+[[test]]
+name = "zencodec_params"
+required-features = ["zencodec"]
 
 # docs.rs builds the default surface; the implementation modules stay behind the
 # default-off `__internals` feature (see docs/public-api/) and are not rendered.
