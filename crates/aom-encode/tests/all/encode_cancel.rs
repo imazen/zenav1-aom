@@ -979,3 +979,166 @@ fn lowdelay_inter_one_shot_stop_and_pulse_latch_timed_out_at_partition_root() {
         .encode(KeyFramePlanes::new(&y2, &u, &v), &EncodeConfig::new())
         .expect("encoder state must remain usable after cancelled inter encodes");
 }
+
+#[test]
+fn arf_group_child_phase_cancellation_is_not_masked_by_live_parent() {
+    use std::sync::{Arc, Mutex};
+
+    struct ChildMeta {
+        name: String,
+        outcome: Option<how_far::Outcome>,
+    }
+
+    struct LiveParentState {
+        outcomes: Mutex<Vec<ChildMeta>>,
+    }
+
+    struct LiveParentPulse {
+        state: Arc<LiveParentState>,
+        cancel_self: bool,
+        one_shot_remaining: AtomicUsize,
+    }
+
+    impl Stop for LiveParentPulse {
+        fn check(&self) -> Result<(), StopReason> {
+            if self.cancel_self && self.one_shot_remaining.fetch_sub(1, Ordering::Relaxed) == 0 {
+                Err(StopReason::TimedOut)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl how_far::Report for LiveParentPulse {
+        fn advance(&self, _completed: u64) {}
+        fn may_report(&self) -> bool {
+            false
+        }
+    }
+
+    impl how_far::Pulse for LiveParentPulse {
+        fn split(
+            &self,
+            _execution: how_far::Execution,
+            parts: &[how_far::PhaseSpec<'_>],
+        ) -> Result<Vec<how_far::Child<'_>>, how_far::PlanError> {
+            how_far::PhaseSpec::validate_split(parts)?;
+            let mut children = Vec::with_capacity(parts.len());
+            for part in parts {
+                // Keep the parent and key_frame live; fire a one-shot TimedOut
+                // on the `inter_frame` child at poll 2 (inside root partition
+                // search) to prove child-specific cancellation propagates and
+                // latches without being masked by the live parent.
+                let cancel_child = part.name == "inter_frame";
+                children.push(how_far::Child::new(LiveParentChild {
+                    state: Arc::clone(&self.state),
+                    name: part.name.to_string(),
+                    inner: LiveParentPulse {
+                        state: Arc::clone(&self.state),
+                        cancel_self: cancel_child,
+                        one_shot_remaining: AtomicUsize::new(2),
+                    },
+                }));
+            }
+            Ok(children)
+        }
+    }
+
+    struct LiveParentChild {
+        state: Arc<LiveParentState>,
+        name: String,
+        inner: LiveParentPulse,
+    }
+
+    impl Stop for LiveParentChild {
+        fn check(&self) -> Result<(), StopReason> {
+            self.inner.check()
+        }
+    }
+
+    impl how_far::Report for LiveParentChild {
+        fn advance(&self, completed: u64) {
+            self.inner.advance(completed);
+        }
+        fn may_report(&self) -> bool {
+            self.inner.may_report()
+        }
+    }
+
+    impl how_far::Pulse for LiveParentChild {
+        fn split(
+            &self,
+            execution: how_far::Execution,
+            parts: &[how_far::PhaseSpec<'_>],
+        ) -> Result<Vec<how_far::Child<'_>>, how_far::PlanError> {
+            self.inner.split(execution, parts)
+        }
+    }
+
+    impl how_far::ChildPulse for LiveParentChild {
+        fn finish(self: Box<Self>, outcome: how_far::Outcome) -> Result<(), how_far::PlanError> {
+            self.state
+                .outcomes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(ChildMeta {
+                    name: self.name,
+                    outcome: Some(outcome),
+                });
+            Ok(())
+        }
+    }
+
+    let config = GoodVideoConfig::new(128, 128, 8, 42);
+    let mut lookahead = LookaheadGoodEncoder::new(config).expect("init lookahead encoder");
+    lookahead.set_alt_ref_gop(4, 1).expect("enable alt-ref GOP");
+    let (mut y, u, v) = planes(&KeyFrameConfig::allintra_speed0(
+        128, 128, 8, false, 1, 1, 42,
+    ));
+    for value in 0..4 {
+        y[0] = value;
+        assert!(
+            lookahead
+                .encode(KeyFramePlanes::new(&y, &u, &v), &EncodeConfig::new())
+                .expect("buffer frame")
+                .is_none(),
+            "initial ARF window should still be buffered"
+        );
+    }
+
+    let state = Arc::new(LiveParentState {
+        outcomes: Mutex::new(Vec::new()),
+    });
+    let parent_pulse = LiveParentPulse {
+        state: Arc::clone(&state),
+        cancel_self: false,
+        one_shot_remaining: AtomicUsize::new(0),
+    };
+    y[0] = 4;
+    let err = lookahead
+        .encode(
+            KeyFramePlanes::new(&y, &u, &v),
+            &EncodeConfig::new().with_pulse(&parent_pulse),
+        )
+        .expect_err("child inter_frame timeout must not be masked by live parent");
+    assert_eq!(
+        *err.error(),
+        KeyFrameError::Cancelled(StopReason::TimedOut),
+        "child phase TimedOut must propagate as Cancelled(TimedOut)"
+    );
+
+    let outcomes = state
+        .outcomes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(
+        outcomes
+            .iter()
+            .any(|c| c.name == "inter_frame" && c.outcome == Some(how_far::Outcome::Cancelled)),
+        "expected cancelled inter_frame child outcome, got {:?}",
+        outcomes
+            .iter()
+            .map(|c| (&c.name, c.outcome))
+            .collect::<Vec<_>>()
+    );
+}

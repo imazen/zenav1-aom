@@ -62,18 +62,19 @@ pub(crate) fn with_stop_pulse<R>(
     f(wrapped.as_ref().map(|w| w as &dyn how_far::Pulse))
 }
 
-/// Latching [`enough::Stop`] adapter. A token is allowed to fire once and read
-/// `Ok(())` afterwards (for example a one-shot or poll-budget token), so any
-/// re-poll after an early unwind inside partition search must still observe
-/// the exact first [`enough::StopReason`].
-pub(crate) struct LatchedStop<'a> {
-    inner: &'a dyn enough::Stop,
+/// Latching [`how_far::Pulse`] adapter. Caches the first [`enough::StopReason`]
+/// observed from `inner.check()` so a one-shot/transient token stays latched
+/// across post-unwind re-polls, while forwarding progress, `split()`, and
+/// child `check()` policies intact so child-specific cancellation is never
+/// bypassed.
+pub(crate) struct LatchedPulse<P> {
+    inner: P,
     fired: std::sync::atomic::AtomicBool,
     reason: std::sync::Mutex<Option<enough::StopReason>>,
 }
 
-impl<'a> LatchedStop<'a> {
-    pub(crate) fn new(inner: &'a dyn enough::Stop) -> Self {
+impl<P> LatchedPulse<P> {
+    pub(crate) fn new(inner: P) -> Self {
         Self {
             inner,
             fired: std::sync::atomic::AtomicBool::new(false),
@@ -82,7 +83,8 @@ impl<'a> LatchedStop<'a> {
     }
 }
 
-impl enough::Stop for LatchedStop<'_> {
+impl<P: enough::Stop> enough::Stop for LatchedPulse<P> {
+    #[track_caller]
     fn check(&self) -> Result<(), enough::StopReason> {
         if self.fired.load(std::sync::atomic::Ordering::Acquire) {
             let reason = self
@@ -112,18 +114,140 @@ impl enough::Stop for LatchedStop<'_> {
     }
 }
 
-/// Wrap an optional [`how_far::Pulse`] with [`LatchedStop`] on the stack so
-/// one-shot `Stop`/`Pulse` tokens stay latched for the scope of `f`. `None`
-/// passes `None` with zero overhead.
+impl<P: how_far::Report> how_far::Report for LatchedPulse<P> {
+    #[track_caller]
+    fn advance(&self, completed: u64) {
+        self.inner.advance(completed);
+    }
+
+    fn may_report(&self) -> bool {
+        self.inner.may_report()
+    }
+}
+
+impl<P: how_far::Pulse> how_far::Pulse for LatchedPulse<P> {
+    #[track_caller]
+    fn record_issue(&self, error: how_far::PlanError) {
+        self.inner.record_issue(error);
+    }
+
+    fn split(
+        &self,
+        execution: how_far::Execution,
+        parts: &[how_far::PhaseSpec<'_>],
+    ) -> Result<Vec<how_far::Child<'_>>, how_far::PlanError> {
+        let children = self.inner.split(execution, parts)?;
+        Ok(children
+            .into_iter()
+            .map(|child| how_far::Child::new(LatchedChild(LatchedPulse::new(child))))
+            .collect())
+    }
+
+    fn start(&self) -> Result<(), how_far::PlanError> {
+        self.inner.start()
+    }
+
+    fn set_total(&self, total: how_far::Total) -> Result<(), how_far::PlanError> {
+        self.inner.set_total(total)
+    }
+
+    fn share(&self) -> Result<how_far::SharedPulse, how_far::PlanError> {
+        let shared = LatchedPulse::new(self.inner.share()?);
+        if self.fired.load(std::sync::atomic::Ordering::Acquire) {
+            let reason = self
+                .reason
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or(enough::StopReason::Cancelled);
+            *shared
+                .reason
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reason);
+            shared
+                .fired
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        Ok(how_far::SharedPulse::new(shared))
+    }
+}
+
+struct LatchedChild<'a>(LatchedPulse<how_far::Child<'a>>);
+
+impl enough::Stop for LatchedChild<'_> {
+    #[track_caller]
+    fn check(&self) -> Result<(), enough::StopReason> {
+        self.0.check()
+    }
+
+    fn may_stop(&self) -> bool {
+        self.0.may_stop()
+    }
+}
+
+impl how_far::Report for LatchedChild<'_> {
+    #[track_caller]
+    fn advance(&self, completed: u64) {
+        self.0.advance(completed);
+    }
+
+    fn may_report(&self) -> bool {
+        self.0.may_report()
+    }
+}
+
+impl how_far::Pulse for LatchedChild<'_> {
+    #[track_caller]
+    fn record_issue(&self, error: how_far::PlanError) {
+        self.0.record_issue(error);
+    }
+
+    fn split(
+        &self,
+        execution: how_far::Execution,
+        parts: &[how_far::PhaseSpec<'_>],
+    ) -> Result<Vec<how_far::Child<'_>>, how_far::PlanError> {
+        self.0.split(execution, parts)
+    }
+
+    fn start(&self) -> Result<(), how_far::PlanError> {
+        self.0.start()
+    }
+
+    fn set_total(&self, total: how_far::Total) -> Result<(), how_far::PlanError> {
+        self.0.set_total(total)
+    }
+
+    fn share(&self) -> Result<how_far::SharedPulse, how_far::PlanError> {
+        self.0.share()
+    }
+}
+
+impl how_far::ChildPulse for LatchedChild<'_> {
+    fn complete_inferred(self: Box<Self>, outcome: how_far::Outcome) {
+        self.0.inner.complete_inferred(outcome);
+    }
+
+    fn complete_as(self: Box<Self>, outcome: how_far::Outcome) {
+        how_far::Complete::complete_as(self.0.inner, outcome);
+    }
+
+    fn finish(self: Box<Self>, outcome: how_far::Outcome) -> Result<(), how_far::PlanError> {
+        self.0.inner.finish(outcome)
+    }
+}
+
+/// Wrap an optional [`how_far::Pulse`] with [`LatchedPulse`] on the stack so
+/// one-shot `Stop`/`Pulse` tokens stay latched for the scope of `f` without
+/// bypassing child phase cancellation policies. `None` passes `None` with
+/// zero overhead.
 pub(crate) fn with_latched_pulse<R>(
     pulse: Option<&dyn how_far::Pulse>,
     f: impl FnOnce(Option<&dyn how_far::Pulse>) -> R,
 ) -> R {
     match pulse {
         Some(p) => {
-            let latched = LatchedStop::new(p);
-            let latched_pulse = how_far::WithStop::replacing_borrowed(p, &latched);
-            f(Some(&latched_pulse))
+            let latched = LatchedPulse::new(p);
+            f(Some(&latched))
         }
         None => f(None),
     }
