@@ -2078,6 +2078,35 @@ pub fn pack_tile_lr_pulse<'a>(
     sb_mi: i32,
     sb_size: usize,
     lr: Option<&LrPackParams<'_>>,
+    inter_cdfs: Option<&mut crate::inter_costs::InterFrameCdfs>,
+    stop: Option<&'a dyn how_far::Pulse>,
+    motion: Option<([i8; 8], &mut Vec<aom_dsp::entropy::motion_field::MvRefCell>)>,
+) -> Result<Vec<SbTree>, enough::StopReason> {
+    crate::with_latched_pulse(stop, |latched| {
+        pack_tile_lr_pulse_inner(
+            enc, env, pick_cfg, pack_cfg, kf, recon_y, recon_u, recon_v, mi_row0, mi_col0,
+            n_sb_rows, n_sb_cols, sb_mi, sb_size, lr, inter_cdfs, latched, motion,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_tile_lr_pulse_inner<'a>(
+    enc: &mut OdEcEnc,
+    env: &SbEncodeEnv<'a>,
+    pick_cfg: &PickFrameCfg,
+    pack_cfg: &PackCfg,
+    kf: &mut KfFrameContext,
+    recon_y: &mut [u16],
+    recon_u: &mut [u16],
+    recon_v: &mut [u16],
+    mi_row0: i32,
+    mi_col0: i32,
+    n_sb_rows: i32,
+    n_sb_cols: i32,
+    sb_mi: i32,
+    sb_size: usize,
+    lr: Option<&LrPackParams<'_>>,
     mut inter_cdfs: Option<&mut crate::inter_costs::InterFrameCdfs>,
     stop: Option<&'a dyn how_far::Pulse>,
     motion: Option<([i8; 8], &mut Vec<aom_dsp::entropy::motion_field::MvRefCell>)>,

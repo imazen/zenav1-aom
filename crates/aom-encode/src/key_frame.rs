@@ -3046,9 +3046,9 @@ impl<'a> EncodeConfig<'a> {
         self
     }
 
-    /// Resolve the configured `pulse` and/or `stop` into a single borrowed
-    /// `Option<&dyn how_far::Pulse>` without heap allocation, passing `None`
-    /// when neither can stop or report.
+    /// Resolve the configured `pulse` and/or `stop` into a single borrowed,
+    /// latched `Option<&dyn how_far::Pulse>` without heap allocation, passing
+    /// `None` when neither can stop or report.
     pub(crate) fn with_resolved_pulse<R>(
         &self,
         f: impl FnOnce(Option<&dyn how_far::Pulse>) -> R,
@@ -3057,13 +3057,13 @@ impl<'a> EncodeConfig<'a> {
         match (self.pulse, self.stop) {
             (Some(pulse), Some(stop)) => {
                 let combined = how_far::WithStop::borrowed(pulse, stop);
-                f(Some(&combined))
+                crate::with_latched_pulse(Some(&combined), f)
             }
-            (Some(pulse), None) => f(pulse.live()),
+            (Some(pulse), None) => crate::with_latched_pulse(pulse.live(), f),
             (None, Some(stop)) => {
                 if stop.may_stop() {
                     let wrapped = how_far::StopOnly::borrowed(stop);
-                    f(Some(&wrapped))
+                    crate::with_latched_pulse(Some(&wrapped), f)
                 } else {
                     f(None)
                 }
@@ -3177,58 +3177,6 @@ impl enough::Stop for Deadline {
         } else {
             Ok(())
         }
-    }
-}
-
-/// Latching [`enough::Stop`] adapter. A token is allowed to fire exactly
-/// once and read `Ok` afterwards (a poll-budget token is the canonical
-/// example), and post-walk re-polls can therefore never be the
-/// cancellation test — only the walk's own result could be, which for a
-/// partial tree is ambiguous. Cache the first `Err` instead: every later
-/// poll in the frame walk sees it, and a fired token always reaches
-/// [`encode_key_frame_with`]'s `Result` as `Cancelled`.
-struct LatchedStop<'a> {
-    inner: &'a dyn enough::Stop,
-    fired: std::sync::atomic::AtomicBool,
-    reason: std::sync::Mutex<Option<enough::StopReason>>,
-}
-
-impl<'a> LatchedStop<'a> {
-    fn new(inner: &'a dyn enough::Stop) -> Self {
-        Self {
-            inner,
-            fired: std::sync::atomic::AtomicBool::new(false),
-            reason: std::sync::Mutex::new(None),
-        }
-    }
-}
-
-impl enough::Stop for LatchedStop<'_> {
-    fn check(&self) -> Result<(), enough::StopReason> {
-        if self.fired.load(std::sync::atomic::Ordering::Acquire) {
-            let reason = self
-                .reason
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .unwrap_or(enough::StopReason::Cancelled);
-            return Err(reason);
-        }
-        match self.inner.check() {
-            Err(e) => {
-                let mut guard = self
-                    .reason
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let first = *guard.get_or_insert(e);
-                drop(guard);
-                self.fired.store(true, std::sync::atomic::Ordering::Release);
-                Err(first)
-            }
-            ok => ok,
-        }
-    }
-    fn may_stop(&self) -> bool {
-        self.inner.may_stop()
     }
 }
 
@@ -3468,33 +3416,17 @@ fn encode_key_frame_impl(
     // the exact first `StopReason`. `None` stays `None` — byte-inert for
     // non-stop/non-reporting callers.
     opts.with_resolved_pulse(|resolved_pulse| {
-        if let Some(p) = resolved_pulse {
-            let latched = LatchedStop::new(p);
-            let latched_pulse = how_far::WithStop::replacing_borrowed(p, &latched);
-            encode_key_frame_body(
-                planes,
-                cfg,
-                opts,
-                seq,
-                low_complexity_decode,
-                keep_reference,
-                tpl,
-                unfiltered_luma,
-                Some(&latched_pulse),
-            )
-        } else {
-            encode_key_frame_body(
-                planes,
-                cfg,
-                opts,
-                seq,
-                low_complexity_decode,
-                keep_reference,
-                tpl,
-                unfiltered_luma,
-                None,
-            )
-        }
+        encode_key_frame_body(
+            planes,
+            cfg,
+            opts,
+            seq,
+            low_complexity_decode,
+            keep_reference,
+            tpl,
+            unfiltered_luma,
+            resolved_pulse,
+        )
     })
 }
 

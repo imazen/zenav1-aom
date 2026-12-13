@@ -22,7 +22,7 @@ use aom_encode::key_frame::{
     Deadline, EncodeConfig, KeyFrameConfig, KeyFrameError, KeyFramePlanes, encode_key_frame,
     encode_key_frame_with,
 };
-use aom_encode::video::{GoodVideoConfig, LookaheadGoodEncoder};
+use aom_encode::video::{GoodVideoConfig, LookaheadGoodEncoder, LowDelayGoodEncoder};
 use enough::{Stop, StopReason};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -888,4 +888,94 @@ fn arf_group_pulse_splits_keyframe_from_inter_frames() {
         (final_frac - 1.0).abs() < 1e-12,
         "parent progress must reach 100% once all frames in the ARF group finish (got {final_frac})"
     );
+}
+
+#[test]
+fn lowdelay_inter_one_shot_stop_and_pulse_latch_timed_out_at_partition_root() {
+    struct FireOnceTimedOut(AtomicUsize);
+    impl Stop for FireOnceTimedOut {
+        fn check(&self) -> Result<(), StopReason> {
+            if self.0.fetch_sub(1, Ordering::Relaxed) == 0 {
+                Err(StopReason::TimedOut)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    struct FireOncePulse(AtomicUsize);
+    impl how_far::Stop for FireOncePulse {
+        fn check(&self) -> Result<(), StopReason> {
+            if self.0.fetch_sub(1, Ordering::Relaxed) == 0 {
+                Err(StopReason::TimedOut)
+            } else {
+                Ok(())
+            }
+        }
+    }
+    impl how_far::Report for FireOncePulse {
+        fn advance(&self, _n: u64) {}
+        fn may_report(&self) -> bool {
+            false
+        }
+    }
+    impl how_far::Pulse for FireOncePulse {
+        fn split(
+            &self,
+            _execution: how_far::Execution,
+            _parts: &[how_far::PhaseSpec<'_>],
+        ) -> Result<Vec<how_far::Child<'_>>, how_far::PlanError> {
+            Err(how_far::PlanError::Unsupported)
+        }
+    }
+
+    let cfg = GoodVideoConfig::new(64, 64, 8, 32);
+    let plane_cfg = KeyFrameConfig::allintra_speed0(64, 64, 8, false, 1, 1, 32);
+    let (y, u, v) = planes(&plane_cfg);
+    let mut y2 = y.clone();
+    for px in &mut y2 {
+        *px = px.saturating_add(7) & 0xff;
+    }
+
+    let mut enc = LowDelayGoodEncoder::new(cfg).expect("init low-delay encoder");
+    let _kf = enc
+        .encode(KeyFramePlanes::new(&y, &u, &v), &EncodeConfig::new())
+        .expect("keyframe must encode");
+
+    // Poll 0 hits opts.check_stop(), poll 1 hits the SB-loop poll in
+    // pack_tile_lr_pulse, poll 2 hits the root rd_pick_partition_real poll
+    // (partition_pick.rs:3671), and later polls hit deeper nodes. Every
+    // one-shot fire must return Cancelled(TimedOut) rather than hitting the
+    // `found` assert in pack.rs after a transient Ok(()).
+    for fire_on_poll in 0..=8 {
+        let stop = FireOnceTimedOut(AtomicUsize::new(fire_on_poll));
+        let err = enc
+            .encode(
+                KeyFramePlanes::new(&y2, &u, &v),
+                &EncodeConfig::new().with_stop(&stop),
+            )
+            .expect_err("one-shot Stop must cancel inter encode");
+        assert_eq!(
+            *err.error(),
+            KeyFrameError::Cancelled(StopReason::TimedOut),
+            "one-shot Stop at poll {fire_on_poll} must return Cancelled(TimedOut)"
+        );
+
+        let pulse = FireOncePulse(AtomicUsize::new(fire_on_poll));
+        let err = enc
+            .encode(
+                KeyFramePlanes::new(&y2, &u, &v),
+                &EncodeConfig::new().with_pulse(&pulse),
+            )
+            .expect_err("one-shot Pulse must cancel inter encode");
+        assert_eq!(
+            *err.error(),
+            KeyFrameError::Cancelled(StopReason::TimedOut),
+            "one-shot Pulse at poll {fire_on_poll} must return Cancelled(TimedOut)"
+        );
+    }
+
+    let _inter = enc
+        .encode(KeyFramePlanes::new(&y2, &u, &v), &EncodeConfig::new())
+        .expect("encoder state must remain usable after cancelled inter encodes");
 }

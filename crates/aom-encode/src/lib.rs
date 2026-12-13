@@ -62,6 +62,73 @@ pub(crate) fn with_stop_pulse<R>(
     f(wrapped.as_ref().map(|w| w as &dyn how_far::Pulse))
 }
 
+/// Latching [`enough::Stop`] adapter. A token is allowed to fire once and read
+/// `Ok(())` afterwards (for example a one-shot or poll-budget token), so any
+/// re-poll after an early unwind inside partition search must still observe
+/// the exact first [`enough::StopReason`].
+pub(crate) struct LatchedStop<'a> {
+    inner: &'a dyn enough::Stop,
+    fired: std::sync::atomic::AtomicBool,
+    reason: std::sync::Mutex<Option<enough::StopReason>>,
+}
+
+impl<'a> LatchedStop<'a> {
+    pub(crate) fn new(inner: &'a dyn enough::Stop) -> Self {
+        Self {
+            inner,
+            fired: std::sync::atomic::AtomicBool::new(false),
+            reason: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+impl enough::Stop for LatchedStop<'_> {
+    fn check(&self) -> Result<(), enough::StopReason> {
+        if self.fired.load(std::sync::atomic::Ordering::Acquire) {
+            let reason = self
+                .reason
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or(enough::StopReason::Cancelled);
+            return Err(reason);
+        }
+        match self.inner.check() {
+            Err(e) => {
+                let mut guard = self
+                    .reason
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let first = *guard.get_or_insert(e);
+                drop(guard);
+                self.fired.store(true, std::sync::atomic::Ordering::Release);
+                Err(first)
+            }
+            ok => ok,
+        }
+    }
+
+    fn may_stop(&self) -> bool {
+        self.inner.may_stop()
+    }
+}
+
+/// Wrap an optional [`how_far::Pulse`] with [`LatchedStop`] on the stack so
+/// one-shot `Stop`/`Pulse` tokens stay latched for the scope of `f`. `None`
+/// passes `None` with zero overhead.
+pub(crate) fn with_latched_pulse<R>(
+    pulse: Option<&dyn how_far::Pulse>,
+    f: impl FnOnce(Option<&dyn how_far::Pulse>) -> R,
+) -> R {
+    match pulse {
+        Some(p) => {
+            let latched = LatchedStop::new(p);
+            let latched_pulse = how_far::WithStop::replacing_borrowed(p, &latched);
+            f(Some(&latched_pulse))
+        }
+        None => f(None),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The still and video entry points are always available. The implementation
 // modules are public under `__internals` for workspace consumers and tests.
