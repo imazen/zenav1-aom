@@ -131,7 +131,7 @@ use aom_dsp::entropy::obu::write_obu_header;
 use aom_dsp::entropy::partition::KfFrameContext;
 use aom_dsp::entropy::wb::WriteBitBuffer;
 use aom_dsp::loopfilter::frame::{
-    LfFrameBuf, LfMiGrid, LfParams, loop_filter_frame_opt_stop, loop_filter_frame_u8_opt_stop,
+    LfFrameBuf, LfMiGrid, LfParams, loop_filter_frame_opt_pulse, loop_filter_frame_u8_opt_pulse,
 };
 use aom_dsp::quant::av1_dc_quant_qtx;
 use aom_dsp::quant::{Dequants, Quants, av1_build_quantizer, set_q_index};
@@ -4810,7 +4810,7 @@ fn encode_key_frame_body(
                         ss_x: cfg.ss_x,
                         ss_y: cfg.ss_y,
                     };
-                    loop_filter_frame_u8_opt_stop(
+                    loop_filter_frame_u8_opt_pulse(
                         &mut buf8,
                         &grid,
                         &params,
@@ -4861,7 +4861,7 @@ fn encode_key_frame_body(
                             ss_y: cfg.ss_y,
                             bd: i32::from(bd),
                         };
-                        loop_filter_frame_opt_stop(
+                        loop_filter_frame_opt_pulse(
                             &mut buf,
                             &grid,
                             &params,

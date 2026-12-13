@@ -1023,8 +1023,8 @@ pub fn loop_filter_frame_opt(
 }
 
 /// [`loop_filter_frame_opt`] with a cooperative [`how_far::Pulse`] — the
-/// encoder-side `lpf_opt` walk's counterpart of [`loop_filter_frame_stop`].
-pub fn loop_filter_frame_opt_stop(
+/// encoder-side `lpf_opt` walk's counterpart of [`loop_filter_frame_pulse`].
+pub fn loop_filter_frame_opt_pulse(
     buf: &mut LfFrameBuf,
     grid: &LfMiGrid,
     p: &LfParams,
@@ -1033,6 +1033,21 @@ pub fn loop_filter_frame_opt_stop(
     pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<(), enough::StopReason> {
     loop_filter_frame_impl(buf, grid, p, plane_start, plane_end, pulse, true)
+}
+
+/// [`loop_filter_frame_opt`] with a cooperative [`enough::Stop`] token — the
+/// encoder-side `lpf_opt` walk's counterpart of [`loop_filter_frame_stop`].
+pub fn loop_filter_frame_opt_stop(
+    buf: &mut LfFrameBuf,
+    grid: &LfMiGrid,
+    p: &LfParams,
+    plane_start: usize,
+    plane_end: usize,
+    stop: Option<&dyn enough::Stop>,
+) -> Result<(), enough::StopReason> {
+    with_stop_pulse(stop, |pulse| {
+        loop_filter_frame_opt_pulse(buf, grid, p, plane_start, plane_end, pulse)
+    })
 }
 
 /// [`loop_filter_frame`] with a cooperative [`how_far::Pulse`] polled once per
@@ -1045,7 +1060,7 @@ pub fn loop_filter_frame_opt_stop(
 /// (`benchmarks/decode_cancel_latency_2026-08-06.*`). Returns
 /// `Err(StopReason)` with the frame left PARTIALLY filtered — the caller must
 /// discard the reconstruction, which is what a cancelled decode does anyway.
-pub fn loop_filter_frame_stop(
+pub fn loop_filter_frame_pulse(
     buf: &mut LfFrameBuf,
     grid: &LfMiGrid,
     p: &LfParams,
@@ -1054,6 +1069,30 @@ pub fn loop_filter_frame_stop(
     pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<(), enough::StopReason> {
     loop_filter_frame_impl(buf, grid, p, plane_start, plane_end, pulse, false)
+}
+
+/// [`loop_filter_frame`] with a cooperative [`enough::Stop`] token polled once
+/// per 32-mi (128-pixel) superblock-row strip — delegates to
+/// [`loop_filter_frame_pulse`] via [`how_far::StopOnly`].
+pub fn loop_filter_frame_stop(
+    buf: &mut LfFrameBuf,
+    grid: &LfMiGrid,
+    p: &LfParams,
+    plane_start: usize,
+    plane_end: usize,
+    stop: Option<&dyn enough::Stop>,
+) -> Result<(), enough::StopReason> {
+    with_stop_pulse(stop, |pulse| {
+        loop_filter_frame_pulse(buf, grid, p, plane_start, plane_end, pulse)
+    })
+}
+
+fn with_stop_pulse<R>(
+    stop: Option<&dyn enough::Stop>,
+    f: impl FnOnce(Option<&dyn how_far::Pulse>) -> R,
+) -> R {
+    let wrapped = stop.map(how_far::StopOnly::borrowed);
+    f(wrapped.as_ref().map(|w| w as &dyn how_far::Pulse))
 }
 
 /// Shared `loop_filter_rows` walk behind [`loop_filter_frame`],
@@ -1403,8 +1442,8 @@ pub fn loop_filter_frame_u8_opt(
 }
 
 /// [`loop_filter_frame_u8_opt`] with a cooperative [`how_far::Pulse`] — the
-/// encoder-side `lpf_opt` walk's counterpart of [`loop_filter_frame_u8_stop`].
-pub fn loop_filter_frame_u8_opt_stop(
+/// encoder-side `lpf_opt` walk's counterpart of [`loop_filter_frame_u8_pulse`].
+pub fn loop_filter_frame_u8_opt_pulse(
     buf: &mut LfFrameBufU8,
     grid: &LfMiGrid,
     p: &LfParams,
@@ -1415,10 +1454,25 @@ pub fn loop_filter_frame_u8_opt_stop(
     loop_filter_frame_u8_impl(buf, grid, p, plane_start, plane_end, pulse, true)
 }
 
+/// [`loop_filter_frame_u8_opt`] with a cooperative [`enough::Stop`] token — the
+/// encoder-side `lpf_opt` walk's counterpart of [`loop_filter_frame_u8_stop`].
+pub fn loop_filter_frame_u8_opt_stop(
+    buf: &mut LfFrameBufU8,
+    grid: &LfMiGrid,
+    p: &LfParams,
+    plane_start: usize,
+    plane_end: usize,
+    stop: Option<&dyn enough::Stop>,
+) -> Result<(), enough::StopReason> {
+    with_stop_pulse(stop, |pulse| {
+        loop_filter_frame_u8_opt_pulse(buf, grid, p, plane_start, plane_end, pulse)
+    })
+}
+
 /// [`loop_filter_frame_u8`] with a cooperative [`how_far::Pulse`] polled once
-/// per 32-mi strip — the lowbd twin of [`loop_filter_frame_stop`], and the one
+/// per 32-mi strip — the lowbd twin of [`loop_filter_frame_pulse`], and the one
 /// the bd8 decode path (every 8-bit stream) actually takes.
-pub fn loop_filter_frame_u8_stop(
+pub fn loop_filter_frame_u8_pulse(
     buf: &mut LfFrameBufU8,
     grid: &LfMiGrid,
     p: &LfParams,
@@ -1427,6 +1481,22 @@ pub fn loop_filter_frame_u8_stop(
     pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<(), enough::StopReason> {
     loop_filter_frame_u8_impl(buf, grid, p, plane_start, plane_end, pulse, false)
+}
+
+/// [`loop_filter_frame_u8`] with a cooperative [`enough::Stop`] token polled
+/// once per 32-mi strip — delegates to [`loop_filter_frame_u8_pulse`] via
+/// [`how_far::StopOnly`].
+pub fn loop_filter_frame_u8_stop(
+    buf: &mut LfFrameBufU8,
+    grid: &LfMiGrid,
+    p: &LfParams,
+    plane_start: usize,
+    plane_end: usize,
+    stop: Option<&dyn enough::Stop>,
+) -> Result<(), enough::StopReason> {
+    with_stop_pulse(stop, |pulse| {
+        loop_filter_frame_u8_pulse(buf, grid, p, plane_start, plane_end, pulse)
+    })
 }
 
 /// Shared walk behind [`loop_filter_frame_u8`], [`loop_filter_frame_u8_opt`]
@@ -1514,6 +1584,91 @@ mod geometry_agreement {
             super::TX_SIZE_HIGH => crate::blocksize::TX_SIZE_HIGH,
             super::TX_SIZE_WIDE_UNIT => crate::blocksize::TX_SIZE_WIDE_UNIT,
             super::TX_SIZE_HIGH_UNIT => crate::blocksize::TX_SIZE_HIGH_UNIT,
+        );
+    }
+}
+
+#[cfg(test)]
+mod stop_compat {
+    use super::*;
+
+    struct CancelImmediately;
+    impl enough::Stop for CancelImmediately {
+        fn check(&self) -> Result<(), enough::StopReason> {
+            Err(enough::StopReason::Cancelled)
+        }
+    }
+
+    #[test]
+    fn loop_filter_frame_stop_accepts_dyn_stop_and_cancels() {
+        let mi_cols = 16usize;
+        let mi_rows = 16usize;
+        let mi = vec![LfMi::default(); mi_cols * mi_rows];
+        let grid = LfMiGrid {
+            mi: &mi,
+            stride: mi_cols,
+            mi_rows: mi_rows as i32,
+            mi_cols: mi_cols as i32,
+        };
+        let p = LfParams {
+            filter_level: [12, 12],
+            ..Default::default()
+        };
+        let mut y = vec![128u16; 64 * 64];
+        let mut u = vec![128u16; 32 * 32];
+        let mut v = vec![128u16; 32 * 32];
+        let mut buf = LfFrameBuf {
+            y: &mut y,
+            y_stride: 64,
+            u: &mut u,
+            v: &mut v,
+            uv_stride: 32,
+            crop_width: 64,
+            crop_height: 64,
+            ss_x: 1,
+            ss_y: 1,
+            bd: 8,
+        };
+        let stop: &dyn enough::Stop = &CancelImmediately;
+        assert_eq!(
+            loop_filter_frame_stop(&mut buf, &grid, &p, 0, 3, Some(stop)),
+            Err(enough::StopReason::Cancelled)
+        );
+        assert_eq!(
+            loop_filter_frame_opt_stop(&mut buf, &grid, &p, 0, 3, Some(stop)),
+            Err(enough::StopReason::Cancelled)
+        );
+        let ok_stop: &dyn enough::Stop = &enough::Unstoppable;
+        assert_eq!(
+            loop_filter_frame_stop(&mut buf, &grid, &p, 0, 3, Some(ok_stop)),
+            Ok(())
+        );
+
+        let mut y8 = vec![128u8; 64 * 64];
+        let mut u8p = vec![128u8; 32 * 32];
+        let mut v8 = vec![128u8; 32 * 32];
+        let mut buf8 = LfFrameBufU8 {
+            y: &mut y8,
+            y_stride: 64,
+            u: &mut u8p,
+            v: &mut v8,
+            uv_stride: 32,
+            crop_width: 64,
+            crop_height: 64,
+            ss_x: 1,
+            ss_y: 1,
+        };
+        assert_eq!(
+            loop_filter_frame_u8_stop(&mut buf8, &grid, &p, 0, 3, Some(stop)),
+            Err(enough::StopReason::Cancelled)
+        );
+        assert_eq!(
+            loop_filter_frame_u8_opt_stop(&mut buf8, &grid, &p, 0, 3, Some(stop)),
+            Err(enough::StopReason::Cancelled)
+        );
+        assert_eq!(
+            loop_filter_frame_u8_stop(&mut buf8, &grid, &p, 0, 3, Some(ok_stop)),
+            Ok(())
         );
     }
 }

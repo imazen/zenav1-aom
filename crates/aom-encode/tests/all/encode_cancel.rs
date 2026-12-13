@@ -577,3 +577,315 @@ fn pulse_latch_preserves_timed_out_and_combines_with_stop() {
         "cancelled encode must mark active phase Cancelled"
     );
 }
+
+#[test]
+fn arf_group_pulse_splits_keyframe_from_inter_frames() {
+    use std::sync::{Arc, Mutex};
+
+    struct TreeNode {
+        name: String,
+        weight: u64,
+        total: how_far::Total,
+        completed: u64,
+        branched: bool,
+        outcome: Option<how_far::Outcome>,
+        children: Vec<Arc<Mutex<TreeNode>>>,
+    }
+
+    impl TreeNode {
+        fn new(name: &str, weight: u64, total: how_far::Total) -> Self {
+            Self {
+                name: name.to_string(),
+                weight,
+                total,
+                completed: 0,
+                branched: false,
+                outcome: None,
+                children: Vec::new(),
+            }
+        }
+
+        fn fraction(&self) -> Option<f64> {
+            if matches!(
+                self.outcome,
+                Some(how_far::Outcome::Succeeded | how_far::Outcome::Skipped)
+            ) {
+                return Some(1.0);
+            }
+            if self.children.is_empty() {
+                return match self.total {
+                    how_far::Total::Exact(n) if n > 0 => {
+                        Some((self.completed as f64 / n as f64).clamp(0.0, 1.0))
+                    }
+                    how_far::Total::Estimated(n) if n > 0 => {
+                        Some((self.completed as f64 / n as f64).clamp(0.0, 1.0))
+                    }
+                    _ => None,
+                };
+            }
+            let sum: f64 = self
+                .children
+                .iter()
+                .map(|c| {
+                    c.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .weight as f64
+                })
+                .sum();
+            let mut acc = 0.0;
+            for child in &self.children {
+                let guard = child
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                acc += (guard.weight as f64 / sum) * guard.fraction().unwrap_or(0.0);
+            }
+            Some(acc.clamp(0.0, 1.0))
+        }
+    }
+
+    struct TreeState {
+        root: Arc<Mutex<TreeNode>>,
+        issues: Mutex<Vec<how_far::PlanError>>,
+        discarded_reports: AtomicUsize,
+        fraction_after_key_frame: Mutex<Option<f64>>,
+    }
+
+    struct TreeNodePulse {
+        state: Arc<TreeState>,
+        node: Arc<Mutex<TreeNode>>,
+    }
+
+    impl Stop for TreeNodePulse {
+        fn check(&self) -> Result<(), StopReason> {
+            Ok(())
+        }
+        fn may_stop(&self) -> bool {
+            false
+        }
+    }
+
+    impl how_far::Report for TreeNodePulse {
+        fn advance(&self, completed: u64) {
+            let mut guard = self
+                .node
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.branched {
+                self.state.discarded_reports.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            guard.completed = guard.completed.saturating_add(completed);
+        }
+        fn may_report(&self) -> bool {
+            !self
+                .node
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .branched
+        }
+    }
+
+    impl how_far::Pulse for TreeNodePulse {
+        fn record_issue(&self, error: how_far::PlanError) {
+            self.state
+                .issues
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(error);
+        }
+
+        fn split(
+            &self,
+            _execution: how_far::Execution,
+            parts: &[how_far::PhaseSpec<'_>],
+        ) -> Result<Vec<how_far::Child<'_>>, how_far::PlanError> {
+            how_far::PhaseSpec::validate_split(parts)?;
+            let mut guard = self
+                .node
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.branched || guard.outcome.is_some() {
+                return Err(how_far::PlanError::AlreadyInUse);
+            }
+            guard.branched = true;
+            let mut children = Vec::with_capacity(parts.len());
+            for part in parts {
+                let child_node = Arc::new(Mutex::new(TreeNode::new(
+                    part.name,
+                    part.weight,
+                    part.total,
+                )));
+                guard.children.push(Arc::clone(&child_node));
+                children.push(how_far::Child::new(TreeNodePulse {
+                    state: Arc::clone(&self.state),
+                    node: child_node,
+                }));
+            }
+            Ok(children)
+        }
+    }
+
+    impl how_far::ChildPulse for TreeNodePulse {
+        fn finish(self: Box<Self>, outcome: how_far::Outcome) -> Result<(), how_far::PlanError> {
+            let name = {
+                let mut guard = self
+                    .node
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.outcome = Some(outcome);
+                guard.name.clone()
+            };
+            if name == "key_frame" {
+                let root_frac = self
+                    .state
+                    .root
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .fraction()
+                    .unwrap_or(0.0);
+                *self
+                    .state
+                    .fraction_after_key_frame
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(root_frac);
+            }
+            Ok(())
+        }
+    }
+
+    let make_encoder = || {
+        let config = GoodVideoConfig::new(128, 128, 8, 42);
+        let mut encoder = LookaheadGoodEncoder::new(config).unwrap();
+        encoder.set_alt_ref_gop(4, 1).unwrap();
+        let (mut y, u, v) = planes(&KeyFrameConfig::allintra_speed0(
+            128, 128, 8, false, 1, 1, 42,
+        ));
+        for value in 0..4 {
+            y[0] = value;
+            let frame = KeyFramePlanes::new(&y, &u, &v);
+            assert!(
+                encoder
+                    .encode(frame, &EncodeConfig::new())
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        (encoder, y, u, v)
+    };
+
+    let (mut baseline, y_b, u_b, v_b) = make_encoder();
+    let baseline_unit = baseline
+        .encode(KeyFramePlanes::new(&y_b, &u_b, &v_b), &EncodeConfig::new())
+        .unwrap()
+        .unwrap();
+
+    let (mut tracked, y_t, u_t, v_t) = make_encoder();
+    let root = Arc::new(Mutex::new(TreeNode::new(
+        "arf_group",
+        1,
+        how_far::Total::Unknown,
+    )));
+    let state = Arc::new(TreeState {
+        root: Arc::clone(&root),
+        issues: Mutex::new(Vec::new()),
+        discarded_reports: AtomicUsize::new(0),
+        fraction_after_key_frame: Mutex::new(None),
+    });
+    let root_pulse = TreeNodePulse {
+        state: Arc::clone(&state),
+        node: Arc::clone(&root),
+    };
+
+    let tracked_unit = tracked
+        .encode(
+            KeyFramePlanes::new(&y_t, &u_t, &v_t),
+            &EncodeConfig::new().with_pulse(&root_pulse),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(tracked_unit, baseline_unit, "Pulse must be byte-inert");
+
+    let issues = state
+        .issues
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert!(
+        issues.is_empty(),
+        "unexpected ARF group pulse protocol issues: {issues:?}"
+    );
+    assert_eq!(
+        state.discarded_reports.load(Ordering::Relaxed),
+        0,
+        "inter-frame reports must not be discarded by a branched parent"
+    );
+
+    let after_kf = state
+        .fraction_after_key_frame
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .expect("key_frame child phase must complete");
+    assert!(
+        after_kf < 1.0,
+        "parent progress must stay below 100% after key_frame finishes while inter frames remain (got {after_kf})"
+    );
+
+    let root_guard = root
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let child_names: Vec<String> = root_guard
+        .children
+        .iter()
+        .map(|c| {
+            c.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .name
+                .clone()
+        })
+        .collect();
+    assert_eq!(
+        child_names[0], "key_frame",
+        "first ARF child must be key_frame, got {child_names:?}"
+    );
+    assert!(
+        child_names.len() >= 5,
+        "ARF group must create dedicated child branches for keyframe and subsequent inter frames, got {child_names:?}"
+    );
+    let kf_sub_names: Vec<String> = root_guard.children[0]
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .children
+        .iter()
+        .map(|c| {
+            c.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .name
+                .clone()
+        })
+        .collect();
+    assert_eq!(
+        kf_sub_names,
+        vec!["tile_search", "loop_filter", "cdef", "restoration", "pack"]
+    );
+    for child in &root_guard.children {
+        let guard = child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            matches!(
+                guard.outcome,
+                Some(how_far::Outcome::Succeeded | how_far::Outcome::Skipped)
+            ),
+            "ARF child {} did not finish cleanly: {:?}",
+            guard.name,
+            guard.outcome
+        );
+    }
+    let final_frac = root_guard
+        .fraction()
+        .expect("completed ARF group must report a fraction");
+    assert!(
+        (final_frac - 1.0).abs() < 1e-12,
+        "parent progress must reach 100% once all frames in the ARF group finish (got {final_frac})"
+    );
+}

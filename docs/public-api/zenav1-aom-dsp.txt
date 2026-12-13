@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenav1-aom-dsp.txt 1877 lines (supported surface) | zenav1-aom-dsp.features.txt 0 added (features: avx512,census,rayon,trace-env) | zenav1-aom-dsp.internal.txt 133 lines (78 hidden + 89 excluded-feature)
+# files: zenav1-aom-dsp.txt 1881 lines (supported surface) | zenav1-aom-dsp.features.txt 0 added (features: avx512,census,rayon,trace-env) | zenav1-aom-dsp.internal.txt 133 lines (78 hidden + 89 excluded-feature)
 # arch-unique surface: x86_64 2
 
 ## summary
@@ -15,7 +15,7 @@
 #   pub types (struct/enum/trait/alias)       101
 #   pub consts/statics                        212
 #   pub macros                                  4
-#   free functions                            553
+#   free functions                            557
 #   inherent methods                          107
 #   struct fields                             730
 #   enum variants                              39
@@ -25,9 +25,9 @@
 #
 # per-module pub lines:
 #   (root)                            8
-#   aom_dsp                        1795
+#   aom_dsp                        1799
 
-## items (1794 lines)
+## items (1798 lines)
 
 pub mod aom_dsp
 pub mod aom_dsp::blocksize
@@ -1457,12 +1457,16 @@ pub const aom_dsp::loopfilter::frame::MODE_LF_LUT: [u8; 25]
 pub fn aom_dsp::loopfilter::frame::lf_frame_init(&aom_dsp::loopfilter::frame::LfParams, usize, usize) -> aom_dsp::loopfilter::frame::LfInfo
 pub fn aom_dsp::loopfilter::frame::loop_filter_frame(&mut aom_dsp::loopfilter::frame::LfFrameBuf<'_>, &aom_dsp::loopfilter::frame::LfMiGrid<'_>, &aom_dsp::loopfilter::frame::LfParams, usize, usize)
 pub fn aom_dsp::loopfilter::frame::loop_filter_frame_opt(&mut aom_dsp::loopfilter::frame::LfFrameBuf<'_>, &aom_dsp::loopfilter::frame::LfMiGrid<'_>, &aom_dsp::loopfilter::frame::LfParams, usize, usize)
-pub fn aom_dsp::loopfilter::frame::loop_filter_frame_opt_stop(&mut aom_dsp::loopfilter::frame::LfFrameBuf<'_>, &aom_dsp::loopfilter::frame::LfMiGrid<'_>, &aom_dsp::loopfilter::frame::LfParams, usize, usize, core::option::Option<&dyn how_far::pulse::Pulse>) -> core::result::Result<(), enough::reason::StopReason>
-pub fn aom_dsp::loopfilter::frame::loop_filter_frame_stop(&mut aom_dsp::loopfilter::frame::LfFrameBuf<'_>, &aom_dsp::loopfilter::frame::LfMiGrid<'_>, &aom_dsp::loopfilter::frame::LfParams, usize, usize, core::option::Option<&dyn how_far::pulse::Pulse>) -> core::result::Result<(), enough::reason::StopReason>
+pub fn aom_dsp::loopfilter::frame::loop_filter_frame_opt_pulse(&mut aom_dsp::loopfilter::frame::LfFrameBuf<'_>, &aom_dsp::loopfilter::frame::LfMiGrid<'_>, &aom_dsp::loopfilter::frame::LfParams, usize, usize, core::option::Option<&dyn how_far::pulse::Pulse>) -> core::result::Result<(), enough::reason::StopReason>
+pub fn aom_dsp::loopfilter::frame::loop_filter_frame_opt_stop(&mut aom_dsp::loopfilter::frame::LfFrameBuf<'_>, &aom_dsp::loopfilter::frame::LfMiGrid<'_>, &aom_dsp::loopfilter::frame::LfParams, usize, usize, core::option::Option<&dyn enough::Stop>) -> core::result::Result<(), enough::reason::StopReason>
+pub fn aom_dsp::loopfilter::frame::loop_filter_frame_pulse(&mut aom_dsp::loopfilter::frame::LfFrameBuf<'_>, &aom_dsp::loopfilter::frame::LfMiGrid<'_>, &aom_dsp::loopfilter::frame::LfParams, usize, usize, core::option::Option<&dyn how_far::pulse::Pulse>) -> core::result::Result<(), enough::reason::StopReason>
+pub fn aom_dsp::loopfilter::frame::loop_filter_frame_stop(&mut aom_dsp::loopfilter::frame::LfFrameBuf<'_>, &aom_dsp::loopfilter::frame::LfMiGrid<'_>, &aom_dsp::loopfilter::frame::LfParams, usize, usize, core::option::Option<&dyn enough::Stop>) -> core::result::Result<(), enough::reason::StopReason>
 pub fn aom_dsp::loopfilter::frame::loop_filter_frame_u8(&mut aom_dsp::loopfilter::frame::LfFrameBufU8<'_>, &aom_dsp::loopfilter::frame::LfMiGrid<'_>, &aom_dsp::loopfilter::frame::LfParams, usize, usize)
 pub fn aom_dsp::loopfilter::frame::loop_filter_frame_u8_opt(&mut aom_dsp::loopfilter::frame::LfFrameBufU8<'_>, &aom_dsp::loopfilter::frame::LfMiGrid<'_>, &aom_dsp::loopfilter::frame::LfParams, usize, usize)
-pub fn aom_dsp::loopfilter::frame::loop_filter_frame_u8_opt_stop(&mut aom_dsp::loopfilter::frame::LfFrameBufU8<'_>, &aom_dsp::loopfilter::frame::LfMiGrid<'_>, &aom_dsp::loopfilter::frame::LfParams, usize, usize, core::option::Option<&dyn how_far::pulse::Pulse>) -> core::result::Result<(), enough::reason::StopReason>
-pub fn aom_dsp::loopfilter::frame::loop_filter_frame_u8_stop(&mut aom_dsp::loopfilter::frame::LfFrameBufU8<'_>, &aom_dsp::loopfilter::frame::LfMiGrid<'_>, &aom_dsp::loopfilter::frame::LfParams, usize, usize, core::option::Option<&dyn how_far::pulse::Pulse>) -> core::result::Result<(), enough::reason::StopReason>
+pub fn aom_dsp::loopfilter::frame::loop_filter_frame_u8_opt_pulse(&mut aom_dsp::loopfilter::frame::LfFrameBufU8<'_>, &aom_dsp::loopfilter::frame::LfMiGrid<'_>, &aom_dsp::loopfilter::frame::LfParams, usize, usize, core::option::Option<&dyn how_far::pulse::Pulse>) -> core::result::Result<(), enough::reason::StopReason>
+pub fn aom_dsp::loopfilter::frame::loop_filter_frame_u8_opt_stop(&mut aom_dsp::loopfilter::frame::LfFrameBufU8<'_>, &aom_dsp::loopfilter::frame::LfMiGrid<'_>, &aom_dsp::loopfilter::frame::LfParams, usize, usize, core::option::Option<&dyn enough::Stop>) -> core::result::Result<(), enough::reason::StopReason>
+pub fn aom_dsp::loopfilter::frame::loop_filter_frame_u8_pulse(&mut aom_dsp::loopfilter::frame::LfFrameBufU8<'_>, &aom_dsp::loopfilter::frame::LfMiGrid<'_>, &aom_dsp::loopfilter::frame::LfParams, usize, usize, core::option::Option<&dyn how_far::pulse::Pulse>) -> core::result::Result<(), enough::reason::StopReason>
+pub fn aom_dsp::loopfilter::frame::loop_filter_frame_u8_stop(&mut aom_dsp::loopfilter::frame::LfFrameBufU8<'_>, &aom_dsp::loopfilter::frame::LfMiGrid<'_>, &aom_dsp::loopfilter::frame::LfParams, usize, usize, core::option::Option<&dyn enough::Stop>) -> core::result::Result<(), enough::reason::StopReason>
 pub mod aom_dsp::loopfilter::highbd
 pub fn aom_dsp::loopfilter::highbd::horizontal(u32, &mut [u16], usize, usize, u8, u8, u8, i32)
 pub fn aom_dsp::loopfilter::highbd::horizontal_n(u32, &mut [u16], usize, usize, u8, u8, u8, i32, usize)

@@ -2416,7 +2416,7 @@ pub fn apply_deblock(t: &mut KfTileDecode, cfg: &KfTileConfig, p: &FrameHeaderOb
 }
 
 /// [`apply_deblock`] with the caller's cooperative stop token, polled once per
-/// 32-mi strip inside the frame walk (`loop_filter_frame_stop`). See
+/// 32-mi strip inside the frame walk (`loop_filter_frame_pulse`). See
 /// [`run_post_filters`] for why a stage-BOUNDARY poll is not enough here.
 fn apply_deblock_stop(
     t: &mut KfTileDecode,
@@ -2425,7 +2425,7 @@ fn apply_deblock_stop(
     pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<(), enough::StopReason> {
     use aom_dsp::loopfilter::frame::{
-        LfFrameBuf, LfFrameBufU8, LfMiGrid, loop_filter_frame_stop, loop_filter_frame_u8_stop,
+        LfFrameBuf, LfFrameBufU8, LfMiGrid, loop_filter_frame_pulse, loop_filter_frame_u8_pulse,
     };
 
     let (mi, params) = build_lf_inputs(t, cfg, p);
@@ -2463,7 +2463,7 @@ fn apply_deblock_stop(
                 ss_x: cfg.subsampling_x,
                 ss_y: cfg.subsampling_y,
             };
-            loop_filter_frame_u8_stop(&mut buf, &grid, &params, 0, num_planes, pulse)?;
+            loop_filter_frame_u8_pulse(&mut buf, &grid, &params, 0, num_planes, pulse)?;
         }
         // bd10/12: the u16 walk (take_wide is a zero-copy move for HighBd).
         // A mixed-variant triple is structurally impossible (one routing flag
@@ -2488,7 +2488,7 @@ fn apply_deblock_stop(
             // Put the (possibly partially filtered) planes back BEFORE
             // propagating a cancellation, so `t` is never left with its recon
             // planes taken out — a cancelled decode still drops `t` normally.
-            let r = loop_filter_frame_stop(&mut buf, &grid, &params, 0, num_planes, pulse);
+            let r = loop_filter_frame_pulse(&mut buf, &grid, &params, 0, num_planes, pulse);
             y_p.put_wide(wy);
             u_p.put_wide(wu);
             v_p.put_wide(wv);
