@@ -783,15 +783,15 @@ pub fn cdef_frame(
     let _ = cdef_frame_generic(y, y_stride, u, v, uv_stride, p, None);
 }
 
-/// [`cdef_frame`] with a cooperative stop token polled once per 64-pixel
-/// filter-block row.
+/// [`cdef_frame`] with a cooperative [`how_far::Pulse`] polled once per
+/// 64-pixel filter-block row.
 ///
 /// CDEF is the single most expensive un-interruptible call in the decoder's
 /// post-filter pipeline: **87.9 ms** on one 4096x4096 frame, 4.4x the 20 ms
 /// cancellation bar (`benchmarks/decode_cancel_latency_2026-08-06.*`). Returns
 /// `Err(StopReason)` with the planes PARTIALLY filtered — for a cancelled
 /// decode, which discards the reconstruction.
-pub fn cdef_frame_stop(
+pub fn cdef_frame_pulse(
     y: &mut [u16],
     y_stride: usize,
     u: &mut [u16],
@@ -801,6 +801,23 @@ pub fn cdef_frame_stop(
     pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<(), enough::StopReason> {
     cdef_frame_generic(y, y_stride, u, v, uv_stride, p, pulse)
+}
+
+/// [`cdef_frame`] with a cooperative [`enough::Stop`] token polled once per
+/// 64-pixel filter-block row — delegates to [`cdef_frame_pulse`] via
+/// [`how_far::StopOnly`].
+pub fn cdef_frame_stop(
+    y: &mut [u16],
+    y_stride: usize,
+    u: &mut [u16],
+    v: &mut [u16],
+    uv_stride: usize,
+    p: &CdefFrameParams,
+    stop: Option<&dyn enough::Stop>,
+) -> Result<(), enough::StopReason> {
+    crate::with_stop_pulse(stop, |pulse| {
+        cdef_frame_pulse(y, y_stride, u, v, uv_stride, p, pulse)
+    })
 }
 
 /// bd8 LOWBD (`u8`) counterpart of [`cdef_frame`]. The recon planes are `u8`
@@ -972,4 +989,48 @@ fn cdef_frame_generic<P: CdefPixel>(
         pulse.step(1)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct CancelImmediately;
+    impl enough::Stop for CancelImmediately {
+        fn check(&self) -> Result<(), enough::StopReason> {
+            Err(enough::StopReason::Cancelled)
+        }
+    }
+
+    #[test]
+    fn cdef_frame_stop_accepts_dyn_stop_and_cancels() {
+        let mut y = vec![128u16; 64 * 64];
+        let mut u = vec![128u16; 32 * 32];
+        let mut v = vec![128u16; 32 * 32];
+        let skip_txfm = vec![false; 16 * 16];
+        let unit_strength = vec![0i32; 1];
+        let p = CdefFrameParams {
+            mi_rows: 16,
+            mi_cols: 16,
+            num_planes: 3,
+            ss_x: 1,
+            ss_y: 1,
+            bit_depth: 8,
+            damping: 3,
+            cdef_strengths: [0; 8],
+            cdef_uv_strengths: [0; 8],
+            skip_txfm: &skip_txfm,
+            unit_strength: &unit_strength,
+        };
+        let stop: &dyn enough::Stop = &CancelImmediately;
+        assert_eq!(
+            cdef_frame_stop(&mut y, 64, &mut u, &mut v, 32, &p, Some(stop)),
+            Err(enough::StopReason::Cancelled)
+        );
+        let ok_stop: &dyn enough::Stop = &enough::Unstoppable;
+        assert_eq!(
+            cdef_frame_stop(&mut y, 64, &mut u, &mut v, 32, &p, Some(ok_stop)),
+            Ok(())
+        );
+    }
 }

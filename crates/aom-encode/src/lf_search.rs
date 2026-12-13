@@ -620,14 +620,29 @@ pub fn pick_filter_level<P: LfTrialPixel>(
     sharpness_cfg: i32,
     non_dual: bool,
 ) -> LoopFilterLevels {
-    pick_filter_level_stop(f, allintra, sharpness_cfg, non_dual, None)
+    pick_filter_level_pulse(f, allintra, sharpness_cfg, non_dual, None)
         .expect("a None stop token never fires")
 }
 
-/// [`pick_filter_level`] with a cooperative stop token polled once per
+/// [`pick_filter_level`] with a cooperative [`enough::Stop`] token polled once
+/// per step-search iteration — delegates to [`pick_filter_level_pulse`] via
+/// [`how_far::StopOnly`].
+pub fn pick_filter_level_stop<P: LfTrialPixel>(
+    f: &LfSearchFrame<P>,
+    allintra: bool,
+    sharpness_cfg: i32,
+    non_dual: bool,
+    stop: Option<&dyn enough::Stop>,
+) -> Result<LoopFilterLevels, enough::StopReason> {
+    crate::with_stop_pulse(stop, |pulse| {
+        pick_filter_level_pulse(f, allintra, sharpness_cfg, non_dual, pulse)
+    })
+}
+
+/// [`pick_filter_level`] with a cooperative [`how_far::Pulse`] polled once per
 /// step-search iteration — each iteration runs one or two full-plane trial
 /// filters, so the poll cadence stays at coarse millisecond grain.
-pub fn pick_filter_level_stop<P: LfTrialPixel>(
+pub fn pick_filter_level_pulse<P: LfTrialPixel>(
     f: &LfSearchFrame<P>,
     allintra: bool,
     sharpness_cfg: i32,
@@ -775,13 +790,29 @@ pub fn pick_filter_level_mt<P: LfTrialPixel>(
     non_dual: bool,
     workers: usize,
 ) -> LoopFilterLevels {
-    pick_filter_level_mt_stop(f, allintra, sharpness_cfg, non_dual, workers, None)
+    pick_filter_level_mt_pulse(f, allintra, sharpness_cfg, non_dual, workers, None)
         .expect("a None stop token never fires")
 }
 
-/// [`pick_filter_level_mt`] with a cooperative stop token — every worker's
-/// step-search loop polls it, so a fire unwinds all three disjoint walks.
+/// [`pick_filter_level_mt`] with a cooperative [`enough::Stop`] token —
+/// delegates to [`pick_filter_level_mt_pulse`] via [`how_far::StopOnly`].
 pub fn pick_filter_level_mt_stop<P: LfTrialPixel>(
+    f: &LfSearchFrame<P>,
+    allintra: bool,
+    sharpness_cfg: i32,
+    non_dual: bool,
+    workers: usize,
+    stop: Option<&dyn enough::Stop>,
+) -> Result<LoopFilterLevels, enough::StopReason> {
+    crate::with_stop_pulse(stop, |pulse| {
+        pick_filter_level_mt_pulse(f, allintra, sharpness_cfg, non_dual, workers, pulse)
+    })
+}
+
+/// [`pick_filter_level_mt`] with a cooperative [`how_far::Pulse`] — every
+/// worker's step-search loop polls it, so a fire unwinds all three disjoint
+/// walks.
+pub fn pick_filter_level_mt_pulse<P: LfTrialPixel>(
     f: &LfSearchFrame<P>,
     allintra: bool,
     sharpness_cfg: i32,
@@ -790,7 +821,7 @@ pub fn pick_filter_level_mt_stop<P: LfTrialPixel>(
     stop: Option<&dyn how_far::Pulse>,
 ) -> Result<LoopFilterLevels, enough::StopReason> {
     if workers <= 1 || f.monochrome {
-        return pick_filter_level_stop(f, allintra, sharpness_cfg, non_dual, stop);
+        return pick_filter_level_pulse(f, allintra, sharpness_cfg, non_dual, stop);
     }
     let sharpness = if allintra { sharpness_cfg } else { 0 };
     let start = LfSearchStart::default();

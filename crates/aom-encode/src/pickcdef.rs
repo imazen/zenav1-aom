@@ -994,14 +994,28 @@ pub fn av1_cdef_search_adaptive(
     pick_method: i32,
     adaptive: Option<CdefAdaptive>,
 ) -> CdefSearchResult {
-    av1_cdef_search_adaptive_stop(f, pick_method, adaptive, None)
+    av1_cdef_search_adaptive_pulse(f, pick_method, adaptive, None)
         .expect("a None stop token never fires")
 }
 
-/// [`av1_cdef_search_adaptive`] with a cooperative stop token polled once
-/// per 64-pixel filter block in the frame-level MSE sweep — the dominant
-/// O(pixels x strengths) pass of the search.
+/// [`av1_cdef_search_adaptive`] with a cooperative [`enough::Stop`] token
+/// polled once per 64-pixel filter block — delegates to
+/// [`av1_cdef_search_adaptive_pulse`] via [`how_far::StopOnly`].
 pub fn av1_cdef_search_adaptive_stop(
+    f: &CdefSearchFrame,
+    pick_method: i32,
+    adaptive: Option<CdefAdaptive>,
+    stop: Option<&dyn enough::Stop>,
+) -> Result<CdefSearchResult, enough::StopReason> {
+    crate::with_stop_pulse(stop, |pulse| {
+        av1_cdef_search_adaptive_pulse(f, pick_method, adaptive, pulse)
+    })
+}
+
+/// [`av1_cdef_search_adaptive`] with a cooperative [`how_far::Pulse`] polled
+/// once per 64-pixel filter block in the frame-level MSE sweep — the dominant
+/// O(pixels x strengths) pass of the search.
+pub fn av1_cdef_search_adaptive_pulse(
     f: &CdefSearchFrame,
     pick_method: i32,
     adaptive: Option<CdefAdaptive>,

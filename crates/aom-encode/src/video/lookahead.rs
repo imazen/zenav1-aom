@@ -14,7 +14,8 @@ use crate::ref_gop::{
 };
 use crate::temporal_filter::{MAX_KEYFRAME_FUTURE, TF_BLOCK_DIM, filter_keyframe};
 use crate::tpl_model::{
-    INTER_REFS_PER_FRAME, TplAnalysisConfig, TplDepStats, TplParams, analyze_single_reference_frame,
+    INTER_REFS_PER_FRAME, TplAnalysisConfig, TplDepStats, TplParams,
+    analyze_single_reference_frame_pulse,
 };
 
 use super::{
@@ -514,8 +515,9 @@ impl LookaheadGoodEncoder {
                     }
                 }
             }
-            let (mut frame, recon) = analyze_single_reference_frame(source, inputs, &cfg, stop)
-                .map_err(|reason| at!(KeyFrameError::Cancelled(reason)))?;
+            let (mut frame, recon) =
+                analyze_single_reference_frame_pulse(source, inputs, &cfg, stop)
+                    .map_err(|reason| at!(KeyFrameError::Cancelled(reason)))?;
             frame.ref_map_index = ref_map_index;
             let flags = get_refresh_frame_flags(
                 &pairs,

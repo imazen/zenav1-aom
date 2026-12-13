@@ -1045,7 +1045,7 @@ pub fn loop_filter_frame_opt_stop(
     plane_end: usize,
     stop: Option<&dyn enough::Stop>,
 ) -> Result<(), enough::StopReason> {
-    with_stop_pulse(stop, |pulse| {
+    crate::with_stop_pulse(stop, |pulse| {
         loop_filter_frame_opt_pulse(buf, grid, p, plane_start, plane_end, pulse)
     })
 }
@@ -1082,17 +1082,9 @@ pub fn loop_filter_frame_stop(
     plane_end: usize,
     stop: Option<&dyn enough::Stop>,
 ) -> Result<(), enough::StopReason> {
-    with_stop_pulse(stop, |pulse| {
+    crate::with_stop_pulse(stop, |pulse| {
         loop_filter_frame_pulse(buf, grid, p, plane_start, plane_end, pulse)
     })
-}
-
-fn with_stop_pulse<R>(
-    stop: Option<&dyn enough::Stop>,
-    f: impl FnOnce(Option<&dyn how_far::Pulse>) -> R,
-) -> R {
-    let wrapped = stop.map(how_far::StopOnly::borrowed);
-    f(wrapped.as_ref().map(|w| w as &dyn how_far::Pulse))
 }
 
 /// Shared `loop_filter_rows` walk behind [`loop_filter_frame`],
@@ -1464,7 +1456,7 @@ pub fn loop_filter_frame_u8_opt_stop(
     plane_end: usize,
     stop: Option<&dyn enough::Stop>,
 ) -> Result<(), enough::StopReason> {
-    with_stop_pulse(stop, |pulse| {
+    crate::with_stop_pulse(stop, |pulse| {
         loop_filter_frame_u8_opt_pulse(buf, grid, p, plane_start, plane_end, pulse)
     })
 }
@@ -1494,7 +1486,7 @@ pub fn loop_filter_frame_u8_stop(
     plane_end: usize,
     stop: Option<&dyn enough::Stop>,
 ) -> Result<(), enough::StopReason> {
-    with_stop_pulse(stop, |pulse| {
+    crate::with_stop_pulse(stop, |pulse| {
         loop_filter_frame_u8_pulse(buf, grid, p, plane_start, plane_end, pulse)
     })
 }

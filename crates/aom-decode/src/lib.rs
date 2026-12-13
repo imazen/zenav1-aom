@@ -206,6 +206,16 @@ pub const EXPERIMENTAL_VIDEO: bool = cfg!(feature = "experimental-video");
 
 use enough::StopReason;
 
+/// Adapt an optional [`enough::Stop`] token to [`how_far::Pulse`] on the stack
+/// without heap allocation.
+pub(crate) fn with_stop_pulse<R>(
+    stop: Option<&dyn enough::Stop>,
+    f: impl FnOnce(Option<&dyn how_far::Pulse>) -> R,
+) -> R {
+    let wrapped = stop.map(how_far::StopOnly::borrowed);
+    f(wrapped.as_ref().map(|w| w as &dyn how_far::Pulse))
+}
+
 // Crate-boundary info for located decode and pixel-view errors.
 #[cfg(any(feature = "whereat", feature = "zenpixels"))]
 whereat::define_at_crate_info!();
@@ -3288,13 +3298,27 @@ pub fn decode_tile_kf(
 /// per call with no forward reference chain, so the saved context is never
 /// read back. Multiple tile GROUPS (a frame's tiles split across more than
 /// one `OBU_TILE_GROUP`) are also out of scope — see `frame.rs`.
+/// [`decode_frame_tiles_kf`] with a cooperative [`enough::Stop`] token —
+/// delegates to [`decode_frame_tiles_kf_pulse`] via [`how_far::StopOnly`].
 pub fn decode_frame_tiles_kf(
+    tiles: &[TileBytesKf],
+    cfg: &KfTileConfig,
+    recon_init: u16,
+    stop: Option<&dyn enough::Stop>,
+) -> KfTileDecode {
+    with_stop_pulse(stop, |pulse| {
+        decode_frame_tiles_kf_pulse(tiles, cfg, recon_init, pulse)
+    })
+}
+
+/// [`decode_frame_tiles_kf`] with a cooperative [`how_far::Pulse`] token.
+pub fn decode_frame_tiles_kf_pulse(
     tiles: &[TileBytesKf],
     cfg: &KfTileConfig,
     recon_init: u16,
     pulse: Option<&dyn how_far::Pulse>,
 ) -> KfTileDecode {
-    decode_frame_tiles_kf_ctx(tiles, cfg, recon_init, None, 0, pulse)
+    decode_frame_tiles_kf_ctx_pulse(tiles, cfg, recon_init, None, 0, pulse)
 }
 
 /// [`decode_frame_tiles_kf`] with an explicit BASE entropy context and the
@@ -3305,6 +3329,27 @@ pub fn decode_frame_tiles_kf(
 /// SAVED context feeds later inter frames, so the multi-frame driver calls
 /// this form.
 pub fn decode_frame_tiles_kf_ctx(
+    tiles: &[TileBytesKf],
+    cfg: &KfTileConfig,
+    recon_init: u16,
+    base_ctx: Option<&FrameContexts>,
+    context_update_tile_id: i32,
+    stop: Option<&dyn enough::Stop>,
+) -> KfTileDecode {
+    with_stop_pulse(stop, |pulse| {
+        decode_frame_tiles_kf_ctx_pulse(
+            tiles,
+            cfg,
+            recon_init,
+            base_ctx,
+            context_update_tile_id,
+            pulse,
+        )
+    })
+}
+
+/// [`decode_frame_tiles_kf_ctx`] with a cooperative [`how_far::Pulse`] token.
+pub fn decode_frame_tiles_kf_ctx_pulse(
     tiles: &[TileBytesKf],
     cfg: &KfTileConfig,
     recon_init: u16,
@@ -3370,6 +3415,29 @@ pub fn decode_frame_tiles_kf_ctx(
 /// frame; the inter-specific CDFs are built inline per block from the default
 /// tables.
 pub fn decode_frame_tiles_inter(
+    tiles: &[TileBytesKf],
+    cfg: &KfTileConfig,
+    inter: &InterFrameCfg,
+    recon_init: u16,
+    base_ctx: Option<&FrameContexts>,
+    context_update_tile_id: i32,
+    stop: Option<&dyn enough::Stop>,
+) -> KfTileDecode {
+    with_stop_pulse(stop, |pulse| {
+        decode_frame_tiles_inter_pulse(
+            tiles,
+            cfg,
+            inter,
+            recon_init,
+            base_ctx,
+            context_update_tile_id,
+            pulse,
+        )
+    })
+}
+
+/// [`decode_frame_tiles_inter`] with a cooperative [`how_far::Pulse`] token.
+pub fn decode_frame_tiles_inter_pulse(
     tiles: &[TileBytesKf],
     cfg: &KfTileConfig,
     inter: &InterFrameCfg,

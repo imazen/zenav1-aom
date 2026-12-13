@@ -128,6 +128,19 @@ pub fn analyze_single_reference_frame(
     source: &RefFrame,
     references: [Option<(&RefFrame, &RefFrame)>; INTER_REFS_PER_FRAME],
     config: &TplAnalysisConfig,
+    stop: Option<&dyn enough::Stop>,
+) -> Result<(TplDepFrame, RefFrame), StopReason> {
+    crate::with_stop_pulse(stop, |pulse| {
+        analyze_single_reference_frame_pulse(source, references, config, pulse)
+    })
+}
+
+/// [`analyze_single_reference_frame`] with a cooperative [`how_far::Pulse`]
+/// token.
+pub fn analyze_single_reference_frame_pulse(
+    source: &RefFrame,
+    references: [Option<(&RefFrame, &RefFrame)>; INTER_REFS_PER_FRAME],
+    config: &TplAnalysisConfig,
     stop: Option<&dyn how_far::Pulse>,
 ) -> Result<(TplDepFrame, RefFrame), StopReason> {
     let (w, h) = (source.width, source.height);

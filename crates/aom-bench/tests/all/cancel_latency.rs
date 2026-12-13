@@ -998,7 +998,6 @@ fn film_grain_stage_cost() {
                 t0: Instant::now(),
                 marks: Mutex::new(Vec::new()),
             };
-            let tr_pulse = how_far::StopOnly::borrowed(&tr);
             let t0 = Instant::now();
             let r = aom_decode::film_grain::add_film_grain_stop(
                 &p,
@@ -1012,7 +1011,7 @@ fn film_grain_stage_cost() {
                 &y,
                 &u,
                 &v,
-                Some(&tr_pulse),
+                Some(&tr),
             );
             let total = t0.elapsed();
             let (gy, _, _) = r.expect("a never-firing token cannot cancel");

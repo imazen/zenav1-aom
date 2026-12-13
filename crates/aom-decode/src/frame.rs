@@ -90,7 +90,8 @@
 use crate::superres;
 use crate::{
     DecodeConfig, DecodeError, FrameContexts, KfTileConfig, KfTileDecode, MI_SIZE_HIGH,
-    MI_SIZE_WIDE, MvRefCell, ReconPlane, TileBoundsKf, TileBytesKf, decode_frame_tiles_kf_ctx,
+    MI_SIZE_WIDE, MvRefCell, ReconPlane, TileBoundsKf, TileBytesKf,
+    decode_frame_tiles_kf_ctx_pulse,
 };
 use aom_dsp::entropy::header::{
     CdefHeader, FilmGrainParams, FrameHeaderObu, FrameHeaderPrefix, FrameSizeHeader,
@@ -1047,7 +1048,7 @@ fn finish_and_grain(
         // AOM_CICP_MC_IDENTITY (0) selects the luma legal range for chroma
         // under clip_to_restricted_range.
         let mc_identity = cfg.matrix_coefficients == 0;
-        let (gy, gu, gv) = crate::film_grain::add_film_grain_stop(
+        let (gy, gu, gv) = crate::film_grain::add_film_grain_pulse(
             &header.film_grain,
             fd.bit_depth,
             fd.monochrome,
@@ -1646,7 +1647,7 @@ fn decode_inter_tile_payload(
     // `decode_frame_tiles_inter` opens with the same `TileKf::new`.
     use how_far::prelude::*;
     pulse.check()?;
-    let t = crate::decode_frame_tiles_inter(
+    let t = crate::decode_frame_tiles_inter_pulse(
         &tiles,
         &cfg,
         &inter,
@@ -1686,7 +1687,7 @@ pub fn apply_restoration(
 
 /// [`apply_restoration`] with the caller's cooperative stop token, polled per
 /// plane and per restoration-unit row inside the frame walk
-/// (`loop_restoration_filter_frame_stop`).
+/// (`loop_restoration_filter_frame_pulse`).
 fn apply_restoration_stop(
     t: &mut KfTileDecode,
     cfg: &KfTileConfig,
@@ -1694,7 +1695,7 @@ fn apply_restoration_stop(
     optimized_lr: bool,
     pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<(), enough::StopReason> {
-    use aom_dsp::restore::frame::{LrPlaneInput, loop_restoration_filter_frame_stop};
+    use aom_dsp::restore::frame::{LrPlaneInput, loop_restoration_filter_frame_pulse};
     let empty: (Vec<u16>, Vec<u16>, Vec<u16>) = (Vec::new(), Vec::new(), Vec::new());
     let (dy, du, dv) = pre_cdef.unwrap_or(&empty);
     // Phase A: run the (unchanged) highbd LR stage on widened working planes;
@@ -1723,7 +1724,7 @@ fn apply_restoration_stop(
             units: &t.lr_units[2],
         });
     }
-    let r = loop_restoration_filter_frame_stop(
+    let r = loop_restoration_filter_frame_pulse(
         &mut planes,
         &cfg.lr,
         cfg.subsampling_x,
@@ -2103,7 +2104,7 @@ fn decode_tile_payload(
     // KEY frames always load the qindex defaults (`primary_ref = NONE`); the
     // `context_update_tile_id` tile's end-of-frame adapted CDFs ride out on
     // `t.saved_ctx` for the multi-frame driver (single-frame callers ignore it).
-    let t = decode_frame_tiles_kf_ctx(&tiles, &cfg, 0, None, p.context_update_tile_id, pulse);
+    let t = decode_frame_tiles_kf_ctx_pulse(&tiles, &cfg, 0, None, p.context_update_tile_id, pulse);
     if let Some(name) = t.unsupported {
         return Err(DecodeError::UnsupportedFeature(name));
     }
@@ -2517,7 +2518,7 @@ pub fn apply_cdef(t: &mut KfTileDecode, cfg: &KfTileConfig, p: &FrameHeaderObu) 
 }
 
 /// [`apply_cdef`] with the caller's cooperative stop token, polled once per
-/// 64-pixel filter-block row inside the frame walk (`cdef_frame_stop`). CDEF
+/// 64-pixel filter-block row inside the frame walk (`cdef_frame_pulse`). CDEF
 /// is the largest single un-interruptible stage of a decode — see
 /// [`run_post_filters`].
 fn apply_cdef_stop(
@@ -2526,7 +2527,7 @@ fn apply_cdef_stop(
     p: &FrameHeaderObu,
     pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<(), enough::StopReason> {
-    use aom_dsp::cdef::frame::{CdefFrameParams, cdef_frame_stop};
+    use aom_dsp::cdef::frame::{CdefFrameParams, cdef_frame_pulse};
 
     let mi_rows = cfg.mi_rows as usize;
     let mi_cols = cfg.mi_cols as usize;
@@ -2588,7 +2589,7 @@ fn apply_cdef_stop(
     // cancellation, so `t` never survives with its recon planes taken out.
     // `put_wide` (unpolled) on the error path for the same reason: a cancelled
     // decode must still leave `t` droppable.
-    let r = cdef_frame_stop(
+    let r = cdef_frame_pulse(
         &mut wy,
         t.stride,
         &mut wu,

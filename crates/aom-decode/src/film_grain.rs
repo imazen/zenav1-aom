@@ -1100,7 +1100,7 @@ pub fn add_film_grain(
     src_u: &[u16],
     src_v: &[u16],
 ) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
-    match add_film_grain_stop(
+    match add_film_grain_pulse(
         p,
         bit_depth,
         mono,
@@ -1121,12 +1121,48 @@ pub fn add_film_grain(
         // otherwise return are empty or partially-grained planes, i.e. silent
         // pixel corruption. Not reachable from a bitstream: no decode input
         // reaches this arm, because no decode input chooses the token.
-        Err(r) => unreachable!("add_film_grain_stop stopped without a stop token: {r:?}"),
+        Err(r) => unreachable!("add_film_grain_pulse stopped without a stop token: {r:?}"),
     }
 }
 
-/// [`add_film_grain`] with a cooperative stop token polled once per 32-luma-row
-/// grain subblock row (plus once around each of the two whole-frame copies).
+/// [`add_film_grain`] with a cooperative [`enough::Stop`] token — delegates to
+/// [`add_film_grain_pulse`] via [`how_far::StopOnly`].
+#[allow(clippy::too_many_arguments)]
+pub fn add_film_grain_stop(
+    p: &FilmGrainParams,
+    bit_depth: i32,
+    mono: bool,
+    ss_x: i32,
+    ss_y: i32,
+    mc_identity: bool,
+    d_w: usize,
+    d_h: usize,
+    src_y: &[u16],
+    src_u: &[u16],
+    src_v: &[u16],
+    stop: Option<&dyn enough::Stop>,
+) -> Result<(Vec<u16>, Vec<u16>, Vec<u16>), enough::StopReason> {
+    crate::with_stop_pulse(stop, |pulse| {
+        add_film_grain_pulse(
+            p,
+            bit_depth,
+            mono,
+            ss_x,
+            ss_y,
+            mc_identity,
+            d_w,
+            d_h,
+            src_y,
+            src_u,
+            src_v,
+            pulse,
+        )
+    })
+}
+
+/// [`add_film_grain`] with a cooperative [`how_far::Pulse`] polled once per
+/// 32-luma-row grain subblock row (plus once around each of the two
+/// whole-frame copies).
 ///
 /// The last whole-frame pass of a decode, and — like deblock and CDEF — one
 /// un-interruptible call without this. **MEASURED at 73.8 ms on a 4096x4096
@@ -1136,7 +1172,7 @@ pub fn add_film_grain(
 /// reference encoder puts no grain in those streams — this is why the stage is
 /// timed directly instead of inferred from the poll-gap map.
 #[allow(clippy::too_many_arguments)]
-pub fn add_film_grain_stop(
+pub fn add_film_grain_pulse(
     p: &FilmGrainParams,
     bit_depth: i32,
     mono: bool,

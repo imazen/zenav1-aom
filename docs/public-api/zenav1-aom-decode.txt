@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenav1-aom-decode.txt 267 lines (supported surface) | zenav1-aom-decode.features.txt 4 added (features: avx512,experimental-video,trace-env,whereat,zenpixels) | zenav1-aom-decode.internal.txt 51 lines (22 hidden + 61 excluded-feature)
+# files: zenav1-aom-decode.txt 270 lines (supported surface) | zenav1-aom-decode.features.txt 4 added (features: avx512,experimental-video,trace-env,whereat,zenpixels) | zenav1-aom-decode.internal.txt 52 lines (22 hidden + 62 excluded-feature)
 # arch-unique surface: (none — portable on every target)
 
 ## summary
@@ -14,7 +14,7 @@
 #   pub modules                                 2
 #   pub types (struct/enum/trait/alias)        15
 #   pub consts/statics                         32
-#   free functions                             20
+#   free functions                             23
 #   inherent methods                           16
 #   struct fields                             147
 #   enum variants                              16
@@ -25,9 +25,9 @@
 #
 # per-module pub lines:
 #   (root)                            6
-#   aom_decode                      243
+#   aom_decode                      246
 
-## items (249 lines)
+## items (252 lines)
 
 pub mod aom_decode
 pub use aom_decode::MvRefCell
@@ -265,9 +265,12 @@ pub const aom_decode::TX_SIZE_WIDE_UNIT: [usize; 19]
 pub const aom_decode::UV_CFL_PRED: i32
 pub fn aom_decode::adjusted_tx_size(usize) -> usize
 pub fn aom_decode::calculate_segdata(&aom_dsp::quant::quant_common::Segmentation) -> (bool, i32)
-pub fn aom_decode::decode_frame_tiles_inter(&[aom_decode::TileBytesKf<'_>], &aom_decode::KfTileConfig, &aom_decode::InterFrameCfg<'_>, u16, core::option::Option<&aom_decode::FrameContexts>, i32, core::option::Option<&dyn how_far::pulse::Pulse>) -> aom_decode::KfTileDecode
-pub fn aom_decode::decode_frame_tiles_kf(&[aom_decode::TileBytesKf<'_>], &aom_decode::KfTileConfig, u16, core::option::Option<&dyn how_far::pulse::Pulse>) -> aom_decode::KfTileDecode
-pub fn aom_decode::decode_frame_tiles_kf_ctx(&[aom_decode::TileBytesKf<'_>], &aom_decode::KfTileConfig, u16, core::option::Option<&aom_decode::FrameContexts>, i32, core::option::Option<&dyn how_far::pulse::Pulse>) -> aom_decode::KfTileDecode
+pub fn aom_decode::decode_frame_tiles_inter(&[aom_decode::TileBytesKf<'_>], &aom_decode::KfTileConfig, &aom_decode::InterFrameCfg<'_>, u16, core::option::Option<&aom_decode::FrameContexts>, i32, core::option::Option<&dyn enough::Stop>) -> aom_decode::KfTileDecode
+pub fn aom_decode::decode_frame_tiles_inter_pulse(&[aom_decode::TileBytesKf<'_>], &aom_decode::KfTileConfig, &aom_decode::InterFrameCfg<'_>, u16, core::option::Option<&aom_decode::FrameContexts>, i32, core::option::Option<&dyn how_far::pulse::Pulse>) -> aom_decode::KfTileDecode
+pub fn aom_decode::decode_frame_tiles_kf(&[aom_decode::TileBytesKf<'_>], &aom_decode::KfTileConfig, u16, core::option::Option<&dyn enough::Stop>) -> aom_decode::KfTileDecode
+pub fn aom_decode::decode_frame_tiles_kf_ctx(&[aom_decode::TileBytesKf<'_>], &aom_decode::KfTileConfig, u16, core::option::Option<&aom_decode::FrameContexts>, i32, core::option::Option<&dyn enough::Stop>) -> aom_decode::KfTileDecode
+pub fn aom_decode::decode_frame_tiles_kf_ctx_pulse(&[aom_decode::TileBytesKf<'_>], &aom_decode::KfTileConfig, u16, core::option::Option<&aom_decode::FrameContexts>, i32, core::option::Option<&dyn how_far::pulse::Pulse>) -> aom_decode::KfTileDecode
+pub fn aom_decode::decode_frame_tiles_kf_pulse(&[aom_decode::TileBytesKf<'_>], &aom_decode::KfTileConfig, u16, core::option::Option<&dyn how_far::pulse::Pulse>) -> aom_decode::KfTileDecode
 pub fn aom_decode::decode_tile_kf(&mut aom_dsp::entropy::dec::OdEcDec<'_>, &aom_decode::KfTileConfig, &mut aom_dsp::entropy::partition::KfFrameContext, u16) -> aom_decode::KfTileDecode
 pub fn aom_decode::inter_ext_tx_cdf(&mut [[[u16; 17]; 4]; 4], usize, bool) -> &mut [u16]
 pub fn aom_decode::intra_ext_tx_cdf<'a>(&'a mut [[[u16; 8]; 13]; 4], &'a mut [[[u16; 6]; 13]; 4], usize, bool, bool, usize, usize) -> &'a mut [u16]

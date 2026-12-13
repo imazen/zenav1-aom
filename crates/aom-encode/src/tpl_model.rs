@@ -43,7 +43,9 @@ use aom_dsp::quant::av1_dc_quant_qtx;
 
 mod analysis;
 mod delta_q;
-pub use analysis::{TplAnalysisConfig, analyze_single_reference_frame};
+pub use analysis::{
+    TplAnalysisConfig, analyze_single_reference_frame, analyze_single_reference_frame_pulse,
+};
 pub(crate) use delta_q::OBJECTIVE_DELTA_Q_RES;
 pub use delta_q::TplDeltaQFrame;
 

@@ -117,7 +117,7 @@
 //! search sees both frames — `deblocked` and `cur` — because C saves boundary
 //! lines from each (`av1_loop_restoration_save_boundary_lines` calls 0 and 1).
 
-use aom_dsp::cdef::frame::{CdefFrameParams, cdef_frame_stop};
+use aom_dsp::cdef::frame::{CdefFrameParams, cdef_frame_pulse};
 use aom_dsp::entropy::enc::OdEcEnc;
 use aom_dsp::entropy::header::{
     CdefHeader, ColorConfigParams, DecoderModelInfo, DeltaQParams, FilmGrainParams, FrameHeaderObu,
@@ -135,19 +135,19 @@ use aom_dsp::loopfilter::frame::{
 };
 use aom_dsp::quant::av1_dc_quant_qtx;
 use aom_dsp::quant::{Dequants, Quants, av1_build_quantizer, set_q_index};
-use aom_dsp::restore::pick::{LrPlanePixels, LrSearchInput, pick_filter_restoration_stop};
+use aom_dsp::restore::pick::{LrPlanePixels, LrSearchInput, pick_filter_restoration_pulse};
 use aom_dsp::txb::cost_tokens_from_cdf;
 
 use crate::encode_intra::TrellisOptType;
 use crate::encode_sb::{LeafWinner, SbEncodeEnv, SbTree};
 use crate::intra_uv_rd::UvLoopPolicy;
 use crate::lf_search::{
-    LfSearchFrame, LoopFilterLevels, pick_filter_level_from_q, pick_filter_level_mt_stop,
+    LfSearchFrame, LoopFilterLevels, pick_filter_level_from_q, pick_filter_level_mt_pulse,
 };
 use crate::obu_assemble::{
     OBU_FRAME, assemble_multitile_frame_obu_payload_derived, assemble_obu_frame_single_tile,
 };
-use crate::pack::{CdefPackState, LrPackParams, PackCfg, pack_tile_from_trees_lr};
+use crate::pack::{CdefPackState, LrPackParams, PackCfg, pack_tile_from_trees_lr_pulse};
 use crate::partition_pick::PickFrameCfg;
 use crate::pickcdef::CdefSearchFrame;
 use crate::rd::{EncMode, FrameUpdateType, TuneMetric, av1_compute_rd_mult_based_on_qindex};
@@ -2607,7 +2607,7 @@ fn scm_trial_run_pass(
         let mut scratch = OdEcEnc::new();
         // The trial carries no stop token (C's loop has none either — the
         // trial is part of frame setup, not a cancellable encode).
-        let t = crate::pack::pack_tile_stop(
+        let t = crate::pack::pack_tile_pulse(
             &mut scratch,
             &env,
             &pick_cfg,
@@ -4403,7 +4403,7 @@ fn encode_key_frame_body(
                     env.tile_col_end = c1;
                     let mut kf_tile = KfFrameContext::default_for_qindex(qindex);
                     let mut scratch = OdEcEnc::new();
-                    let t = crate::pack::pack_tile_stop(
+                    let t = crate::pack::pack_tile_pulse(
                         &mut scratch,
                         &env,
                         &pick_cfg,
@@ -4529,7 +4529,7 @@ fn encode_key_frame_body(
                             };
                             let mut kf_tile = KfFrameContext::default_for_qindex(qindex);
                             let mut scratch = OdEcEnc::new();
-                            let t = crate::pack::pack_tile_stop(
+                            let t = crate::pack::pack_tile_pulse(
                                 &mut scratch,
                                 &env_w,
                                 pick_cfg,
@@ -4699,7 +4699,7 @@ fn encode_key_frame_body(
                 // bit-identical: every trial SSE is the same integer either way).
                 let lf_bufs = lf_frame.stage_lowbd();
                 let lf_frame8 = lf_frame.as_lowbd(&lf_bufs);
-                let levels = pick_filter_level_mt_stop(
+                let levels = pick_filter_level_mt_pulse(
                     &lf_frame8,
                     allintra,
                     lf_sharpness,
@@ -4711,7 +4711,7 @@ fn encode_key_frame_body(
                 recon8 = Some(lf_bufs);
                 levels
             } else {
-                pick_filter_level_mt_stop(
+                pick_filter_level_mt_pulse(
                     &lf_frame,
                     allintra,
                     lf_sharpness,
@@ -4948,7 +4948,7 @@ fn encode_key_frame_body(
                         deblocked_v.clone(),
                     ];
                     let skip: Vec<bool> = mi_grid.iter().map(|m| m.skip_txfm).collect();
-                    cdef_frame_stop(
+                    cdef_frame_pulse(
                         &mut cur_y,
                         stride,
                         &mut cur_u,
@@ -5044,7 +5044,7 @@ fn encode_key_frame_body(
                         },
                     ]
                 };
-                let outcome = pick_filter_restoration_stop(
+                let outcome = pick_filter_restoration_pulse(
                     &LrSearchInput {
                         planes,
                         crop_width: enc_w as i32,
@@ -5213,7 +5213,7 @@ fn encode_key_frame_body(
                     if let Some(s) = stop {
                         s.check().map_err(KeyFrameError::Cancelled)?;
                     }
-                    pack_tile_from_trees_lr(
+                    pack_tile_from_trees_lr_pulse(
                         &mut enc,
                         &env,
                         &pick_cfg,
@@ -5335,7 +5335,7 @@ fn encode_key_frame_body(
                                 .collect();
                             let mut kf_tile = KfFrameContext::default_for_qindex(qindex);
                             let mut enc = OdEcEnc::new();
-                            pack_tile_from_trees_lr(
+                            pack_tile_from_trees_lr_pulse(
                                 &mut enc,
                                 &env_w,
                                 pick_cfg,

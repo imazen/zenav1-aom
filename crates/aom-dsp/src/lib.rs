@@ -75,3 +75,13 @@ mod sse_neon;
 pub mod trace;
 pub mod transform;
 pub mod txb;
+
+/// Adapt an optional [`enough::Stop`] token to [`how_far::Pulse`] on the stack
+/// without heap allocation.
+pub(crate) fn with_stop_pulse<R>(
+    stop: Option<&dyn enough::Stop>,
+    f: impl FnOnce(Option<&dyn how_far::Pulse>) -> R,
+) -> R {
+    let wrapped = stop.map(how_far::StopOnly::borrowed);
+    f(wrapped.as_ref().map(|w| w as &dyn how_far::Pulse))
+}

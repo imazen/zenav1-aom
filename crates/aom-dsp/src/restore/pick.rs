@@ -3877,15 +3877,25 @@ pub fn pick_filter_restoration(input: &LrSearchInput<'_>) -> LrSearchOutcome {
     // A `None` token is never polled, so this cannot fail; the default
     // outcome (RESTORE_NONE everywhere) is the same early-return value the
     // fn produces for degenerate inputs.
-    pick_filter_restoration_stop(input, None).unwrap_or_default()
+    pick_filter_restoration_pulse(input, None).unwrap_or_default()
 }
 
-/// [`pick_filter_restoration`] with a cooperative stop token polled once per
-/// superblock row — a cpu_used=0 wiener/sgr sweep over a megapixel frame can
-/// run for hundreds of ms between the encoder's phase-boundary polls.
+/// [`pick_filter_restoration`] with a cooperative [`enough::Stop`] token
+/// polled once per superblock row — delegates to
+/// [`pick_filter_restoration_pulse`] via [`how_far::StopOnly`].
+pub fn pick_filter_restoration_stop(
+    input: &LrSearchInput<'_>,
+    stop: Option<&dyn enough::Stop>,
+) -> Result<LrSearchOutcome, enough::StopReason> {
+    crate::with_stop_pulse(stop, |pulse| pick_filter_restoration_pulse(input, pulse))
+}
+
+/// [`pick_filter_restoration`] with a cooperative [`how_far::Pulse`] polled
+/// once per superblock row — a cpu_used=0 wiener/sgr sweep over a megapixel
+/// frame can run for hundreds of ms between the encoder's phase-boundary polls.
 /// Returns `Err(StopReason)` with the search abandoned; the caller discards
 /// the frame on cancellation anyway.
-pub fn pick_filter_restoration_stop(
+pub fn pick_filter_restoration_pulse(
     input: &LrSearchInput<'_>,
     pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<LrSearchOutcome, enough::StopReason> {
