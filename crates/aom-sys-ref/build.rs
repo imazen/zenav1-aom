@@ -236,9 +236,17 @@ fn main() {
 
 /// Verify the C-oracle build tools exist. Panic with the one-line install if not,
 /// rather than letting cmake/the linker fail cryptically later.
+///
+/// `nasm` is only required on x86/x86_64; on aarch64 libaom uses C + NEON
+/// intrinsics and never invokes an external assembler.
 fn check_toolchain() {
+    let require_nasm = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("x86") | Ok("x86_64") => true,
+        Ok(_) => false,
+        Err(_) => cfg!(any(target_arch = "x86", target_arch = "x86_64")),
+    };
     let cmake = tool_ok("cmake", "--version");
-    let nasm = tool_ok("nasm", "--version");
+    let nasm = !require_nasm || tool_ok("nasm", "--version");
     let cc = pick_c_compiler().is_some();
 
     if cmake && nasm && cc {
@@ -254,11 +262,16 @@ fn check_toolchain() {
     if !cc {
         missing.push("a C compiler (build-essential / clang)");
     }
+    let (tools_desc, apt_pkgs) = if require_nasm {
+        ("cmake + nasm + a C compiler", "cmake nasm build-essential")
+    } else {
+        ("cmake + a C compiler", "cmake build-essential")
+    };
     panic!(
         "aom-sys-ref: missing C-oracle build tool(s): {}.\n\
-         The pinned libaom oracle is built from source (cmake + nasm + a C \
-         compiler). Install with:\n\
-         \n    sudo apt-get install cmake nasm build-essential\n\n\
+         The pinned libaom oracle is built from source ({tools_desc}). \
+         Install with:\n\
+         \n    sudo apt-get install {apt_pkgs}\n\n\
          (see reference/BUILD_CONFIG.md for the oracle build config).",
         missing.join(", ")
     );

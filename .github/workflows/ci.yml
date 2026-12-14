@@ -16,30 +16,32 @@ on:
   # is closing and reopening the PR, which loses review state. One line.
   workflow_dispatch:
 
-# No cancel-in-progress: during a multi-agent wave every commit is a real
-# correctness change we want independently verified, so let each run complete
-# rather than cancelling on the next push. Concurrent hosted-runner jobs are
-# fine; per-commit CI signal is worth the minutes for a conformance project.
+# Every push to main gets a unique run_id group and never cancels/skips.
+# Other events key by github.ref (`refs/pull/<N>/merge` vs `refs/heads/<branch>`),
+# so branch pushes/dispatches never cancel open PR merge-ref checks and fork PRs
+# are isolated per PR number.
+concurrency:
+  group: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && format('{0}-main-{1}', github.workflow, github.run_id) || format('{0}-{1}', github.workflow, github.ref) }}
+  cancel-in-progress: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
 
 env:
   # Pinned libaom oracle commit (see reference/BUILD_CONFIG.md). Bump the cache
   # key salt (-vN) when the pin or build config changes.
   LIBAOM_SHA: b141d9c45db236335351c8a4b2a14b3ade27c937
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   test-linux:
     if: github.repository_owner == 'imazen'
-    name: linux differential (x86-64)
+    name: linux differential (x86-64) (${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
-    # Was 5h47m then 6h00m (GitHub's hard cap, cancelled) on the debug profile.
-    # MEASURED on --profile test-fast (run 30404938939): this leg 20m49s (~17x,
-    # matching the 10-20x the profile's Cargo.toml comment claims), the
-    # scalar-pin leg 36m19s, whole run ~36m instead of 6h — with every job green
-    # and no result changed, so the profile is coverage-identical in practice as
-    # well as by design. 90 leaves ~2.5x headroom over the slower of the two and
-    # turns a future hang into a fast failure instead of a burned 6-hour runner
-    # slot that reports as "cancelled" (which reads like a human cancelled it).
-    timeout-minutes: 90
+    # Sharded 4-way with nextest hash partitioning to cut wall-clock time while
+    # preserving full workspace differential coverage and ~3-9x timeout headroom.
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       # `submodules: recursive` checks out the pinned libaom C oracle at
       # `upstream/`; the cargo-driven aom-sys-ref/build.rs builds it from there.
@@ -96,7 +98,7 @@ jobs:
       # nextest puts every test in one pool — 57.4 min -> 341 s locally, and
       # it is what `just gate-landing` has run since 2026-09-09.
       - name: Test workspace (differential vs C oracle)
-        run: cargo nextest run --cargo-profile test-fast --workspace --features zenav1-aom/zencodec --no-fail-fast
+        run: cargo nextest run --cargo-profile test-fast --workspace --features zenav1-aom/zencodec --no-fail-fast --partition hash:${{ matrix.shard }}/4
 
       # The default-off `whereat` feature adds two located-error decode entries.
       # Nothing in `cargo test --workspace` enables it, so without this step the
@@ -114,6 +116,7 @@ jobs:
       # `aom-bench` opts out via its `c-oracle` feature; the fix is to run it on
       # a leg that already has the oracle, which costs this job ~1 s.
       - name: Located-error entries (whereat feature)
+        if: matrix.shard == 1
         run: "cargo test -p zenav1-aom-decode --features whereat,__internals --test all -- whereat_entries::"
 
       # The cancellation-latency gate. `#[ignore]`d in the workspace run because
@@ -126,6 +129,7 @@ jobs:
       # `just`, and a step that silently needs a missing tool is worse than a
       # duplicated command line. `justfile`'s recipe is the same invocation.)
       - name: Cancellation latency (isolated timing gate)
+        if: matrix.shard == 1
         run: "cargo test --profile test-fast -p zenav1-aom-bench --test all -- --ignored --test-threads 1 --nocapture cancel_latency::"
 
   # SCALAR-PIN mode (Gate-3 parity rule 3): AOM_FORCE_SCALAR disables every
@@ -135,9 +139,13 @@ jobs:
   # untouched. Locally: `just test-scalar`.
   test-linux-scalar-pinned:
     if: github.repository_owner == 'imazen'
-    name: linux differential (forced-scalar pin)
+    name: linux differential (forced-scalar pin) (${{ matrix.shard }}/5)
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5]
     env:
       AOM_FORCE_SCALAR: "1"
     steps:
@@ -166,7 +174,7 @@ jobs:
       - name: Provision conformance corpus (intra scope)
         run: python3 xtask/conformance.py --fetch --scope intra
       - name: Test workspace under the scalar pin
-        run: cargo nextest run --cargo-profile test-fast --workspace --no-fail-fast
+        run: cargo nextest run --cargo-profile test-fast --workspace --no-fail-fast --partition hash:${{ matrix.shard }}/5
 
       # The cancellation gate runs HERE as well as on the x86-64 leg, and this
       # is the leg where it has the most to say: MEASURED on run 34236344662,
@@ -176,6 +184,7 @@ jobs:
       # its per-CDEF-filter-block-row gaps are ~24 ms, so a flat 20 ms bar could
       # never pass here no matter how finely the decoder polled.)
       - name: Cancellation latency (isolated timing gate, scalar pin)
+        if: matrix.shard == 1
         run: "cargo test --profile test-fast -p zenav1-aom-bench --test all -- --ignored --test-threads 1 --nocapture cancel_latency::"
 
   # EXPERIMENTAL-VIDEO-ON leg (docs/HANDOFF-EXPERIMENTAL-VIDEO.md): the
@@ -187,9 +196,13 @@ jobs:
   # `test-linux`, one different invocation (the `just test-next-video` recipe).
   test-linux-experimental-video:
     if: github.repository_owner == 'imazen'
-    name: linux differential (x86-64, experimental-video)
+    name: linux differential (x86-64, experimental-video) (${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -222,13 +235,14 @@ jobs:
           python3 xtask/conformance.py --fetch --scope intra
           python3 xtask/conformance.py --fetch --scope inter
       - name: Test workspace (experimental-video on)
-        run: cargo nextest run --cargo-profile test-fast --workspace --no-fail-fast --features zenav1-aom-decode/experimental-video
+        run: cargo nextest run --cargo-profile test-fast --workspace --no-fail-fast --features zenav1-aom-decode/experimental-video --partition hash:${{ matrix.shard }}/4
       # The inter conformance gate (conformance_inter) runs inside the suite
       # above, but a passing test's captured output is hidden by nextest. This
       # re-run surfaces just that test's tally so the log proves the inter
       # vectors were exercised non-vacuously (not skipped-by-name). Fast: it
       # reuses the already-built test binary and runs a single filter match.
       - name: Inter conformance tally (non-vacuous inter gate)
+        if: matrix.shard == 1
         run: cargo nextest run --cargo-profile test-fast -p zenav1-aom-decode --features "experimental-video __internals" --test all conformance_inter --success-output immediate
 
   # AARCH64 DIFFERENTIAL — the NEON tier's byte-identity gate, WORKSPACE-WIDE.
@@ -293,34 +307,28 @@ jobs:
   # That dev-feature is also what makes `for_each_token_permutation` include neon
   # at all — without it the transform differential reports simd_perms=0 and
   # compares the scalar path against itself. See `aom_dsp::dispatch` docs.
-  test-macos-aarch64:
+  test-aarch64:
     if: github.repository_owner == 'imazen'
-    name: aarch64 differential (workspace, ${{ matrix.mode }})
-    # Same budget as the two linux differential legs (which measured 21m/36m on
-    # --profile test-fast): this leg now runs the same workspace suite, so give
-    # it the same ~2.5x headroom and turn a hang into a fast failure rather than
-    # a burned 6-hour runner slot.
-    timeout-minutes: 90
+    name: aarch64 differential (${{ matrix.mode }}, ${{ matrix.shard }}/4)
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - mode: default dispatch
-            force_scalar: "0"
-          - mode: forced-scalar pin
-            force_scalar: "1"
-    runs-on: macos-latest # macos-latest is aarch64 (Apple silicon)
+        mode: [default dispatch, forced-scalar pin]
+        shard: [1, 2, 3, 4]
+    runs-on: ubuntu-24.04-arm
     env:
-      AOM_FORCE_SCALAR: ${{ matrix.force_scalar }}
+      AOM_FORCE_SCALAR: ${{ matrix.mode == 'forced-scalar pin' && '1' || '0' }}
+      CC: clang
+      CXX: clang++
     steps:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
-      # aom-sys-ref/build.rs hard-requires nasm even on aarch64, where it is
-      # unused (libaom's ARM paths are NEON intrinsics) — the tool check predates
-      # this leg. cmake is preinstalled on the macOS runner images.
       - name: Install C-oracle build deps
-        run: brew list nasm >/dev/null 2>&1 || brew install nasm
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build clang
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@nextest
@@ -328,7 +336,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: upstream/build
-          key: libaom-${{ runner.os }}-${{ runner.arch }}-${{ env.LIBAOM_SHA }}-v4
+          key: libaom-${{ runner.os }}-${{ runner.arch }}-clang-${{ env.LIBAOM_SHA }}-v5
       - name: Build C libaom oracle (cargo-driven)
         run: cargo build -p zenav1-aom-sys-ref
       # The aom-dsp differentials are self-contained (generated vectors + the C
@@ -341,11 +349,36 @@ jobs:
         uses: actions/cache@v6
         with:
           path: conformance/data
-          key: conformance-intra-${{ runner.os }}-${{ hashFiles('upstream/test/test-data.sha1') }}-v1
+          key: conformance-intra-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('upstream/test/test-data.sha1') }}-v1
       - name: Provision conformance corpus (intra scope)
         run: python3 xtask/conformance.py --fetch --scope intra
       - name: Test workspace (C oracle + scalar + every SIMD tier)
-        run: cargo nextest run --cargo-profile test-fast --workspace --no-fail-fast
+        run: cargo nextest run --cargo-profile test-fast --workspace --no-fail-fast --partition hash:${{ matrix.shard }}/4
+
+  # Fast Darwin C-oracle smoke gate: keeps Apple libc++ link coverage (build.rs)
+  # and wedge_init_race.rs tested on real macOS Apple Silicon without burning
+  # macos-latest queue slots on the full workspace differential suite.
+  test-macos-oracle:
+    if: github.repository_owner == 'imazen'
+    name: macos-aarch64 oracle link + wedge init race
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@nextest
+      - name: Cache libaom oracle build
+        uses: actions/cache@v6
+        with:
+          path: upstream/build
+          key: libaom-${{ runner.os }}-${{ runner.arch }}-${{ env.LIBAOM_SHA }}-v5
+      - name: Build C libaom oracle (cargo-driven)
+        run: cargo build -p zenav1-aom-sys-ref
+      - name: Run aom-sys-ref oracle tests (libc++ link + wedge_init_race)
+        run: cargo nextest run --cargo-profile test-fast -p zenav1-aom-sys-ref --test all
 
   # ORG-BAR PLATFORM MATRIX — pure-Rust portability (no C oracle).
   #
@@ -359,14 +392,14 @@ jobs:
   # regressions in the pure-Rust port. `cargo build`/`test` of these crates pulls
   # in neither aom-sys-ref nor its build.rs, so no cmake/nasm is needed here.
   #
-  # The full C-oracle DIFFERENTIAL gate runs on the two linux jobs above, and the
-  # aom-dsp differential also runs on aarch64 (macos-latest) in the job above
-  # this one. Building libaom for the REMAINING targets in CI (32-bit nasm/cmake
-  # for i686; MSVC + AV1 assembly for windows-arm) is a dedicated sub-project, so
-  # the differential is gated OFF here — NOT silently skipped: it is simply not
-  # invoked on these runners, and this comment says why.
-  # These runners are unverified-pending-CI at landing (labels + toolchains match
-  # the org runner set; the first CI run confirms the pure-Rust build is green).
+  # The full C-oracle DIFFERENTIAL gate runs on the linux jobs above, and the
+  # aarch64 differential runs on `ubuntu-24.04-arm` in `test-aarch64` above.
+  # `portability` preserves Oracle-free pure-Rust build & facade test coverage
+  # on `windows-11-arm` and `macos-latest` (Apple Silicon Darwin) with zero
+  # macOS runner queue congestion. Building libaom for the REMAINING targets in
+  # CI (32-bit nasm/cmake for i686; MSVC + AV1 assembly for windows-arm) is a
+  # dedicated sub-project, so the differential is gated OFF here — NOT silently
+  # skipped: it is simply not invoked on these runners, and this comment says why.
   portability:
     if: github.repository_owner == 'imazen'
     name: portability ${{ matrix.name }} (pure-Rust, no C oracle)
@@ -376,6 +409,8 @@ jobs:
         include:
           - name: windows-11-arm
             os: windows-11-arm
+          - name: macos-latest
+            os: macos-latest
     runs-on: ${{ matrix.os }}
     steps:
       # No submodules: the pure-Rust consumer surface never touches upstream/.
@@ -522,8 +557,7 @@ jobs:
         with:
           targets: i686-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
-      - name: Install cross
-        run: cargo install cross --locked
+      - uses: taiki-e/install-action@cross
       - name: Build the published crates for i686 (32-bit pointer-width)
         run: cross build --target i686-unknown-linux-gnu -p zenav1-aom -p zenav1-aom-dsp -p zenav1-aom-decode -p zenav1-aom-encode
       - name: Build the decode-only stack for i686
