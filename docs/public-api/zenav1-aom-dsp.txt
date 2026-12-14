@@ -1642,7 +1642,7 @@ pub const aom_dsp::restore::pick::WIENER_FILT_STEP: i64
 pub const aom_dsp::restore::pick::WIENER_STATS_DOWNSAMPLE_FACTOR: i32
 pub const aom_dsp::restore::pick::WIENER_WIN2: usize
 pub const aom_dsp::restore::pick::WIENER_WIN_REDUCED: usize
-pub trait aom_dsp::restore::pick::LrPixel: aom_dsp::restore::pick::sealed::LrPixelSimd + core::marker::Copy
+pub trait aom_dsp::restore::pick::LrPixel: aom_dsp::restore::pick::sealed::Sealed + core::marker::Copy
 pub const aom_dsp::restore::pick::LrPixel::ZERO: Self
 pub fn aom_dsp::restore::pick::LrPixel::to_i16(self) -> i16
 pub fn aom_dsp::restore::pick::LrPixel::to_i32(self) -> i32

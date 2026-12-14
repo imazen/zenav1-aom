@@ -2,6 +2,41 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-14
+
+Public API surface cleanup across all four publishable crates so default
+consumer surfaces expose only supported codec APIs without leaking internal
+tile/block/DSP/SIMD types.
+
+#### Changed (Breaking)
+
+- **`zenav1-aom`**: Removed the `zenav1-aom-dsp` dependency and `pub use aom_dsp as dsp;`
+  re-export; the facade crate now re-exports only `decode` and `encode`.
+- **`zenav1-aom-decode`**: Gated internal tile/frame/geometry helpers
+  (`KfTileConfig`, `KfTileDecode`, `InterFrameCfg`, `DecodedBlockKf`,
+  `FrameContexts`, `MvRefCell`, `RefFrame`, `ReconPlane`, `TileBoundsKf`,
+  `TileBytesKf`, low-level `decode_tile_*` / `decode_frame_tiles_*` / geometry /
+  CDF helpers, and `frame::{decode_frame_obus_prefilter*, apply_deblock, apply_cdef,
+  apply_superres, superres_upscale_planes, apply_restoration, build_lf_inputs}`)
+  behind `#[cfg(feature = "__internals")]`.
+- **`zenav1-aom-encode`**: Gated crate-root block/transform/quant/distortion/coeff-coding
+  helpers (`QuantParams`, `OptimizeInputs`, `XformQuantScratch`, `encode_block_coeffs*`,
+  `encode_coding_block_plane`, `read_coding_block_plane`, `txb_rd_cost`,
+  `reconstruct_txb`, `BlockContext*`, `TxTypeContext`, etc.) and `key_frame`
+  internal helpers (`KeyFrameConfig::film_grain`, `KeyFrameConfig::derive_tiles`,
+  `derive_tile_info`, `derive_sequence_header`, `sequence_header_obu`) behind
+  `#[cfg(feature = "__internals")]`, removing `aom_dsp` types from the default
+  public API.
+- **`zenav1-aom-dsp`**: Removed `LD16`, `LD8`, and `LD8_S16` from `LrPixel`'s
+  sealed supertrait so no `archmage` or target-specific intrinsic types are
+  reachable from `LrPixel` trait bounds.
+
+#### Documentation
+
+- Updated root `README.md` (`0.2.0`, crates table noting `zenav1-aom-dsp` as an
+  internal shared-kernel crate, and high-bit-depth nonzero-MV decode status behind
+  `experimental-video`) and `zenav1-aom` / `zenav1-aom-dsp` crate READMEs.
+
 ## [0.1.0] - 2026-12-14
 
 Initial crates.io release of `zenav1-aom-dsp`, `zenav1-aom-decode`,

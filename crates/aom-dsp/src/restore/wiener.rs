@@ -317,7 +317,7 @@ fn wiener_impl_v3<P: crate::restore::pick::LrPixel>(
             let win: &[P; 23] = rowview[x0..x0 + 23].try_into().unwrap();
             let ld = |k: usize| -> __m256i {
                 let a: &[P; 16] = win[k..k + 16].try_into().unwrap();
-                P::LD16(_t, a)
+                crate::restore::pick::lr_ld16::<P>(_t, a)
             };
             // res_even: outputs x0+2i; res_odd: outputs x0+2i+1.
             let e = _mm256_add_epi32(
@@ -694,7 +694,8 @@ fn wiener_impl_neon<P: crate::restore::pick::LrPixel>(
 
     // ---- horizontal pass: u16 window rows -> clamped u16 im rows ----
     // im row 0 = src row `-vert_off`, im col 0 = src col `-horiz_off`.
-    let ld = |s: &[P]| P::LD8_S16(t, <&[P; 8]>::try_from(&s[..8]).unwrap());
+    let ld =
+        |s: &[P]| crate::restore::pick::lr_ld8_s16::<P>(t, <&[P; 8]>::try_from(&s[..8]).unwrap());
     let h_base = src_off as isize - vert_off as isize - horiz_off as isize;
     for y in 0..im_h {
         let row = (h_base + (y * src_stride) as isize) as usize;

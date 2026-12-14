@@ -1674,6 +1674,7 @@ fn decode_inter_tile_payload(
 /// pre-CDEF snapshot feeding internal stripe boundaries (`None` on the
 /// optimized no-CDEF path, which reads no boundary context). Hidden: harness
 /// entry so tests can recompose the filter pipeline stage by stage.
+#[cfg(feature = "__internals")]
 #[doc(hidden)]
 pub fn apply_restoration(
     t: &mut KfTileDecode,
@@ -1755,9 +1756,22 @@ fn apply_restoration_stop(
 /// [`superres::upscale_plane_tiles`]. A single-tile-column frame produces the
 /// boundary list `[0, mi_cols * MI_SIZE]`, i.e. exactly the former
 /// [`superres::upscale_plane`] call.
+#[cfg(feature = "__internals")]
 #[doc(hidden)]
 #[allow(clippy::type_complexity)]
 pub fn superres_upscale_planes(
+    y: &[u16],
+    u: &[u16],
+    v: &[u16],
+    src_stride: usize,
+    src_stride_uv: usize,
+    cfg: &KfTileConfig,
+    p: &FrameHeaderObu,
+) -> (Vec<u16>, usize, Vec<u16>, Vec<u16>, usize) {
+    superres_upscale_planes_impl(y, u, v, src_stride, src_stride_uv, cfg, p)
+}
+
+fn superres_upscale_planes_impl(
     y: &[u16],
     u: &[u16],
     v: &[u16],
@@ -1860,11 +1874,16 @@ pub fn superres_upscale_planes(
 /// widen every plane back to UpscaledWidth and update the strides. Loop
 /// restoration (upscaled domain) and `finish_frame` (crop to UpscaledWidth) then
 /// run on the result. Hidden: harness entry so tests can drive the stage.
+#[cfg(feature = "__internals")]
 #[doc(hidden)]
 pub fn apply_superres(t: &mut KfTileDecode, cfg: &KfTileConfig, p: &FrameHeaderObu) {
+    apply_superres_impl(t, cfg, p);
+}
+
+fn apply_superres_impl(t: &mut KfTileDecode, cfg: &KfTileConfig, p: &FrameHeaderObu) {
     // Phase A: upscale on widened working planes; `put_wide` narrows a bd8
     // (`LowBd`) result back bit-exactly and accepts the new (upscaled) length.
-    let (y, s, u, v, s_uv) = superres_upscale_planes(
+    let (y, s, u, v, s_uv) = superres_upscale_planes_impl(
         &t.recon.take_wide(),
         &t.recon_u.take_wide(),
         &t.recon_v.take_wide(),
@@ -1939,10 +1958,10 @@ pub(crate) fn run_post_filters(
     if do_superres {
         pulse.check()?;
         let (ds_stride, ds_stride_uv) = (t.stride, t.stride_uv);
-        apply_superres(t, cfg, header);
+        apply_superres_impl(t, cfg, header);
         if let Some((dy, du, dv)) = pre_cdef.take() {
             let (uy, _, uu, uv, _) =
-                superres_upscale_planes(&dy, &du, &dv, ds_stride, ds_stride_uv, cfg, header);
+                superres_upscale_planes_impl(&dy, &du, &dv, ds_stride, ds_stride_uv, cfg, header);
             pre_cdef = Some((uy, uu, uv));
         }
     }
@@ -1958,6 +1977,7 @@ pub(crate) fn run_post_filters(
 /// mi-aligned pre-filter reconstruction + the tile config + the parsed frame
 /// header. Hidden: harness entry so differential tests can drive the C
 /// reference filter over the exact same pre-filter state.
+#[cfg(feature = "__internals")]
 #[doc(hidden)]
 #[allow(clippy::type_complexity)]
 pub fn decode_frame_obus_prefilter(
@@ -1967,6 +1987,9 @@ pub fn decode_frame_obus_prefilter(
 }
 
 /// [`decode_frame_obus_prefilter`] with a caller-supplied [`DecodeConfig`].
+#[cfg(feature = "__internals")]
+#[doc(hidden)]
+#[allow(clippy::type_complexity)]
 pub fn decode_frame_obus_prefilter_with(
     data: &[u8],
     config: &DecodeConfig,
@@ -2312,8 +2335,20 @@ fn finish_frame(
 /// INTRA_FRAME`, `mode_lf = MODE_LF_LUT[y_mode]` (0 for every intra mode),
 /// `is_inter = use_intrabc` (rejected upstream, so false), and the block's
 /// post-update delta-lf carries.
+#[cfg(feature = "__internals")]
 #[doc(hidden)]
 pub fn build_lf_inputs(
+    t: &KfTileDecode,
+    cfg: &KfTileConfig,
+    p: &FrameHeaderObu,
+) -> (
+    Vec<aom_dsp::loopfilter::frame::LfMi>,
+    aom_dsp::loopfilter::frame::LfParams,
+) {
+    build_lf_inputs_impl(t, cfg, p)
+}
+
+fn build_lf_inputs_impl(
     t: &KfTileDecode,
     cfg: &KfTileConfig,
     p: &FrameHeaderObu,
@@ -2410,6 +2445,7 @@ pub fn build_lf_inputs(
 /// Run [`aom_dsp::loopfilter::frame::loop_filter_frame`] over the (mi-aligned)
 /// recon planes, exactly as the C decoder does after tile decode. Hidden:
 /// harnesses recompose the filter pipeline stage by stage.
+#[cfg(feature = "__internals")]
 #[doc(hidden)]
 pub fn apply_deblock(t: &mut KfTileDecode, cfg: &KfTileConfig, p: &FrameHeaderObu) {
     // A `None` token is never polled, so this cannot fail.
@@ -2429,7 +2465,7 @@ fn apply_deblock_stop(
         LfFrameBuf, LfFrameBufU8, LfMiGrid, loop_filter_frame_pulse, loop_filter_frame_u8_pulse,
     };
 
-    let (mi, params) = build_lf_inputs(t, cfg, p);
+    let (mi, params) = build_lf_inputs_impl(t, cfg, p);
     let grid = LfMiGrid {
         mi: &mi,
         stride: cfg.mi_cols as usize,
@@ -2511,6 +2547,7 @@ fn apply_deblock_stop(
 ///   strength (all-skip) keep `-1`: they are skipped either way (empty
 ///   dlist / the -1 arm), matching the C's stale-field-never-consumed
 ///   behavior. Hidden: harness entry.
+#[cfg(feature = "__internals")]
 #[doc(hidden)]
 pub fn apply_cdef(t: &mut KfTileDecode, cfg: &KfTileConfig, p: &FrameHeaderObu) {
     // A `None` token is never polled, so this cannot fail.

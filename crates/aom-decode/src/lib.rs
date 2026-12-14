@@ -248,7 +248,10 @@ pub mod superres;
 #[allow(dead_code)]
 pub(crate) mod superres;
 
+#[cfg(feature = "__internals")]
 pub use plane::ReconPlane;
+#[cfg(not(feature = "__internals"))]
+pub(crate) use plane::ReconPlane;
 
 // `pub` (doc-hidden) so the encode-side differential tests can name the
 // decode-side selector. Both QM tables now live in ONE place — `aom_dsp::quant`
@@ -432,1147 +435,1161 @@ use aom_dsp::txb::{
     ext_tx_derive, get_txb_ctx, read_coeffs_txb_full, txb_entropy_context, txb_high, txb_wide,
 };
 
-// ---- spec constants (av1/common/common_data.h) --------------------------------
+#[cfg(feature = "__internals")]
+pub use tile_internals::*;
+#[cfg(not(feature = "__internals"))]
+#[allow(unused_imports)]
+pub(crate) use tile_internals::*;
 
-/// `mi_size_wide[BLOCK_SIZES_ALL]`: block width in 4x4 mode-info units.
-pub const MI_SIZE_WIDE: [i32; 22] = [
-    1, 1, 2, 2, 2, 4, 4, 4, 8, 8, 8, 16, 16, 16, 32, 32, 1, 4, 2, 8, 4, 16,
-];
-/// `mi_size_high[BLOCK_SIZES_ALL]`: block height in 4x4 mode-info units.
-pub const MI_SIZE_HIGH: [i32; 22] = [
-    1, 2, 1, 2, 4, 2, 4, 8, 4, 8, 16, 8, 16, 32, 16, 32, 4, 1, 8, 2, 16, 4,
-];
-/// `block_size_wide[BLOCK_SIZES_ALL]`: block width in pixels.
-pub const BLOCK_SIZE_WIDE: [i32; 22] = [
-    4, 4, 8, 8, 8, 16, 16, 16, 32, 32, 32, 64, 64, 64, 128, 128, 4, 16, 8, 32, 16, 64,
-];
-/// `block_size_high[BLOCK_SIZES_ALL]`: block height in pixels.
-pub const BLOCK_SIZE_HIGH: [i32; 22] = [
-    4, 8, 4, 8, 16, 8, 16, 32, 16, 32, 64, 32, 64, 128, 64, 128, 16, 4, 32, 8, 64, 16,
-];
-/// `max_txsize_rect_lookup[BLOCK_SIZES_ALL]`: the largest (rectangular) transform
-/// for each block size — the per-block `tx_size` under `TX_MODE_LARGEST`
-/// (`tx_size_from_tx_mode`, no tx-size bits coded).
-pub const MAX_TXSIZE_RECT_LOOKUP: [usize; 22] = [
-    0, 5, 6, 1, 7, 8, 2, 9, 10, 3, 11, 12, 4, 4, 4, 4, 13, 14, 15, 16, 17, 18,
-];
-/// `tx_size_wide[TX_SIZES_ALL]` / `tx_size_high[TX_SIZES_ALL]`: transform pixels.
-pub const TX_SIZE_WIDE: [usize; 19] = [
-    4, 8, 16, 32, 64, 4, 8, 8, 16, 16, 32, 32, 64, 4, 16, 8, 32, 16, 64,
-];
-/// `tx_size_high[TX_SIZES_ALL]`: transform height in pixels.
-pub const TX_SIZE_HIGH: [usize; 19] = [
-    4, 8, 16, 32, 64, 8, 4, 16, 8, 32, 16, 64, 32, 16, 4, 32, 8, 64, 16,
-];
-/// `tx_size_wide_unit` / `tx_size_high_unit`: transform dims in 4x4 mi units.
-pub const TX_SIZE_WIDE_UNIT: [usize; 19] =
-    [1, 2, 4, 8, 16, 1, 2, 2, 4, 4, 8, 8, 16, 1, 4, 2, 8, 4, 16];
-/// `tx_size_high_unit[TX_SIZES_ALL]`: transform height in 4x4 mi units.
-pub const TX_SIZE_HIGH_UNIT: [usize; 19] =
-    [1, 2, 4, 8, 16, 2, 1, 4, 2, 8, 4, 16, 8, 4, 1, 8, 2, 16, 4];
+#[cfg_attr(not(feature = "__internals"), allow(dead_code))]
+mod tile_internals {
+    use super::*;
 
-/// `BlockSize` discriminant for 8x8 (libaom `BLOCK_*` order).
-pub const BLOCK_8X8: usize = 3;
-/// `BlockSize` discriminant for 64x64.
-pub const BLOCK_64X64: usize = 12;
-/// `BlockSize` discriminant for 128x128.
-pub const BLOCK_128X128: usize = 15;
+    // ---- spec constants (av1/common/common_data.h) --------------------------------
 
-/// `PARTITION_TYPE` discriminant `PARTITION_NONE` (libaom order).
-pub const PARTITION_NONE: usize = 0;
-/// `PARTITION_TYPE` discriminant `PARTITION_HORZ` (libaom order).
-pub const PARTITION_HORZ: usize = 1;
-/// `PARTITION_TYPE` discriminant `PARTITION_VERT` (libaom order).
-pub const PARTITION_VERT: usize = 2;
-/// `PARTITION_TYPE` discriminant `PARTITION_SPLIT` (libaom order).
-pub const PARTITION_SPLIT: usize = 3;
-/// `PARTITION_TYPE` discriminant `PARTITION_HORZ_A` (libaom order).
-pub const PARTITION_HORZ_A: usize = 4;
-/// `PARTITION_TYPE` discriminant `PARTITION_HORZ_B` (libaom order).
-pub const PARTITION_HORZ_B: usize = 5;
-/// `PARTITION_TYPE` discriminant `PARTITION_VERT_A` (libaom order).
-pub const PARTITION_VERT_A: usize = 6;
-/// `PARTITION_TYPE` discriminant `PARTITION_VERT_B` (libaom order).
-pub const PARTITION_VERT_B: usize = 7;
-/// `PARTITION_TYPE` discriminant `PARTITION_HORZ_4` (libaom order).
-pub const PARTITION_HORZ_4: usize = 8;
-/// `PARTITION_TYPE` discriminant `PARTITION_VERT_4` (libaom order).
-pub const PARTITION_VERT_4: usize = 9;
+    /// `mi_size_wide[BLOCK_SIZES_ALL]`: block width in 4x4 mode-info units.
+    pub const MI_SIZE_WIDE: [i32; 22] = [
+        1, 1, 2, 2, 2, 4, 4, 4, 8, 8, 8, 16, 16, 16, 32, 32, 1, 4, 2, 8, 4, 16,
+    ];
+    /// `mi_size_high[BLOCK_SIZES_ALL]`: block height in 4x4 mode-info units.
+    pub const MI_SIZE_HIGH: [i32; 22] = [
+        1, 2, 1, 2, 4, 2, 4, 8, 4, 8, 16, 8, 16, 32, 16, 32, 4, 1, 8, 2, 16, 4,
+    ];
+    /// `block_size_wide[BLOCK_SIZES_ALL]`: block width in pixels.
+    pub const BLOCK_SIZE_WIDE: [i32; 22] = [
+        4, 4, 8, 8, 8, 16, 16, 16, 32, 32, 32, 64, 64, 64, 128, 128, 4, 16, 8, 32, 16, 64,
+    ];
+    /// `block_size_high[BLOCK_SIZES_ALL]`: block height in pixels.
+    pub const BLOCK_SIZE_HIGH: [i32; 22] = [
+        4, 8, 4, 8, 16, 8, 16, 32, 16, 32, 64, 32, 64, 128, 64, 128, 16, 4, 32, 8, 64, 16,
+    ];
+    /// `max_txsize_rect_lookup[BLOCK_SIZES_ALL]`: the largest (rectangular) transform
+    /// for each block size — the per-block `tx_size` under `TX_MODE_LARGEST`
+    /// (`tx_size_from_tx_mode`, no tx-size bits coded).
+    pub const MAX_TXSIZE_RECT_LOOKUP: [usize; 22] = [
+        0, 5, 6, 1, 7, 8, 2, 9, 10, 3, 11, 12, 4, 4, 4, 4, 13, 14, 15, 16, 17, 18,
+    ];
+    /// `tx_size_wide[TX_SIZES_ALL]` / `tx_size_high[TX_SIZES_ALL]`: transform pixels.
+    pub const TX_SIZE_WIDE: [usize; 19] = [
+        4, 8, 16, 32, 64, 4, 8, 8, 16, 16, 32, 32, 64, 4, 16, 8, 32, 16, 64,
+    ];
+    /// `tx_size_high[TX_SIZES_ALL]`: transform height in pixels.
+    pub const TX_SIZE_HIGH: [usize; 19] = [
+        4, 8, 16, 32, 64, 8, 4, 16, 8, 32, 16, 64, 32, 16, 4, 32, 8, 64, 16,
+    ];
+    /// `tx_size_wide_unit` / `tx_size_high_unit`: transform dims in 4x4 mi units.
+    pub const TX_SIZE_WIDE_UNIT: [usize; 19] =
+        [1, 2, 4, 8, 16, 1, 2, 2, 4, 4, 8, 8, 16, 1, 4, 2, 8, 4, 16];
+    /// `tx_size_high_unit[TX_SIZES_ALL]`: transform height in 4x4 mi units.
+    pub const TX_SIZE_HIGH_UNIT: [usize; 19] =
+        [1, 2, 4, 8, 16, 2, 1, 4, 2, 8, 4, 16, 8, 4, 1, 8, 2, 16, 4];
 
-/// `PREDICTION_MODE::DC_PRED`.
-pub const DC_PRED: i32 = 0;
-const SMOOTH_PRED: i32 = 9;
-const SMOOTH_H_PRED: i32 = 11;
-/// `UV_CFL_PRED` (enums.h): the chroma-from-luma UV mode.
-pub const UV_CFL_PRED: i32 = 13;
-/// `ANGLE_STEP`: coded angle deltas scale by 3 degrees.
-pub const ANGLE_STEP: i32 = 3;
+    /// `BlockSize` discriminant for 8x8 (libaom `BLOCK_*` order).
+    pub const BLOCK_8X8: usize = 3;
+    /// `BlockSize` discriminant for 64x64.
+    pub const BLOCK_64X64: usize = 12;
+    /// `BlockSize` discriminant for 128x128.
+    pub const BLOCK_128X128: usize = 15;
 
-/// The 64x64-superblock mi count (16 mi/side) — `mi_size_high[BLOCK_64X64]`.
-/// [`KfTileConfig::sb_size_128`] selects the LIVE per-tile value (16 or 32);
-/// this constant is the 64x64 default/fallback used where the config isn't
-/// in scope.
-const SB_MI: i32 = 16;
+    /// `PARTITION_TYPE` discriminant `PARTITION_NONE` (libaom order).
+    pub const PARTITION_NONE: usize = 0;
+    /// `PARTITION_TYPE` discriminant `PARTITION_HORZ` (libaom order).
+    pub const PARTITION_HORZ: usize = 1;
+    /// `PARTITION_TYPE` discriminant `PARTITION_VERT` (libaom order).
+    pub const PARTITION_VERT: usize = 2;
+    /// `PARTITION_TYPE` discriminant `PARTITION_SPLIT` (libaom order).
+    pub const PARTITION_SPLIT: usize = 3;
+    /// `PARTITION_TYPE` discriminant `PARTITION_HORZ_A` (libaom order).
+    pub const PARTITION_HORZ_A: usize = 4;
+    /// `PARTITION_TYPE` discriminant `PARTITION_HORZ_B` (libaom order).
+    pub const PARTITION_HORZ_B: usize = 5;
+    /// `PARTITION_TYPE` discriminant `PARTITION_VERT_A` (libaom order).
+    pub const PARTITION_VERT_A: usize = 6;
+    /// `PARTITION_TYPE` discriminant `PARTITION_VERT_B` (libaom order).
+    pub const PARTITION_VERT_B: usize = 7;
+    /// `PARTITION_TYPE` discriminant `PARTITION_HORZ_4` (libaom order).
+    pub const PARTITION_HORZ_4: usize = 8;
+    /// `PARTITION_TYPE` discriminant `PARTITION_VERT_4` (libaom order).
+    pub const PARTITION_VERT_4: usize = 9;
 
-// ---- chroma spec helpers (av1_common_int.h / blockd.h / reconintra.c) ------------
+    /// `PREDICTION_MODE::DC_PRED`.
+    pub const DC_PRED: i32 = 0;
+    pub(super) const SMOOTH_PRED: i32 = 9;
+    pub(super) const SMOOTH_H_PRED: i32 = 11;
+    /// `UV_CFL_PRED` (enums.h): the chroma-from-luma UV mode.
+    pub const UV_CFL_PRED: i32 = 13;
+    /// `ANGLE_STEP`: coded angle deltas scale by 3 degrees.
+    pub const ANGLE_STEP: i32 = 3;
 
-/// `is_chroma_reference` (av1_common_int.h): does this block carry the chroma
-/// information for its (possibly shared) chroma area? With subsampling, blocks
-/// with an odd mi count on that axis are chroma-referenced only at odd mi
-/// positions (the bottom/right member of the group codes the merged chroma).
-pub fn is_chroma_reference(
-    mi_row: i32,
-    mi_col: i32,
-    bsize: usize,
-    ss_x: usize,
-    ss_y: usize,
-) -> bool {
-    let bw = MI_SIZE_WIDE[bsize];
-    let bh = MI_SIZE_HIGH[bsize];
-    ((mi_row & 0x01) != 0 || (bh & 0x01) == 0 || ss_y == 0)
-        && ((mi_col & 0x01) != 0 || (bw & 0x01) == 0 || ss_x == 0)
-}
+    /// The 64x64-superblock mi count (16 mi/side) — `mi_size_high[BLOCK_64X64]`.
+    /// [`KfTileConfig::sb_size_128`] selects the LIVE per-tile value (16 or 32);
+    /// this constant is the 64x64 default/fallback used where the config isn't
+    /// in scope.
+    pub(super) const SB_MI: i32 = 16;
 
-/// `av1_get_adjusted_tx_size` (blockd.h): 64-wide/high transforms clamp to 32
-/// on that axis for chroma (and other adjusted-size users).
-pub fn adjusted_tx_size(tx_size: usize) -> usize {
-    match tx_size {
-        4 | 11 | 12 => 3, // TX_64X64 / TX_32X64 / TX_64X32 -> TX_32X32
-        18 => 10,         // TX_64X16 -> TX_32X16
-        17 => 9,          // TX_16X64 -> TX_16X32
-        t => t,
+    // ---- chroma spec helpers (av1_common_int.h / blockd.h / reconintra.c) ------------
+
+    /// `is_chroma_reference` (av1_common_int.h): does this block carry the chroma
+    /// information for its (possibly shared) chroma area? With subsampling, blocks
+    /// with an odd mi count on that axis are chroma-referenced only at odd mi
+    /// positions (the bottom/right member of the group codes the merged chroma).
+    pub fn is_chroma_reference(
+        mi_row: i32,
+        mi_col: i32,
+        bsize: usize,
+        ss_x: usize,
+        ss_y: usize,
+    ) -> bool {
+        let bw = MI_SIZE_WIDE[bsize];
+        let bh = MI_SIZE_HIGH[bsize];
+        ((mi_row & 0x01) != 0 || (bh & 0x01) == 0 || ss_y == 0)
+            && ((mi_col & 0x01) != 0 || (bw & 0x01) == 0 || ss_x == 0)
     }
-}
 
-/// `av1_get_max_uv_txsize` (blockd.h): the chroma transform size — the largest
-/// rectangular transform of the chroma plane block size, 64-clamped. This is
-/// the whole-block chroma `tx_size` (`av1_get_tx_size(plane > 0)`, lossless off).
-///
-/// # Panics
-///
-/// `(bsize, ss_x, ss_y)` must have a valid chroma plane size — not the
-/// `BLOCK_INVALID` (255) hole in `av1_ss_size_lookup`, which exists only for
-/// 4:2:2 (and the unreachable 4:4:0). That is a CORRUPT-FRAME condition, not an
-/// internal invariant: `decode_mbmi_block` (decodeframe.c:393-401) rejects it
-/// with `AOM_CODEC_CORRUPT_FRAME` and this decoder rejects it in
-/// `decode_partition` / `decode_block`, so callers driving this from an
-/// untrusted bitstream must reject it too. The `debug_assert_ne!` this replaces
-/// was compiled out in release builds, leaving an anonymous "index out of
-/// bounds" as the only diagnostic; this is the same bounds check, named.
-pub fn max_uv_txsize(bsize: usize, ss_x: usize, ss_y: usize) -> usize {
-    let plane_bsize = get_plane_block_size(bsize, ss_x, ss_y);
-    let max_rect = MAX_TXSIZE_RECT_LOOKUP
-        .get(plane_bsize)
-        .copied()
-        .unwrap_or_else(|| {
-            panic!(
-                "max_uv_txsize: luma bsize {bsize} has no valid chroma plane size at \
+    /// `av1_get_adjusted_tx_size` (blockd.h): 64-wide/high transforms clamp to 32
+    /// on that axis for chroma (and other adjusted-size users).
+    pub fn adjusted_tx_size(tx_size: usize) -> usize {
+        match tx_size {
+            4 | 11 | 12 => 3, // TX_64X64 / TX_32X64 / TX_64X32 -> TX_32X32
+            18 => 10,         // TX_64X16 -> TX_32X16
+            17 => 9,          // TX_16X64 -> TX_16X32
+            t => t,
+        }
+    }
+
+    /// `av1_get_max_uv_txsize` (blockd.h): the chroma transform size — the largest
+    /// rectangular transform of the chroma plane block size, 64-clamped. This is
+    /// the whole-block chroma `tx_size` (`av1_get_tx_size(plane > 0)`, lossless off).
+    ///
+    /// # Panics
+    ///
+    /// `(bsize, ss_x, ss_y)` must have a valid chroma plane size — not the
+    /// `BLOCK_INVALID` (255) hole in `av1_ss_size_lookup`, which exists only for
+    /// 4:2:2 (and the unreachable 4:4:0). That is a CORRUPT-FRAME condition, not an
+    /// internal invariant: `decode_mbmi_block` (decodeframe.c:393-401) rejects it
+    /// with `AOM_CODEC_CORRUPT_FRAME` and this decoder rejects it in
+    /// `decode_partition` / `decode_block`, so callers driving this from an
+    /// untrusted bitstream must reject it too. The `debug_assert_ne!` this replaces
+    /// was compiled out in release builds, leaving an anonymous "index out of
+    /// bounds" as the only diagnostic; this is the same bounds check, named.
+    pub fn max_uv_txsize(bsize: usize, ss_x: usize, ss_y: usize) -> usize {
+        let plane_bsize = get_plane_block_size(bsize, ss_x, ss_y);
+        let max_rect = MAX_TXSIZE_RECT_LOOKUP
+            .get(plane_bsize)
+            .copied()
+            .unwrap_or_else(|| {
+                panic!(
+                    "max_uv_txsize: luma bsize {bsize} has no valid chroma plane size at \
                  subsampling ({ss_x},{ss_y}) — a corrupt-frame condition the caller must \
                  reject before reconstruction"
-            )
-        });
-    adjusted_tx_size(max_rect)
-}
-
-/// `scale_chroma_bsize` (reconintra.c): the block size the chroma availability
-/// logic (`has_top_right`/`has_bottom_left`) sees — sub-8x8 dimensions on a
-/// subsampled axis are promoted to the shared-chroma group's size.
-pub fn scale_chroma_bsize(bsize: usize, ss_x: usize, ss_y: usize) -> usize {
-    const BLOCK_4X4: usize = 0;
-    const BLOCK_4X8: usize = 1;
-    const BLOCK_8X4: usize = 2;
-    const BLOCK_8X16: usize = 4;
-    const BLOCK_16X8: usize = 5;
-    const BLOCK_4X16: usize = 16;
-    const BLOCK_16X4: usize = 17;
-    match bsize {
-        BLOCK_4X4 => match (ss_x, ss_y) {
-            (1, 1) => BLOCK_8X8,
-            (1, 0) => BLOCK_8X4,
-            (0, 1) => BLOCK_4X8,
-            _ => bsize,
-        },
-        BLOCK_4X8 => match (ss_x, ss_y) {
-            (1, _) => BLOCK_8X8,
-            _ => bsize,
-        },
-        BLOCK_8X4 => match (ss_x, ss_y) {
-            (_, 1) => BLOCK_8X8,
-            _ => bsize,
-        },
-        BLOCK_4X16 => match (ss_x, ss_y) {
-            (1, _) => BLOCK_8X16,
-            _ => bsize,
-        },
-        BLOCK_16X4 => match (ss_x, ss_y) {
-            (_, 1) => BLOCK_16X8,
-            _ => bsize,
-        },
-        _ => bsize,
+                )
+            });
+        adjusted_tx_size(max_rect)
     }
-}
 
-/// `_intra_mode_to_tx_type[INTRA_MODES]` (blockd.h): the transform type an intra
-/// prediction mode implies for chroma (UV transform types are not coded).
-const INTRA_MODE_TO_TX_TYPE: [usize; 13] = [0, 1, 2, 0, 3, 1, 2, 2, 1, 3, 1, 2, 3];
-
-/// `av1_get_tx_type` (blockd.h), intra UV: the mode-implied type, demoted to
-/// DCT_DCT when the block's ext-tx set does not carry it.
-pub fn uv_tx_type(uv_mode: i32, uv_tx_size: usize, reduced_tx_set: bool) -> usize {
-    let t = INTRA_MODE_TO_TX_TYPE[get_uv_mode(uv_mode as usize) as usize];
-    if ext_tx_derive(uv_tx_size, false, reduced_tx_set, t, false, 0, 0).used == 1 {
-        t
-    } else {
-        0
+    /// `scale_chroma_bsize` (reconintra.c): the block size the chroma availability
+    /// logic (`has_top_right`/`has_bottom_left`) sees — sub-8x8 dimensions on a
+    /// subsampled axis are promoted to the shared-chroma group's size.
+    pub fn scale_chroma_bsize(bsize: usize, ss_x: usize, ss_y: usize) -> usize {
+        const BLOCK_4X4: usize = 0;
+        const BLOCK_4X8: usize = 1;
+        const BLOCK_8X4: usize = 2;
+        const BLOCK_8X16: usize = 4;
+        const BLOCK_16X8: usize = 5;
+        const BLOCK_4X16: usize = 16;
+        const BLOCK_16X4: usize = 17;
+        match bsize {
+            BLOCK_4X4 => match (ss_x, ss_y) {
+                (1, 1) => BLOCK_8X8,
+                (1, 0) => BLOCK_8X4,
+                (0, 1) => BLOCK_4X8,
+                _ => bsize,
+            },
+            BLOCK_4X8 => match (ss_x, ss_y) {
+                (1, _) => BLOCK_8X8,
+                _ => bsize,
+            },
+            BLOCK_8X4 => match (ss_x, ss_y) {
+                (_, 1) => BLOCK_8X8,
+                _ => bsize,
+            },
+            BLOCK_4X16 => match (ss_x, ss_y) {
+                (1, _) => BLOCK_8X16,
+                _ => bsize,
+            },
+            BLOCK_16X4 => match (ss_x, ss_y) {
+                (_, 1) => BLOCK_16X8,
+                _ => bsize,
+            },
+            _ => bsize,
+        }
     }
-}
 
-/// `ROUND_POWER_OF_TWO`.
-#[inline]
-fn round_power_of_two(value: i32, n: usize) -> i32 {
-    (value + ((1 << n) >> 1)) >> n
-}
+    /// `_intra_mode_to_tx_type[INTRA_MODES]` (blockd.h): the transform type an intra
+    /// prediction mode implies for chroma (UV transform types are not coded).
+    const INTRA_MODE_TO_TX_TYPE: [usize; 13] = [0, 1, 2, 0, 3, 1, 2, 2, 1, 3, 1, 2, 3];
 
-/// `max_block_wide` / `max_block_high` (blockd.h) for an arbitrary plane: the
-/// plane block's in-frame extent in the plane's 4px units — the plane block
-/// size reduced by the (negative, luma-eighth-pel) frame-edge distance scaled
-/// by the plane subsampling.
-pub fn max_block_units_ss(plane_px: i32, mb_to_edge: i32, ss: usize) -> usize {
-    let px = if mb_to_edge < 0 {
-        plane_px + (mb_to_edge >> (3 + ss))
-    } else {
-        plane_px
-    };
-    (px >> 2) as usize
-}
+    /// `av1_get_tx_type` (blockd.h), intra UV: the mode-implied type, demoted to
+    /// DCT_DCT when the block's ext-tx set does not carry it.
+    pub fn uv_tx_type(uv_mode: i32, uv_tx_size: usize, reduced_tx_set: bool) -> usize {
+        let t = INTRA_MODE_TO_TX_TYPE[get_uv_mode(uv_mode as usize) as usize];
+        if ext_tx_derive(uv_tx_size, false, reduced_tx_set, t, false, 0, 0).used == 1 {
+            t
+        } else {
+            0
+        }
+    }
 
-// ---- configuration -------------------------------------------------------------
+    /// `ROUND_POWER_OF_TWO`.
+    #[inline]
+    pub(super) fn round_power_of_two(value: i32, n: usize) -> i32 {
+        (value + ((1 << n) >> 1)) >> n
+    }
 
-/// Frame/tile-level configuration for the KEY-frame luma decode driver. The tile
-/// is the whole frame (tile origin 0,0; tile ends = frame ends). See the crate
-/// docs for the gates that are fixed off in this cut.
-#[derive(Clone, Debug)]
-pub struct KfTileConfig {
-    /// Frame height/width in 4x4 mode-info units (whole-mi frame sizes only).
-    pub mi_rows: i32,
-    /// Frame width in 4x4 mode-info units.
-    pub mi_cols: i32,
-    /// Bit depth (8/10/12); pixels are u16 at every depth.
-    pub bd: i32,
-    /// `seq_params->monochrome`: when true no UV symbols exist and the luma
-    /// reconstruction is the complete frame. When false the U/V planes are
-    /// fully reconstructed (mode-info symbols, chroma coefficients, intra +
-    /// CfL prediction) at the configured subsampling.
-    pub monochrome: bool,
-    /// `seq_params->subsampling_x` / `subsampling_y` (only meaningful when
-    /// `!monochrome`): (0,0) = 4:4:4, (1,0) = 4:2:2, (1,1) = 4:2:0. A
-    /// subsampled axis requires an even mi count (the C `set_mb_mi` aligns
-    /// frame mi dimensions to 8 pixels, so shared-chroma groups never straddle
-    /// the frame edge).
-    pub subsampling_x: usize,
-    /// Vertical chroma subsampling (see [`Self::subsampling_x`]).
-    pub subsampling_y: usize,
-    /// `seq_params->color_config.matrix_coefficients` (CICP). Needed for
-    /// film-grain synthesis (`AOM_CICP_MC_IDENTITY` (0) selects the luma legal
-    /// range for chroma under `clip_to_restricted_range`) and carried through
-    /// to [`frame::FrameDecode`] for the caller's color pipeline.
-    pub matrix_coefficients: i32,
-    /// `seq_params->color_config.color_primaries` (CICP). Display metadata
-    /// only — no effect on reconstruction; carried to `FrameDecode`.
-    pub color_primaries: i32,
-    /// `seq_params->color_config.transfer_characteristics` (CICP). Display
-    /// metadata only; carried to `FrameDecode`.
-    pub transfer_characteristics: i32,
-    /// `seq_params->color_config.color_range` (true = full range). Display
-    /// metadata only; carried to `FrameDecode`.
-    pub full_range: bool,
-    /// `seq_params->color_config.chroma_sample_position`
-    /// (`AOM_CSP_UNKNOWN`/`_VERTICAL`/`_COLOCATED`). Display metadata only;
-    /// carried to `FrameDecode`.
-    pub chroma_sample_position: i32,
-    /// `cdef_info.cdef_bits` (0..=3): per-64x64 CDEF strength literal width.
-    pub cdef_bits: u32,
-    /// `!seq_params->enable_intra_edge_filter`.
-    pub disable_edge_filter: bool,
-    /// `seq_params->enable_filter_intra` (the bsize/mode gates are per block).
-    pub enable_filter_intra: bool,
-    /// `features.tx_mode`: `TX_MODE_LARGEST` (no tx-size bits) or
-    /// `TX_MODE_SELECT` (per-block tx-size depth symbols). `ONLY_4X4` requires
-    /// `coded_lossless`, which is out of scope.
-    pub tx_mode: TxMode,
-    /// `features.reduced_tx_set_used`.
-    pub reduced_tx_set: bool,
-    /// `quant_params.base_qindex` (the frame base; a block's effective
-    /// qindex is `av1_get_qindex(seg, segment_id, base_or_carry)`). Also the
-    /// tx-type signalling gate: `av1_read_tx_type` codes tx types only when
-    /// `xd->qindex[segment_id]` — the per-segment FRAME-level qindex, not
-    /// the delta-q-modified carry — is non-zero. `base_qindex == 0` with all
-    /// plane deltas zero would be `coded_lossless` in C (a different decode
-    /// path, out of scope): give a zero-base config a non-zero plane delta.
-    pub base_qindex: i32,
-    /// `quant_params.y_dc_delta_q` / `u_dc_delta_q` / `u_ac_delta_q` /
-    /// `v_dc_delta_q` / `v_ac_delta_q` (read_quantization; each in
-    /// `[-63, 63]`). Y's AC has no delta — `base_qindex` is the Y AC point.
-    pub y_dc_delta_q: i32,
-    /// U-plane DC quantizer delta (`[-63, 63]`).
-    pub u_dc_delta_q: i32,
-    /// U-plane AC quantizer delta (`[-63, 63]`).
-    pub u_ac_delta_q: i32,
-    /// V-plane DC quantizer delta (`[-63, 63]`).
-    pub v_dc_delta_q: i32,
-    /// V-plane AC quantizer delta (`[-63, 63]`).
-    pub v_ac_delta_q: i32,
-    /// `delta_q_info.delta_q_present_flag` (requires `base_qindex > 0`, as
-    /// the C frame header only codes it then) + `delta_q_res` (1/2/4/8).
-    pub delta_q_present: bool,
-    /// `delta_q_res`: the per-superblock qindex delta step (1/2/4/8).
-    pub delta_q_res: i32,
-    /// `delta_q_info.delta_lf_present_flag` / `delta_lf_multi` /
-    /// `delta_lf_res` (1/2/4/8). Only codable when `delta_q_present` (the C
-    /// frame header nests it there). Decoded and carried per block; no
-    /// reconstruction effect INSIDE the tile decoder (which returns the
-    /// pre-filter reconstruction, like C's). `frame.rs`'s deblock stage does
-    /// read the per-block `delta_lf_from_base` / `delta_lf[]` carries when it
-    /// filters the frame — see the crate-doc delta-LF bullet.
-    pub delta_lf_present: bool,
-    /// `delta_lf_multi`: separate loop-filter deltas per component.
-    pub delta_lf_multi: bool,
-    /// `delta_lf_res`: the per-block loop-filter delta step (1/2/4/8).
-    pub delta_lf_res: i32,
-    /// Loop-restoration frame geometry (`cm->rst_info` slice): per-plane
-    /// frame restoration type + unit size + the frame crop dims that size
-    /// the unit grid. Default (all `RESTORE_NONE`) codes no RU params —
-    /// the pre-restoration tile syntax is unchanged.
-    pub lr: aom_dsp::entropy::lr::LrFrameConfig,
-    /// `cm->seg` — the frame's segmentation state (`read_segmentation`, the
-    /// KEY-frame form: when enabled, `update_map`/`update_data` are forced on
-    /// and `temporal_update` off). When enabled, per-block segment ids are
-    /// coded in the tile (the spatial-pred symbol / spatial prediction on
-    /// skip), `SEG_LVL_ALT_Q` shifts each block's dequant qindex
-    /// (`av1_get_qindex`), and `SEG_LVL_SKIP` forces the block skip flag.
-    /// No segment may be LOSSLESS (effective qindex 0 with all plane deltas
-    /// zero — `xd->lossless[i]`): that switches the C per-block transform
-    /// path (forced TX_4X4 + WHT), which is out of scope (asserted).
-    pub seg: Segmentation,
-    /// `seq_params->sb_size == BLOCK_128X128` (`use_128x128_superblock` from
-    /// the sequence header): `false` = 64x64 superblocks (`mib_size` = 16 mi
-    /// per side, partition tree roots at [`BLOCK_64X64`]); `true` = 128x128
-    /// (`mib_size` = 32, roots at [`BLOCK_128X128`]). Drives the tile SB
-    /// walk step, the partition-tree root bsize, the per-SB left-context
-    /// reset stride, [`aom_dsp::entropy::partition::read_cdef`]'s
-    /// `cdef_transmitted[4]` unit indexing (already generic on `sb_size`),
-    /// and the loop-restoration corners-in-sb SB extent
-    /// ([`aom_dsp::entropy::lr::lr_corners_in_sb`]'s `mi_size_wide`/`mi_size_high`
-    /// args). CDEF's own 64x64 filter-block granularity and restoration's
-    /// RU (unit) size are independent of this flag (spec-fixed / a separate
-    /// config axis, respectively).
-    pub sb_size_128: bool,
-    /// `features.allow_screen_content_tools` (frame header): gates PALETTE mode
-    /// per-block (`av1_allow_palette`, `allow_palette` — also needs the
-    /// block's own bsize <= 64x64). Intra block copy (`allow_intrabc`) is the
-    /// OTHER screen-content tool this flag enables in C.
-    pub allow_screen_content_tools: bool,
-    /// `p.allow_intrabc` (frame header): intra block copy. Monochrome intrabc
-    /// KEY frames are in the envelope; colour intrabc is still rejected upstream
-    /// in `frame.rs` pending chroma reconstruction. Drives
-    /// [`KfBlockState::allow_intrabc`].
-    pub allow_intrabc: bool,
-    /// `quant_params.using_qmatrix` (`read_quantization`): the frame codes
-    /// per-position inverse-QM weights into each 2-D-transform block's dequant
-    /// (`av1_get_iqmatrix` / [`crate::qm`]). When false every block takes the
-    /// flat dequant (the pre-QM behaviour), so a non-QM frame is unaffected.
-    pub using_qmatrix: bool,
-    /// `quant_params.qmatrix_level_y` / `_u` / `_v` (`QM_LEVEL_BITS` = 4 each,
-    /// `0..=15`): the per-plane QM level selecting the `iwt_matrix_ref` set.
-    /// Only meaningful when `using_qmatrix`; level 15 is the flat matrix.
-    pub qm_y: usize,
-    /// U-plane QM level (see [`Self::qm_y`]).
-    pub qm_u: usize,
-    /// V-plane QM level (see [`Self::qm_y`]).
-    pub qm_v: usize,
-    /// `features.disable_cdf_update` (frame header uncompressed bit; the encoder
-    /// sets it under `cdf_update_mode == 0`, and it is forced on by
-    /// `error_resilient_mode` for reference frames). When true the tile symbol
-    /// reader does NOT adapt CDFs: every `read_symbol` leaves its CDF at the
-    /// loaded/initial value for the whole tile. Threaded to the reader as
-    /// `dec.allow_update_cdf = !disable_cdf_update`
-    /// (`av1/decoder/decodeframe.c`: `allow_update_cdf = !large_scale &&
-    /// !disable_cdf_update`). The single-tile KEY frame is never `large_scale`,
-    /// so the reader's flag is exactly `!disable_cdf_update`.
-    pub disable_cdf_update: bool,
-}
+    /// `max_block_wide` / `max_block_high` (blockd.h) for an arbitrary plane: the
+    /// plane block's in-frame extent in the plane's 4px units — the plane block
+    /// size reduced by the (negative, luma-eighth-pel) frame-edge distance scaled
+    /// by the plane subsampling.
+    pub fn max_block_units_ss(plane_px: i32, mb_to_edge: i32, ss: usize) -> usize {
+        let px = if mb_to_edge < 0 {
+            plane_px + (mb_to_edge >> (3 + ss))
+        } else {
+            plane_px
+        };
+        (px >> 2) as usize
+    }
 
-/// `av1_calculate_segdata` (av1/common/seg_common.c) — the derived
-/// segmentation facts: `segid_preskip` (any active feature `>=
-/// SEG_LVL_REF_FRAME` — the id must be read before the skip flag) and
-/// `last_active_segid` (the highest segment with any active feature, the
-/// segment-id alphabet bound).
-pub fn calculate_segdata(seg: &Segmentation) -> (bool, i32) {
-    /// `SEG_LVL_REF_FRAME` (seg_common.h).
-    const SEG_LVL_REF_FRAME: usize = 5;
-    let mut segid_preskip = false;
-    let mut last_active_segid = 0i32;
-    for i in 0..MAX_SEGMENTS {
-        for j in 0..SEG_LVL_MAX {
-            if seg.feature_mask[i] & (1 << j) != 0 {
-                segid_preskip |= j >= SEG_LVL_REF_FRAME;
-                last_active_segid = i as i32;
+    // ---- configuration -------------------------------------------------------------
+
+    /// Frame/tile-level configuration for the KEY-frame luma decode driver. The tile
+    /// is the whole frame (tile origin 0,0; tile ends = frame ends). See the crate
+    /// docs for the gates that are fixed off in this cut.
+    #[derive(Clone, Debug)]
+    pub struct KfTileConfig {
+        /// Frame height/width in 4x4 mode-info units (whole-mi frame sizes only).
+        pub mi_rows: i32,
+        /// Frame width in 4x4 mode-info units.
+        pub mi_cols: i32,
+        /// Bit depth (8/10/12); pixels are u16 at every depth.
+        pub bd: i32,
+        /// `seq_params->monochrome`: when true no UV symbols exist and the luma
+        /// reconstruction is the complete frame. When false the U/V planes are
+        /// fully reconstructed (mode-info symbols, chroma coefficients, intra +
+        /// CfL prediction) at the configured subsampling.
+        pub monochrome: bool,
+        /// `seq_params->subsampling_x` / `subsampling_y` (only meaningful when
+        /// `!monochrome`): (0,0) = 4:4:4, (1,0) = 4:2:2, (1,1) = 4:2:0. A
+        /// subsampled axis requires an even mi count (the C `set_mb_mi` aligns
+        /// frame mi dimensions to 8 pixels, so shared-chroma groups never straddle
+        /// the frame edge).
+        pub subsampling_x: usize,
+        /// Vertical chroma subsampling (see [`Self::subsampling_x`]).
+        pub subsampling_y: usize,
+        /// `seq_params->color_config.matrix_coefficients` (CICP). Needed for
+        /// film-grain synthesis (`AOM_CICP_MC_IDENTITY` (0) selects the luma legal
+        /// range for chroma under `clip_to_restricted_range`) and carried through
+        /// to [`frame::FrameDecode`] for the caller's color pipeline.
+        pub matrix_coefficients: i32,
+        /// `seq_params->color_config.color_primaries` (CICP). Display metadata
+        /// only — no effect on reconstruction; carried to `FrameDecode`.
+        pub color_primaries: i32,
+        /// `seq_params->color_config.transfer_characteristics` (CICP). Display
+        /// metadata only; carried to `FrameDecode`.
+        pub transfer_characteristics: i32,
+        /// `seq_params->color_config.color_range` (true = full range). Display
+        /// metadata only; carried to `FrameDecode`.
+        pub full_range: bool,
+        /// `seq_params->color_config.chroma_sample_position`
+        /// (`AOM_CSP_UNKNOWN`/`_VERTICAL`/`_COLOCATED`). Display metadata only;
+        /// carried to `FrameDecode`.
+        pub chroma_sample_position: i32,
+        /// `cdef_info.cdef_bits` (0..=3): per-64x64 CDEF strength literal width.
+        pub cdef_bits: u32,
+        /// `!seq_params->enable_intra_edge_filter`.
+        pub disable_edge_filter: bool,
+        /// `seq_params->enable_filter_intra` (the bsize/mode gates are per block).
+        pub enable_filter_intra: bool,
+        /// `features.tx_mode`: `TX_MODE_LARGEST` (no tx-size bits) or
+        /// `TX_MODE_SELECT` (per-block tx-size depth symbols). `ONLY_4X4` requires
+        /// `coded_lossless`, which is out of scope.
+        pub tx_mode: TxMode,
+        /// `features.reduced_tx_set_used`.
+        pub reduced_tx_set: bool,
+        /// `quant_params.base_qindex` (the frame base; a block's effective
+        /// qindex is `av1_get_qindex(seg, segment_id, base_or_carry)`). Also the
+        /// tx-type signalling gate: `av1_read_tx_type` codes tx types only when
+        /// `xd->qindex[segment_id]` — the per-segment FRAME-level qindex, not
+        /// the delta-q-modified carry — is non-zero. `base_qindex == 0` with all
+        /// plane deltas zero would be `coded_lossless` in C (a different decode
+        /// path, out of scope): give a zero-base config a non-zero plane delta.
+        pub base_qindex: i32,
+        /// `quant_params.y_dc_delta_q` / `u_dc_delta_q` / `u_ac_delta_q` /
+        /// `v_dc_delta_q` / `v_ac_delta_q` (read_quantization; each in
+        /// `[-63, 63]`). Y's AC has no delta — `base_qindex` is the Y AC point.
+        pub y_dc_delta_q: i32,
+        /// U-plane DC quantizer delta (`[-63, 63]`).
+        pub u_dc_delta_q: i32,
+        /// U-plane AC quantizer delta (`[-63, 63]`).
+        pub u_ac_delta_q: i32,
+        /// V-plane DC quantizer delta (`[-63, 63]`).
+        pub v_dc_delta_q: i32,
+        /// V-plane AC quantizer delta (`[-63, 63]`).
+        pub v_ac_delta_q: i32,
+        /// `delta_q_info.delta_q_present_flag` (requires `base_qindex > 0`, as
+        /// the C frame header only codes it then) + `delta_q_res` (1/2/4/8).
+        pub delta_q_present: bool,
+        /// `delta_q_res`: the per-superblock qindex delta step (1/2/4/8).
+        pub delta_q_res: i32,
+        /// `delta_q_info.delta_lf_present_flag` / `delta_lf_multi` /
+        /// `delta_lf_res` (1/2/4/8). Only codable when `delta_q_present` (the C
+        /// frame header nests it there). Decoded and carried per block; no
+        /// reconstruction effect INSIDE the tile decoder (which returns the
+        /// pre-filter reconstruction, like C's). `frame.rs`'s deblock stage does
+        /// read the per-block `delta_lf_from_base` / `delta_lf[]` carries when it
+        /// filters the frame — see the crate-doc delta-LF bullet.
+        pub delta_lf_present: bool,
+        /// `delta_lf_multi`: separate loop-filter deltas per component.
+        pub delta_lf_multi: bool,
+        /// `delta_lf_res`: the per-block loop-filter delta step (1/2/4/8).
+        pub delta_lf_res: i32,
+        /// Loop-restoration frame geometry (`cm->rst_info` slice): per-plane
+        /// frame restoration type + unit size + the frame crop dims that size
+        /// the unit grid. Default (all `RESTORE_NONE`) codes no RU params —
+        /// the pre-restoration tile syntax is unchanged.
+        pub lr: aom_dsp::entropy::lr::LrFrameConfig,
+        /// `cm->seg` — the frame's segmentation state (`read_segmentation`, the
+        /// KEY-frame form: when enabled, `update_map`/`update_data` are forced on
+        /// and `temporal_update` off). When enabled, per-block segment ids are
+        /// coded in the tile (the spatial-pred symbol / spatial prediction on
+        /// skip), `SEG_LVL_ALT_Q` shifts each block's dequant qindex
+        /// (`av1_get_qindex`), and `SEG_LVL_SKIP` forces the block skip flag.
+        /// No segment may be LOSSLESS (effective qindex 0 with all plane deltas
+        /// zero — `xd->lossless[i]`): that switches the C per-block transform
+        /// path (forced TX_4X4 + WHT), which is out of scope (asserted).
+        pub seg: Segmentation,
+        /// `seq_params->sb_size == BLOCK_128X128` (`use_128x128_superblock` from
+        /// the sequence header): `false` = 64x64 superblocks (`mib_size` = 16 mi
+        /// per side, partition tree roots at [`BLOCK_64X64`]); `true` = 128x128
+        /// (`mib_size` = 32, roots at [`BLOCK_128X128`]). Drives the tile SB
+        /// walk step, the partition-tree root bsize, the per-SB left-context
+        /// reset stride, [`aom_dsp::entropy::partition::read_cdef`]'s
+        /// `cdef_transmitted[4]` unit indexing (already generic on `sb_size`),
+        /// and the loop-restoration corners-in-sb SB extent
+        /// ([`aom_dsp::entropy::lr::lr_corners_in_sb`]'s `mi_size_wide`/`mi_size_high`
+        /// args). CDEF's own 64x64 filter-block granularity and restoration's
+        /// RU (unit) size are independent of this flag (spec-fixed / a separate
+        /// config axis, respectively).
+        pub sb_size_128: bool,
+        /// `features.allow_screen_content_tools` (frame header): gates PALETTE mode
+        /// per-block (`av1_allow_palette`, `allow_palette` — also needs the
+        /// block's own bsize <= 64x64). Intra block copy (`allow_intrabc`) is the
+        /// OTHER screen-content tool this flag enables in C.
+        pub allow_screen_content_tools: bool,
+        /// `p.allow_intrabc` (frame header): intra block copy. Monochrome intrabc
+        /// KEY frames are in the envelope; colour intrabc is still rejected upstream
+        /// in `frame.rs` pending chroma reconstruction. Drives
+        /// [`KfBlockState::allow_intrabc`].
+        pub allow_intrabc: bool,
+        /// `quant_params.using_qmatrix` (`read_quantization`): the frame codes
+        /// per-position inverse-QM weights into each 2-D-transform block's dequant
+        /// (`av1_get_iqmatrix` / [`crate::qm`]). When false every block takes the
+        /// flat dequant (the pre-QM behaviour), so a non-QM frame is unaffected.
+        pub using_qmatrix: bool,
+        /// `quant_params.qmatrix_level_y` / `_u` / `_v` (`QM_LEVEL_BITS` = 4 each,
+        /// `0..=15`): the per-plane QM level selecting the `iwt_matrix_ref` set.
+        /// Only meaningful when `using_qmatrix`; level 15 is the flat matrix.
+        pub qm_y: usize,
+        /// U-plane QM level (see [`Self::qm_y`]).
+        pub qm_u: usize,
+        /// V-plane QM level (see [`Self::qm_y`]).
+        pub qm_v: usize,
+        /// `features.disable_cdf_update` (frame header uncompressed bit; the encoder
+        /// sets it under `cdf_update_mode == 0`, and it is forced on by
+        /// `error_resilient_mode` for reference frames). When true the tile symbol
+        /// reader does NOT adapt CDFs: every `read_symbol` leaves its CDF at the
+        /// loaded/initial value for the whole tile. Threaded to the reader as
+        /// `dec.allow_update_cdf = !disable_cdf_update`
+        /// (`av1/decoder/decodeframe.c`: `allow_update_cdf = !large_scale &&
+        /// !disable_cdf_update`). The single-tile KEY frame is never `large_scale`,
+        /// so the reader's flag is exactly `!disable_cdf_update`.
+        pub disable_cdf_update: bool,
+    }
+
+    /// `av1_calculate_segdata` (av1/common/seg_common.c) — the derived
+    /// segmentation facts: `segid_preskip` (any active feature `>=
+    /// SEG_LVL_REF_FRAME` — the id must be read before the skip flag) and
+    /// `last_active_segid` (the highest segment with any active feature, the
+    /// segment-id alphabet bound).
+    pub fn calculate_segdata(seg: &Segmentation) -> (bool, i32) {
+        /// `SEG_LVL_REF_FRAME` (seg_common.h).
+        const SEG_LVL_REF_FRAME: usize = 5;
+        let mut segid_preskip = false;
+        let mut last_active_segid = 0i32;
+        for i in 0..MAX_SEGMENTS {
+            for j in 0..SEG_LVL_MAX {
+                if seg.feature_mask[i] & (1 << j) != 0 {
+                    segid_preskip |= j >= SEG_LVL_REF_FRAME;
+                    last_active_segid = i as i32;
+                }
+            }
+        }
+        (segid_preskip, last_active_segid)
+    }
+
+    /// The per-plane `[dc, ac]` dequant steps for an effective qindex — the shared
+    /// formula of `setup_segmentation_dequant` (frame level, decodeframe.c) and
+    /// the per-block delta-q recompute in `parse_decode_block`: per plane the
+    /// frame's dc/ac deltas fold in via `av1_{dc,ac}_quant_QTX` (which clamp
+    /// `qindex + delta` to `[0, MAXQ]`); Y's AC delta is always 0. `qindex` is the
+    /// block's EFFECTIVE index — `av1_get_qindex(seg, segment_id, base_or_carry)`,
+    /// i.e. one row of the C's per-segment `seg_dequant_QTX` table (the identity
+    /// row without `SEG_LVL_ALT_Q`).
+    pub fn plane_dequants(cfg: &KfTileConfig, qindex: i32) -> [[i16; 2]; 3] {
+        let bd = cfg.bd as u8;
+        [
+            [
+                av1_dc_quant_qtx(qindex, cfg.y_dc_delta_q, bd),
+                av1_ac_quant_qtx(qindex, 0, bd),
+            ],
+            [
+                av1_dc_quant_qtx(qindex, cfg.u_dc_delta_q, bd),
+                av1_ac_quant_qtx(qindex, cfg.u_ac_delta_q, bd),
+            ],
+            [
+                av1_dc_quant_qtx(qindex, cfg.v_dc_delta_q, bd),
+                av1_ac_quant_qtx(qindex, cfg.v_ac_delta_q, bd),
+            ],
+        ]
+    }
+
+    /// The per-plane QM levels for a segment — `setup_segmentation_dequant`'s
+    /// `qmlevel_{y,u,v}` (`decodeframe.c`). `av1_use_qmatrix` is
+    /// `using_qmatrix && !xd->lossless[segment_id]`; when it holds each plane uses
+    /// its frame-level `qmatrix_level_*`, otherwise the flat top level
+    /// (`NUM_QM_LEVELS - 1`). `xd->lossless[i]` is the segment's FRAME-level
+    /// effective qindex (`av1_get_qindex` on `base_qindex`, not the delta-q carry)
+    /// being 0 with all plane dc/ac deltas zero — the same condition
+    /// `is_coded_lossless` sums over. Feeds [`crate::qm::iqmatrix`] per block.
+    pub(super) fn frame_qm_levels(cfg: &KfTileConfig, segment_id: usize) -> [usize; 3] {
+        let flat = qm::NUM_QM_LEVELS - 1;
+        if !cfg.using_qmatrix {
+            return [flat; 3];
+        }
+        let seg_qindex = av1_get_qindex(&cfg.seg, segment_id, cfg.base_qindex);
+        let seg_lossless = seg_qindex == 0
+            && cfg.y_dc_delta_q == 0
+            && cfg.u_dc_delta_q == 0
+            && cfg.u_ac_delta_q == 0
+            && cfg.v_dc_delta_q == 0
+            && cfg.v_ac_delta_q == 0;
+        if seg_lossless {
+            [flat; 3]
+        } else {
+            [cfg.qm_y, cfg.qm_u, cfg.qm_v]
+        }
+    }
+
+    // The tile's CDF state is libaom's FRAME_CONTEXT itself —
+    // [`aom_dsp::entropy::partition::KfFrameContext`] (the KEY-frame-intra slice at C
+    // dims). The driver selects every symbol's instance from its per-context
+    // arrays; the coefficient arena (`KfFrameContext::coeff`) must be sized
+    // `aom_dsp::txb::CDF_ARENA_LEN`.
+
+    // ---- decode result --------------------------------------------------------------
+
+    /// One decoded leaf block: its position/size, the partition type that created it,
+    /// the decoded mode info, and the per-txb `(eob, tx_type)` in raster order
+    /// (plane 0; skip blocks record `(0, 0)` per txb). `txbs_uv` holds the chroma
+    /// txbs (plane 1's in raster order, then plane 2's) for chroma-reference
+    /// blocks — empty for monochrome / non-chroma-reference blocks.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct DecodedBlockKf {
+        /// Block row in 4x4 mode-info units.
+        pub mi_row: i32,
+        /// Block column in 4x4 mode-info units.
+        pub mi_col: i32,
+        /// `BlockSize` discriminant of the leaf.
+        pub bsize: usize,
+        /// The `PARTITION_*` value that produced this leaf.
+        pub partition: usize,
+        /// The decoded mode info.
+        pub info: MbModeInfoKf,
+        /// Luma transform size (`TxSize` discriminant).
+        pub tx_size: usize,
+        /// Luma txbs as `(tx_type, eob)` in raster order; a skip block records `(0, 0)` per txb.
+        pub txbs: Vec<(usize, usize)>,
+        /// Chroma txbs (plane 1's in raster order, then plane 2's); empty for monochrome or non-chroma-reference blocks.
+        pub txbs_uv: Vec<(usize, usize)>,
+        /// Loop-filter mode-info the INTER path carries out-of-band (the intra
+        /// `info` fields don't describe an inter block): `Some((ref_frame[0], mode))`
+        /// for an inter block, `None` for intra/intrabc. C's `av1_loop_filter_frame`
+        /// reads `ref_frame[0]`, `is_inter_block`, and `mode_lf_lut[mode]` per block
+        /// to pick the per-block filter level (`ref_deltas`/`mode_deltas`) and the
+        /// `skip_txfm && is_inter` boundary-skip decision; for an inter block those
+        /// come from here, for intra/intrabc from `info` (ref0 = INTRA_FRAME,
+        /// is_inter = `use_intrabc`, mode = `y_mode`).
+        pub inter_lf: Option<(i32, i32)>,
+    }
+
+    /// A decoded KEY-frame tile: the reconstruction planes (superblock-aligned;
+    /// the frame crop is `width x height` luma pixels / `width_uv x height_uv`
+    /// chroma pixels at the top-left), the pre-order partition sequence (every
+    /// visited node, including uncoded forced partitions), and the per-leaf decode
+    /// records. The chroma planes are empty for monochrome.
+    #[derive(Clone, Debug)]
+    pub struct KfTileDecode {
+        /// Luma reconstruction: `u8` samples at bd8, `u16` at bd10/12 — see
+        /// [`ReconPlane`]. [`ReconPlane::to_u16`] widens bit-exactly for `u16`
+        /// consumers.
+        pub recon: ReconPlane,
+        /// Luma row stride in samples.
+        pub stride: usize,
+        /// Visible (crop) luma width in samples.
+        pub width: usize,
+        /// Visible (crop) luma height in samples.
+        pub height: usize,
+        /// U-plane reconstruction (empty when monochrome).
+        pub recon_u: ReconPlane,
+        /// V-plane reconstruction (empty when monochrome).
+        pub recon_v: ReconPlane,
+        /// Chroma row stride in samples.
+        pub stride_uv: usize,
+        /// Visible (crop) chroma width in samples.
+        pub width_uv: usize,
+        /// Visible (crop) chroma height in samples.
+        pub height_uv: usize,
+        /// Pre-order partition sequence: one `PARTITION_*` discriminant per visited node, including forced (uncoded) partitions.
+        pub tree: Vec<i8>,
+        /// Per-leaf decode records in decode order.
+        pub blocks: Vec<DecodedBlockKf>,
+        /// Per-plane restoration-unit parameters in unit-grid raster order
+        /// (`rst_info[plane].unit_info`), decoded interleaved with the SB walk
+        /// (`loop_restoration_read_sb_coeffs`); empty when the plane's frame
+        /// restoration type is `RESTORE_NONE`.
+        pub lr_units: [Vec<aom_dsp::entropy::lr::LrUnitInfo>; 3],
+        /// `Some(reason)` when the tile walk hit a corrupt-frame / out-of-envelope
+        /// condition on untrusted input (see [`TileKf::corrupt`]). The
+        /// `Result`-returning tile-payload entry points in `frame.rs` translate
+        /// this into an `Err` and discard the partial reconstruction; `None` on
+        /// every conformant in-envelope decode.
+        pub corrupt: Option<String>,
+        /// `Some(name)` when the tile walk hit a CONFORMANT-but-unsupported tool
+        /// (see [`TileKf::unsupported`]): a well-formed stream using a feature
+        /// outside this build's decode envelope — e.g. an `experimental-video`
+        /// family with the feature off. Same unwind + discarded reconstruction as
+        /// `corrupt`, but surfaces as `DecodeError::UnsupportedFeature`, never
+        /// `Malformed` — a valid stream must not be reported corrupt.
+        pub unsupported: Option<&'static str>,
+        /// `Some(reason)` when the tile walk was cancelled via the caller's stop
+        /// token (polled per SB row / per tile). The `Result`-returning entry
+        /// points translate this into `DecodeError::Cancelled`; `None` when there
+        /// was no token or it never fired.
+        pub cancelled: Option<StopReason>,
+        /// The frame's END-OF-FRAME saved entropy context (the
+        /// `context_update_tile_id` tile's adapted CDFs — `REFRESH_FRAME_CONTEXT_
+        /// BACKWARD`), set by `decode_frame_tiles_kf` / `decode_frame_tiles_inter`.
+        /// Consumed as the base context of a later frame naming this one as its
+        /// `primary_ref_frame`. `None` only if the update tile never decoded.
+        pub saved_ctx: Option<Box<FrameContexts>>,
+        /// The per-8x8 frame MV grid this frame stores (C `cur_frame->mvs`), for
+        /// later frames' temporal motion-field projection. Stride
+        /// `(mi_cols + 1) >> 1`, all-`NONE` on a KEY frame.
+        pub frame_mvs: Vec<MvRefCell>,
+    }
+
+    /// A stored reference frame for inter prediction: the FILTERED reconstruction
+    /// (post deblock/CDEF/superres/loop-restoration, PRE film-grain) at the coded
+    /// (post-superres upscaled) resolution, superblock-aligned strides matching the
+    /// producing `KfTileDecode`. `build_inter_predictor` (aom-inter) reads these
+    /// planes and edge-replicates OOB reads, so no explicit border is needed. The
+    /// walking-skeleton target (`av1-1-b8-01-size-64x64` frame 1) references only
+    /// frame 0's `RefFrame`.
+    #[derive(Clone, Debug)]
+    pub struct RefFrame {
+        /// Luma samples, `u16` at every bit depth.
+        pub y: Vec<u16>,
+        /// U-plane samples, `u16` at every bit depth (empty when monochrome).
+        pub u: Vec<u16>,
+        /// V-plane samples, `u16` at every bit depth (empty when monochrome).
+        pub v: Vec<u16>,
+        /// Luma row stride in samples.
+        pub stride: usize,
+        /// Chroma row stride in samples.
+        pub stride_uv: usize,
+        /// Plane VISIBLE (crop) dimensions for MC edge replication — the reference's
+        /// `y_crop_width/height` / `uv_crop_width/height`, i.e. the values C's
+        /// `av1_setup_pre_planes` loads into `pre_buf->width/height` (from
+        /// `src->crop_widths/crop_heights`) and `build_mc_border` clamps against.
+        /// These are the frame's coded (post-superres-upscale) VISIBLE dims, NOT the
+        /// SB/mi-aligned recon extent: on a partial-edge frame (dims not a multiple of
+        /// 8px) the mi-aligned recon is TALLER/WIDER than the crop, and a bottom/right
+        /// edge block's interp taps must edge-replicate at the CROP boundary — reading
+        /// the invisible mi-aligned recon rows past it diverges from C.
+        pub width: usize,
+        /// Visible (crop) luma height in samples.
+        pub height: usize,
+        /// Visible (crop) chroma width in samples.
+        pub width_uv: usize,
+        /// Visible (crop) chroma height in samples.
+        pub height_uv: usize,
+        /// This frame's `order_hint`.
+        pub order_hint: i32,
+    }
+
+    impl RefFrame {
+        /// Capture the filtered reconstruction from a post-filtered `KfTileDecode`
+        /// (call after [`crate::frame::run_post_filters`], before crop/film-grain).
+        /// `crop_*` are the frame's VISIBLE dimensions (`y_crop_width/height` and
+        /// `uv_crop_width/height`), which drive the MC border clamp — see the field
+        /// docs on [`RefFrame`]. The recon buffers + strides stay SB/mi-aligned.
+        pub fn from_filtered(
+            t: &KfTileDecode,
+            order_hint: i32,
+            crop_w: usize,
+            crop_h: usize,
+            crop_w_uv: usize,
+            crop_h_uv: usize,
+        ) -> Self {
+            RefFrame {
+                // Phase A: the reference planes stay `u16`; a bd8 (`LowBd`) recon
+                // widens bit-exactly here. The lowbd Phase B may narrow these.
+                y: t.recon.to_u16(),
+                u: t.recon_u.to_u16(),
+                v: t.recon_v.to_u16(),
+                stride: t.stride,
+                stride_uv: t.stride_uv,
+                width: crop_w,
+                height: crop_h,
+                width_uv: crop_w_uv,
+                height_uv: crop_h_uv,
+                order_hint,
             }
         }
     }
-    (segid_preskip, last_active_segid)
-}
 
-/// The per-plane `[dc, ac]` dequant steps for an effective qindex — the shared
-/// formula of `setup_segmentation_dequant` (frame level, decodeframe.c) and
-/// the per-block delta-q recompute in `parse_decode_block`: per plane the
-/// frame's dc/ac deltas fold in via `av1_{dc,ac}_quant_QTX` (which clamp
-/// `qindex + delta` to `[0, MAXQ]`); Y's AC delta is always 0. `qindex` is the
-/// block's EFFECTIVE index — `av1_get_qindex(seg, segment_id, base_or_carry)`,
-/// i.e. one row of the C's per-segment `seg_dequant_QTX` table (the identity
-/// row without `SEG_LVL_ALT_Q`).
-pub fn plane_dequants(cfg: &KfTileConfig, qindex: i32) -> [[i16; 2]; 3] {
-    let bd = cfg.bd as u8;
-    [
-        [
-            av1_dc_quant_qtx(qindex, cfg.y_dc_delta_q, bd),
-            av1_ac_quant_qtx(qindex, 0, bd),
-        ],
-        [
-            av1_dc_quant_qtx(qindex, cfg.u_dc_delta_q, bd),
-            av1_ac_quant_qtx(qindex, cfg.u_ac_delta_q, bd),
-        ],
-        [
-            av1_dc_quant_qtx(qindex, cfg.v_dc_delta_q, bd),
-            av1_ac_quant_qtx(qindex, cfg.v_ac_delta_q, bd),
-        ],
-    ]
-}
-
-/// The per-plane QM levels for a segment — `setup_segmentation_dequant`'s
-/// `qmlevel_{y,u,v}` (`decodeframe.c`). `av1_use_qmatrix` is
-/// `using_qmatrix && !xd->lossless[segment_id]`; when it holds each plane uses
-/// its frame-level `qmatrix_level_*`, otherwise the flat top level
-/// (`NUM_QM_LEVELS - 1`). `xd->lossless[i]` is the segment's FRAME-level
-/// effective qindex (`av1_get_qindex` on `base_qindex`, not the delta-q carry)
-/// being 0 with all plane dc/ac deltas zero — the same condition
-/// `is_coded_lossless` sums over. Feeds [`crate::qm::iqmatrix`] per block.
-fn frame_qm_levels(cfg: &KfTileConfig, segment_id: usize) -> [usize; 3] {
-    let flat = qm::NUM_QM_LEVELS - 1;
-    if !cfg.using_qmatrix {
-        return [flat; 3];
+    /// The inter-frame-level state the inter mode-info driver + motion compensation
+    /// need beyond the shared [`KfTileConfig`]: the single reference frame and the
+    /// header flags that gate the per-block reads. The walking-skeleton envelope
+    /// (single LAST reference, `SINGLE_REFERENCE` mode, `primary_ref = NONE`,
+    /// `tx_mode = LARGEST`, no segmentation / skip-mode / delta-q).
+    #[derive(Clone, Copy)]
+    pub struct InterFrameCfg<'r> {
+        /// The bound reference frames, indexed `LAST(1)..ALTREF(7)` minus 1 — the
+        /// per-frame `ref_frame_idx` mapping already resolved to stored frames.
+        /// `None` for a ref type whose slot is unavailable (a conformant stream
+        /// never codes a block referencing one).
+        pub refs: [Option<&'r RefFrame>; 7],
+        /// `cm->ref_frame_sign_bias[ref]` (`av1_setup_frame_sign_bias`): 1 when
+        /// the ref's order hint is AFTER the current frame. Indexed by
+        /// `MV_REFERENCE_FRAME` (0 unused).
+        pub ref_frame_sign_bias: [i8; 8],
+        /// `cm->ref_frame_side[ref]` (`av1_calculate_ref_frame_side`): 1 when the
+        /// ref is a future frame, feeding `av1_copy_frame_mvs`' store rule.
+        /// Indexed by `MV_REFERENCE_FRAME` (0 unused).
+        pub ref_frame_side: [i8; 8],
+        /// The frame's temporal motion field (`cm->tpl_mvs`, 8x8 cells, built by
+        /// `av1_setup_motion_field`), `None` when `allow_ref_frame_mvs` is off or
+        /// order hints are disabled (the per-block scan then models the empty
+        /// field). Read by the temporal arm of `find_inter_mv_refs`.
+        pub tpl_cells: Option<&'r [aom_dsp::entropy::dv_ref::TplMvRef]>,
+        /// Tpl-grid stride: `(mi_cols + 1) >> 1`.
+        pub tpl_stride: usize,
+        /// `get_relative_dist(cur_order_hint, ref_order_hint[rf])` per
+        /// `MV_REFERENCE_FRAME` — `add_tpl_ref_mv`'s projection numerator.
+        pub tpl_cur_offset: [i32; 8],
+        /// `allow_high_precision_mv`: motion vectors carry 1/8-pel precision.
+        pub allow_high_precision_mv: bool,
+        /// `cur_frame_force_integer_mv`: motion vectors are forced to integer pel.
+        pub cur_frame_force_integer_mv: bool,
+        /// Frame-level `interp_filter` (`4 == SWITCHABLE`).
+        pub interp_filter: i32,
+        /// `is_motion_mode_switchable`: the per-block motion mode is signalled.
+        pub switchable_motion_mode: bool,
+        /// `allow_ref_frame_mvs`: temporal motion-vector projection is enabled.
+        pub allow_ref_frame_mvs: bool,
+        /// `reference_select`: single vs compound reference is signalled per block.
+        pub reference_mode_select: bool,
+        /// `seq_header.enable_dual_filter`: separate x/y interpolation filters may be signalled.
+        pub enable_dual_filter: bool,
+        /// `allow_warped_motion`: WARPED_CAUSAL is a permitted motion mode.
+        pub allow_warped_motion: bool,
+        /// The frame's `skip_mode_flag` ("skip mode present"): gates the
+        /// per-block `skip_mode` symbol read.
+        pub skip_mode_present: bool,
+        /// `seq_header.enable_interintra_compound`: gates the inter-intra flag read
+        /// on an interintra-allowed inter block.
+        pub enable_interintra_compound: bool,
+        /// `seq_header.enable_masked_compound`: with `is_comp_ref_allowed`, gates
+        /// the `comp_group_idx` read (masked-compound group selector).
+        pub enable_masked_compound: bool,
+        /// `seq_header.order_hint_info.enable_dist_wtd_comp`: gates the
+        /// `compound_idx` read (dist-wtd vs plain-average selector) in group 0.
+        pub enable_dist_wtd_comp: bool,
+        /// `seq_header.enable_order_hint`: order hints active (comp-index ctx +
+        /// dist-wtd weight distances are 0 without them).
+        pub enable_order_hint: bool,
+        /// `seq_header.order_hint_info.order_hint_bits_minus_1` — wraps
+        /// `get_relative_dist` for the compound contexts/weights.
+        pub order_hint_bits_minus_1: i32,
+        /// The bound refs' order hints (`get_ref_frame_buf(cm, ref)->order_hint`),
+        /// indexed by `MV_REFERENCE_FRAME` (0 for an unbound slot, matching C's
+        /// NULL-buf arm) — feeds `get_comp_index_context` and
+        /// `dist_wtd_comp_weight_assign`.
+        pub ref_order_hints: [i32; 8],
+        /// Per-reference global-motion `wmtype` (`global_motion[ref].wmtype`;
+        /// `0 = IDENTITY`). The inter MV scan (`find_inter_mv_refs`) currently assumes
+        /// IDENTITY global motion (the base MV for a NEWMV/GLOBALMV block with an empty
+        /// ref-mv list); a non-identity ref is guarded (a later chunk — every target
+        /// through 16x18 is identity-GM).
+        pub gm_wmtype: [u8; 7],
+        /// `xd->block_ref_scale_factors[ref]` (`av1_setup_scale_factors_for_frame`)
+        /// — per-bound-ref LUMA scale factors, indexed `LAST(1)..ALTREF(7)` minus 1
+        /// like `refs` (identity where the slot is unbound). Computed in
+        /// `decode_inter_tile_payload` once the parsed frame dims are known; an
+        /// out-of-spec ratio stays `is_valid() == false`, which the payload decoder
+        /// turns into a `Malformed` before any block reads it
+        /// (`setup_frame_size_with_refs`'s `has_valid_ref_frame` check).
+        pub ref_sf: [aom_dsp::inter::scale::ScaleFactors; 7],
+        /// This frame's `order_hint`.
+        pub order_hint: i32,
     }
-    let seg_qindex = av1_get_qindex(&cfg.seg, segment_id, cfg.base_qindex);
-    let seg_lossless = seg_qindex == 0
-        && cfg.y_dc_delta_q == 0
-        && cfg.u_dc_delta_q == 0
-        && cfg.u_ac_delta_q == 0
-        && cfg.v_dc_delta_q == 0
-        && cfg.v_ac_delta_q == 0;
-    if seg_lossless {
-        [flat; 3]
-    } else {
-        [cfg.qm_y, cfg.qm_u, cfg.qm_v]
+
+    /// The inter mode-info CDFs, loaded from the `default_cdfs` tables (the
+    /// `primary_ref = NONE` default-context load) and threaded across a tile's inter
+    /// blocks so they ADAPT (`update_cdf`) exactly like [`KfFrameContext`] does for
+    /// intra: hosted on [`TileKf::inter_cdfs`], reset to defaults per tile in
+    /// [`TileKf::start_tile`], read+adapted in place by every inter symbol read.
+    /// `Copy` so [`TileKf::decode_block_inter`] can take a local snapshot, adapt it
+    /// through the reads (the `single_ref` sub-tree is assembled into a scratch by
+    /// [`InterCdfs::ref_frame_cdfs`] and its adaptations copied back), then persist.
+    #[derive(Clone, Copy)]
+    pub(crate) struct InterCdfs {
+        pub(super) intra_inter: [[u16; 3]; 4],
+        /// `comp_inter_cdf[COMP_INTER_CONTEXTS]` (CDF_SIZE(2)): the single-vs-
+        /// compound reference flag, read for every comp-allowed (min-dim >= 8)
+        /// block of a `REFERENCE_MODE_SELECT` frame
+        /// ([`aom_dsp::entropy::partition::reference_mode_context`]).
+        pub(super) comp_inter: [[u16; 3]; 5],
+        /// `comp_ref_type_cdf[COMPREF_CONTEXTS]` (CDF_SIZE(2)): the uni-vs-bidir
+        /// compound-reference-type flag (read_compound_ref's first symbol).
+        pub(super) comp_ref_type: [[u16; 3]; 5],
+        /// `uni_comp_ref_cdf[UNI_COMP_REF_CONTEXTS][3]` (CDF_SIZE(2)): the three
+        /// bits of the unidirectional-pair tree (`{BWDREF,ALTREF}` vs the
+        /// LAST/LAST2|LAST3|GOLDEN sub-trees).
+        pub(super) uni_comp_ref: [[[u16; 3]; 3]; 3],
+        /// `comp_ref_cdf[REF_CONTEXTS][FWD_REFS-1]` (CDF_SIZE(2)): the bidir
+        /// pair's forward-ref bits (LAST/LAST2/LAST3/GOLDEN tree).
+        pub(super) comp_ref: [[[u16; 3]; 3]; 3],
+        /// `comp_bwdref_cdf[REF_CONTEXTS][BWD_REFS-1]` (CDF_SIZE(2)): the bidir
+        /// pair's backward-ref bits (BWDREF/ALTREF2/ALTREF tree).
+        pub(super) comp_bwdref: [[[u16; 3]; 2]; 3],
+        /// `inter_compound_mode_cdf[MODE_CTX_REF_FRAMES]` (CDF_SIZE(
+        /// INTER_COMPOUND_MODES=8)): the compound sub-mode, read on the
+        /// `av1_mode_context_analyzer` context.
+        pub(super) inter_compound_mode: [[u16; 9]; 8],
+        /// `compound_index_cdf[COMP_INDEX_CONTEXTS]` (CDF_SIZE(2)): the
+        /// distance-weighted-vs-average selector inside compound group 0.
+        pub(super) compound_idx: [[u16; 3]; 6],
+        /// `comp_group_idx_cdf[COMP_GROUP_IDX_CONTEXTS]` (CDF_SIZE(2)): the
+        /// average-group vs masked-group selector (masked_compound_used only).
+        pub(super) comp_group_idx: [[u16; 3]; 6],
+        /// `compound_type_cdf[BLOCK_SIZES_ALL]` (CDF_SIZE(MASKED_COMPOUND_TYPES=2)):
+        /// wedge-vs-diffwtd inside the masked group (consumed by the step-4b masked
+        /// predictor).
+        pub(super) compound_type: [[u16; 3]; 22],
+        pub(super) single_ref: [[[u16; 3]; 6]; 3],
+        pub(super) newmv: [[u16; 3]; 6],
+        pub(super) zeromv: [[u16; 3]; 2],
+        pub(super) refmv: [[u16; 3]; 6],
+        pub(super) drl: [[u16; 3]; 3],
+        pub(super) switchable_interp: [[u16; 4]; 16],
+        pub(super) nmv_joints: [u16; 5],
+        pub(super) nmv_comps: [[u16; 69]; 2],
+        /// `obmc_cdf[BLOCK_SIZES_ALL]` (CDF_SIZE(2)): the 2-symbol OBMC-vs-SIMPLE
+        /// flag read when the motion-mode ceiling is `OBMC_CAUSAL`.
+        pub(super) obmc: [[u16; 3]; 22],
+        /// `motion_mode_cdf[BLOCK_SIZES_ALL]` (CDF_SIZE(MOTION_MODES=3)): the
+        /// 3-symbol SIMPLE/OBMC/WARP mode read when the ceiling is `WARPED_CAUSAL`.
+        pub(super) motion_mode: [[u16; 4]; 22],
+        /// `interintra_cdf[BLOCK_SIZE_GROUPS]` (CDF_SIZE(2)): the inter-intra flag.
+        pub(super) interintra: [[u16; 3]; 4],
+        /// `interintra_mode_cdf[BLOCK_SIZE_GROUPS]` (CDF_SIZE(INTERINTRA_MODES=4)):
+        /// the inter-intra mode, read when the flag is set (decodemv.c:1391).
+        pub(super) interintra_mode: [[u16; 5]; 4],
+        /// `wedge_interintra_cdf[BLOCK_SIZES_ALL]` (CDF_SIZE(2)): wedge-vs-smooth,
+        /// read when `av1_is_wedge_used(bsize)` (decodemv.c:1398).
+        pub(super) wedge_interintra: [[u16; 3]; 22],
+        /// `wedge_idx_cdf[BLOCK_SIZES_ALL]` (CDF_SIZE(MAX_WEDGE_TYPES=16)): the
+        /// wedge shape (decodemv.c:1402). Shared with inter-inter COMPOUND_WEDGE.
+        pub(super) wedge_idx: [[u16; 17]; 22],
+        /// `y_mode_cdf[BLOCK_SIZE_GROUPS]` (CDF_SIZE(INTRA_MODES=13)): the Y mode of
+        /// an INTRA block inside this inter frame (`read_intra_block_mode_info`,
+        /// decodemv.c:1077) — the size-group table, NOT the KEY frame's
+        /// neighbour-context `kf_y_cdf`. Lives here rather than on [`KfFrameContext`]
+        /// because the KEY-frame path never codes it.
+        pub(super) y_mode: [[u16; 14]; 4],
     }
-}
 
-// The tile's CDF state is libaom's FRAME_CONTEXT itself —
-// [`aom_dsp::entropy::partition::KfFrameContext`] (the KEY-frame-intra slice at C
-// dims). The driver selects every symbol's instance from its per-context
-// arrays; the coefficient arena (`KfFrameContext::coeff`) must be sized
-// `aom_dsp::txb::CDF_ARENA_LEN`.
-
-// ---- decode result --------------------------------------------------------------
-
-/// One decoded leaf block: its position/size, the partition type that created it,
-/// the decoded mode info, and the per-txb `(eob, tx_type)` in raster order
-/// (plane 0; skip blocks record `(0, 0)` per txb). `txbs_uv` holds the chroma
-/// txbs (plane 1's in raster order, then plane 2's) for chroma-reference
-/// blocks — empty for monochrome / non-chroma-reference blocks.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DecodedBlockKf {
-    /// Block row in 4x4 mode-info units.
-    pub mi_row: i32,
-    /// Block column in 4x4 mode-info units.
-    pub mi_col: i32,
-    /// `BlockSize` discriminant of the leaf.
-    pub bsize: usize,
-    /// The `PARTITION_*` value that produced this leaf.
-    pub partition: usize,
-    /// The decoded mode info.
-    pub info: MbModeInfoKf,
-    /// Luma transform size (`TxSize` discriminant).
-    pub tx_size: usize,
-    /// Luma txbs as `(tx_type, eob)` in raster order; a skip block records `(0, 0)` per txb.
-    pub txbs: Vec<(usize, usize)>,
-    /// Chroma txbs (plane 1's in raster order, then plane 2's); empty for monochrome or non-chroma-reference blocks.
-    pub txbs_uv: Vec<(usize, usize)>,
-    /// Loop-filter mode-info the INTER path carries out-of-band (the intra
-    /// `info` fields don't describe an inter block): `Some((ref_frame[0], mode))`
-    /// for an inter block, `None` for intra/intrabc. C's `av1_loop_filter_frame`
-    /// reads `ref_frame[0]`, `is_inter_block`, and `mode_lf_lut[mode]` per block
-    /// to pick the per-block filter level (`ref_deltas`/`mode_deltas`) and the
-    /// `skip_txfm && is_inter` boundary-skip decision; for an inter block those
-    /// come from here, for intra/intrabc from `info` (ref0 = INTRA_FRAME,
-    /// is_inter = `use_intrabc`, mode = `y_mode`).
-    pub inter_lf: Option<(i32, i32)>,
-}
-
-/// A decoded KEY-frame tile: the reconstruction planes (superblock-aligned;
-/// the frame crop is `width x height` luma pixels / `width_uv x height_uv`
-/// chroma pixels at the top-left), the pre-order partition sequence (every
-/// visited node, including uncoded forced partitions), and the per-leaf decode
-/// records. The chroma planes are empty for monochrome.
-#[derive(Clone, Debug)]
-pub struct KfTileDecode {
-    /// Luma reconstruction: `u8` samples at bd8, `u16` at bd10/12 — see
-    /// [`ReconPlane`]. [`ReconPlane::to_u16`] widens bit-exactly for `u16`
-    /// consumers.
-    pub recon: ReconPlane,
-    /// Luma row stride in samples.
-    pub stride: usize,
-    /// Visible (crop) luma width in samples.
-    pub width: usize,
-    /// Visible (crop) luma height in samples.
-    pub height: usize,
-    /// U-plane reconstruction (empty when monochrome).
-    pub recon_u: ReconPlane,
-    /// V-plane reconstruction (empty when monochrome).
-    pub recon_v: ReconPlane,
-    /// Chroma row stride in samples.
-    pub stride_uv: usize,
-    /// Visible (crop) chroma width in samples.
-    pub width_uv: usize,
-    /// Visible (crop) chroma height in samples.
-    pub height_uv: usize,
-    /// Pre-order partition sequence: one `PARTITION_*` discriminant per visited node, including forced (uncoded) partitions.
-    pub tree: Vec<i8>,
-    /// Per-leaf decode records in decode order.
-    pub blocks: Vec<DecodedBlockKf>,
-    /// Per-plane restoration-unit parameters in unit-grid raster order
-    /// (`rst_info[plane].unit_info`), decoded interleaved with the SB walk
-    /// (`loop_restoration_read_sb_coeffs`); empty when the plane's frame
-    /// restoration type is `RESTORE_NONE`.
-    pub lr_units: [Vec<aom_dsp::entropy::lr::LrUnitInfo>; 3],
-    /// `Some(reason)` when the tile walk hit a corrupt-frame / out-of-envelope
-    /// condition on untrusted input (see [`TileKf::corrupt`]). The
-    /// `Result`-returning tile-payload entry points in `frame.rs` translate
-    /// this into an `Err` and discard the partial reconstruction; `None` on
-    /// every conformant in-envelope decode.
-    pub corrupt: Option<String>,
-    /// `Some(name)` when the tile walk hit a CONFORMANT-but-unsupported tool
-    /// (see [`TileKf::unsupported`]): a well-formed stream using a feature
-    /// outside this build's decode envelope — e.g. an `experimental-video`
-    /// family with the feature off. Same unwind + discarded reconstruction as
-    /// `corrupt`, but surfaces as `DecodeError::UnsupportedFeature`, never
-    /// `Malformed` — a valid stream must not be reported corrupt.
-    pub unsupported: Option<&'static str>,
-    /// `Some(reason)` when the tile walk was cancelled via the caller's stop
-    /// token (polled per SB row / per tile). The `Result`-returning entry
-    /// points translate this into `DecodeError::Cancelled`; `None` when there
-    /// was no token or it never fired.
-    pub cancelled: Option<StopReason>,
-    /// The frame's END-OF-FRAME saved entropy context (the
-    /// `context_update_tile_id` tile's adapted CDFs — `REFRESH_FRAME_CONTEXT_
-    /// BACKWARD`), set by `decode_frame_tiles_kf` / `decode_frame_tiles_inter`.
-    /// Consumed as the base context of a later frame naming this one as its
-    /// `primary_ref_frame`. `None` only if the update tile never decoded.
-    pub saved_ctx: Option<Box<FrameContexts>>,
-    /// The per-8x8 frame MV grid this frame stores (C `cur_frame->mvs`), for
-    /// later frames' temporal motion-field projection. Stride
-    /// `(mi_cols + 1) >> 1`, all-`NONE` on a KEY frame.
-    pub frame_mvs: Vec<MvRefCell>,
-}
-
-/// A stored reference frame for inter prediction: the FILTERED reconstruction
-/// (post deblock/CDEF/superres/loop-restoration, PRE film-grain) at the coded
-/// (post-superres upscaled) resolution, superblock-aligned strides matching the
-/// producing `KfTileDecode`. `build_inter_predictor` (aom-inter) reads these
-/// planes and edge-replicates OOB reads, so no explicit border is needed. The
-/// walking-skeleton target (`av1-1-b8-01-size-64x64` frame 1) references only
-/// frame 0's `RefFrame`.
-#[derive(Clone, Debug)]
-pub struct RefFrame {
-    /// Luma samples, `u16` at every bit depth.
-    pub y: Vec<u16>,
-    /// U-plane samples, `u16` at every bit depth (empty when monochrome).
-    pub u: Vec<u16>,
-    /// V-plane samples, `u16` at every bit depth (empty when monochrome).
-    pub v: Vec<u16>,
-    /// Luma row stride in samples.
-    pub stride: usize,
-    /// Chroma row stride in samples.
-    pub stride_uv: usize,
-    /// Plane VISIBLE (crop) dimensions for MC edge replication — the reference's
-    /// `y_crop_width/height` / `uv_crop_width/height`, i.e. the values C's
-    /// `av1_setup_pre_planes` loads into `pre_buf->width/height` (from
-    /// `src->crop_widths/crop_heights`) and `build_mc_border` clamps against.
-    /// These are the frame's coded (post-superres-upscale) VISIBLE dims, NOT the
-    /// SB/mi-aligned recon extent: on a partial-edge frame (dims not a multiple of
-    /// 8px) the mi-aligned recon is TALLER/WIDER than the crop, and a bottom/right
-    /// edge block's interp taps must edge-replicate at the CROP boundary — reading
-    /// the invisible mi-aligned recon rows past it diverges from C.
-    pub width: usize,
-    /// Visible (crop) luma height in samples.
-    pub height: usize,
-    /// Visible (crop) chroma width in samples.
-    pub width_uv: usize,
-    /// Visible (crop) chroma height in samples.
-    pub height_uv: usize,
-    /// This frame's `order_hint`.
-    pub order_hint: i32,
-}
-
-impl RefFrame {
-    /// Capture the filtered reconstruction from a post-filtered `KfTileDecode`
-    /// (call after [`crate::frame::run_post_filters`], before crop/film-grain).
-    /// `crop_*` are the frame's VISIBLE dimensions (`y_crop_width/height` and
-    /// `uv_crop_width/height`), which drive the MC border clamp — see the field
-    /// docs on [`RefFrame`]. The recon buffers + strides stay SB/mi-aligned.
-    pub fn from_filtered(
-        t: &KfTileDecode,
-        order_hint: i32,
-        crop_w: usize,
-        crop_h: usize,
-        crop_w_uv: usize,
-        crop_h_uv: usize,
-    ) -> Self {
-        RefFrame {
-            // Phase A: the reference planes stay `u16`; a bd8 (`LowBd`) recon
-            // widens bit-exactly here. The lowbd Phase B may narrow these.
-            y: t.recon.to_u16(),
-            u: t.recon_u.to_u16(),
-            v: t.recon_v.to_u16(),
-            stride: t.stride,
-            stride_uv: t.stride_uv,
-            width: crop_w,
-            height: crop_h,
-            width_uv: crop_w_uv,
-            height_uv: crop_h_uv,
-            order_hint,
+    impl InterCdfs {
+        pub(super) fn defaults() -> Self {
+            use aom_dsp::entropy::default_cdfs as d;
+            InterCdfs {
+                intra_inter: d::DEFAULT_INTRA_INTER,
+                comp_inter: d::DEFAULT_COMP_INTER,
+                comp_ref_type: d::DEFAULT_COMP_REF_TYPE,
+                uni_comp_ref: d::DEFAULT_UNI_COMP_REF,
+                comp_ref: d::DEFAULT_COMP_REF,
+                comp_bwdref: d::DEFAULT_COMP_BWDREF,
+                inter_compound_mode: d::DEFAULT_INTER_COMPOUND_MODE,
+                compound_idx: d::DEFAULT_COMPOUND_IDX,
+                comp_group_idx: d::DEFAULT_COMP_GROUP_IDX,
+                compound_type: d::DEFAULT_COMPOUND_TYPE,
+                single_ref: d::DEFAULT_SINGLE_REF,
+                newmv: d::DEFAULT_NEWMV,
+                zeromv: d::DEFAULT_ZEROMV,
+                refmv: d::DEFAULT_REFMV,
+                drl: d::DEFAULT_DRL,
+                switchable_interp: d::DEFAULT_SWITCHABLE_INTERP,
+                nmv_joints: d::DEFAULT_NMV_JOINTS,
+                nmv_comps: d::DEFAULT_NMV_COMPS,
+                obmc: d::DEFAULT_OBMC,
+                motion_mode: d::DEFAULT_MOTION_MODE,
+                interintra: d::DEFAULT_INTERINTRA,
+                interintra_mode: d::DEFAULT_INTERINTRA_MODE,
+                wedge_interintra: d::DEFAULT_WEDGE_INTERINTRA,
+                wedge_idx: d::DEFAULT_WEDGE_IDX,
+                y_mode: d::DEFAULT_Y_MODE,
+            }
         }
-    }
-}
 
-/// The inter-frame-level state the inter mode-info driver + motion compensation
-/// need beyond the shared [`KfTileConfig`]: the single reference frame and the
-/// header flags that gate the per-block reads. The walking-skeleton envelope
-/// (single LAST reference, `SINGLE_REFERENCE` mode, `primary_ref = NONE`,
-/// `tx_mode = LARGEST`, no segmentation / skip-mode / delta-q).
-#[derive(Clone, Copy)]
-pub struct InterFrameCfg<'r> {
-    /// The bound reference frames, indexed `LAST(1)..ALTREF(7)` minus 1 — the
-    /// per-frame `ref_frame_idx` mapping already resolved to stored frames.
-    /// `None` for a ref type whose slot is unavailable (a conformant stream
-    /// never codes a block referencing one).
-    pub refs: [Option<&'r RefFrame>; 7],
-    /// `cm->ref_frame_sign_bias[ref]` (`av1_setup_frame_sign_bias`): 1 when
-    /// the ref's order hint is AFTER the current frame. Indexed by
-    /// `MV_REFERENCE_FRAME` (0 unused).
-    pub ref_frame_sign_bias: [i8; 8],
-    /// `cm->ref_frame_side[ref]` (`av1_calculate_ref_frame_side`): 1 when the
-    /// ref is a future frame, feeding `av1_copy_frame_mvs`' store rule.
-    /// Indexed by `MV_REFERENCE_FRAME` (0 unused).
-    pub ref_frame_side: [i8; 8],
-    /// The frame's temporal motion field (`cm->tpl_mvs`, 8x8 cells, built by
-    /// `av1_setup_motion_field`), `None` when `allow_ref_frame_mvs` is off or
-    /// order hints are disabled (the per-block scan then models the empty
-    /// field). Read by the temporal arm of `find_inter_mv_refs`.
-    pub tpl_cells: Option<&'r [aom_dsp::entropy::dv_ref::TplMvRef]>,
-    /// Tpl-grid stride: `(mi_cols + 1) >> 1`.
-    pub tpl_stride: usize,
-    /// `get_relative_dist(cur_order_hint, ref_order_hint[rf])` per
-    /// `MV_REFERENCE_FRAME` — `add_tpl_ref_mv`'s projection numerator.
-    pub tpl_cur_offset: [i32; 8],
-    /// `allow_high_precision_mv`: motion vectors carry 1/8-pel precision.
-    pub allow_high_precision_mv: bool,
-    /// `cur_frame_force_integer_mv`: motion vectors are forced to integer pel.
-    pub cur_frame_force_integer_mv: bool,
-    /// Frame-level `interp_filter` (`4 == SWITCHABLE`).
-    pub interp_filter: i32,
-    /// `is_motion_mode_switchable`: the per-block motion mode is signalled.
-    pub switchable_motion_mode: bool,
-    /// `allow_ref_frame_mvs`: temporal motion-vector projection is enabled.
-    pub allow_ref_frame_mvs: bool,
-    /// `reference_select`: single vs compound reference is signalled per block.
-    pub reference_mode_select: bool,
-    /// `seq_header.enable_dual_filter`: separate x/y interpolation filters may be signalled.
-    pub enable_dual_filter: bool,
-    /// `allow_warped_motion`: WARPED_CAUSAL is a permitted motion mode.
-    pub allow_warped_motion: bool,
-    /// The frame's `skip_mode_flag` ("skip mode present"): gates the
-    /// per-block `skip_mode` symbol read.
-    pub skip_mode_present: bool,
-    /// `seq_header.enable_interintra_compound`: gates the inter-intra flag read
-    /// on an interintra-allowed inter block.
-    pub enable_interintra_compound: bool,
-    /// `seq_header.enable_masked_compound`: with `is_comp_ref_allowed`, gates
-    /// the `comp_group_idx` read (masked-compound group selector).
-    pub enable_masked_compound: bool,
-    /// `seq_header.order_hint_info.enable_dist_wtd_comp`: gates the
-    /// `compound_idx` read (dist-wtd vs plain-average selector) in group 0.
-    pub enable_dist_wtd_comp: bool,
-    /// `seq_header.enable_order_hint`: order hints active (comp-index ctx +
-    /// dist-wtd weight distances are 0 without them).
-    pub enable_order_hint: bool,
-    /// `seq_header.order_hint_info.order_hint_bits_minus_1` — wraps
-    /// `get_relative_dist` for the compound contexts/weights.
-    pub order_hint_bits_minus_1: i32,
-    /// The bound refs' order hints (`get_ref_frame_buf(cm, ref)->order_hint`),
-    /// indexed by `MV_REFERENCE_FRAME` (0 for an unbound slot, matching C's
-    /// NULL-buf arm) — feeds `get_comp_index_context` and
-    /// `dist_wtd_comp_weight_assign`.
-    pub ref_order_hints: [i32; 8],
-    /// Per-reference global-motion `wmtype` (`global_motion[ref].wmtype`;
-    /// `0 = IDENTITY`). The inter MV scan (`find_inter_mv_refs`) currently assumes
-    /// IDENTITY global motion (the base MV for a NEWMV/GLOBALMV block with an empty
-    /// ref-mv list); a non-identity ref is guarded (a later chunk — every target
-    /// through 16x18 is identity-GM).
-    pub gm_wmtype: [u8; 7],
-    /// `xd->block_ref_scale_factors[ref]` (`av1_setup_scale_factors_for_frame`)
-    /// — per-bound-ref LUMA scale factors, indexed `LAST(1)..ALTREF(7)` minus 1
-    /// like `refs` (identity where the slot is unbound). Computed in
-    /// `decode_inter_tile_payload` once the parsed frame dims are known; an
-    /// out-of-spec ratio stays `is_valid() == false`, which the payload decoder
-    /// turns into a `Malformed` before any block reads it
-    /// (`setup_frame_size_with_refs`'s `has_valid_ref_frame` check).
-    pub ref_sf: [aom_dsp::inter::scale::ScaleFactors; 7],
-    /// This frame's `order_hint`.
-    pub order_hint: i32,
-}
+        /// The compound-side ref-frame CDF contexts [`Self::ref_frame_cdfs`]
+        /// resolved for the block's neighbours — returned so the post-read
+        /// copy-back writes each adapted row to the slot it came from.
+        /// `crt` is `av1_get_comp_reference_type_context` (edge-neighbour
+        /// driven); the rest are the `neighbors_ref_counts` votings shared with
+        /// the single-ref contexts (`pred_common.c`).
+        pub(super) fn compound_ref_ctxs(
+            rc: &[u8; 8],
+            crt: usize,
+        ) -> (usize, [usize; 3], [usize; 3], [usize; 2]) {
+            use aom_dsp::entropy::partition as p;
+            (
+                crt,
+                [
+                    // uni_comp_ref_cdf ctxs: p = fwd-vs-bwd counts (=
+                    // single_ref_p1), p1 = LAST2 vs LAST3|GOLDEN, p2 = LAST3 vs
+                    // GOLDEN (av1_get_pred_context_uni_comp_ref_{p,p1,p2}).
+                    p::single_ref_p1_context(rc) as usize,
+                    p::pred_ctx_last2_or_l3gld(rc) as usize,
+                    p::pred_ctx_last3_or_gld(rc) as usize,
+                ],
+                [
+                    // comp_ref_cdf ctxs: p = (L+L2) vs (L3+G), p1 = L vs L2,
+                    // p2 = L3 vs G (av1_get_pred_context_comp_ref_{p,p1,p2}).
+                    p::pred_ctx_ll2_or_l3gld(rc) as usize,
+                    p::pred_ctx_last_or_last2(rc) as usize,
+                    p::pred_ctx_last3_or_gld(rc) as usize,
+                ],
+                [
+                    // comp_bwdref_cdf ctxs: p = (B+A2) vs A, p1 = B vs A2
+                    // (av1_get_pred_context_comp_bwdref_{p,p1}).
+                    p::pred_ctx_brfarf2_or_arf(rc) as usize,
+                    p::pred_ctx_brf_or_arf2(rc) as usize,
+                ],
+            )
+        }
 
-/// The inter mode-info CDFs, loaded from the `default_cdfs` tables (the
-/// `primary_ref = NONE` default-context load) and threaded across a tile's inter
-/// blocks so they ADAPT (`update_cdf`) exactly like [`KfFrameContext`] does for
-/// intra: hosted on [`TileKf::inter_cdfs`], reset to defaults per tile in
-/// [`TileKf::start_tile`], read+adapted in place by every inter symbol read.
-/// `Copy` so [`TileKf::decode_block_inter`] can take a local snapshot, adapt it
-/// through the reads (the `single_ref` sub-tree is assembled into a scratch by
-/// [`InterCdfs::ref_frame_cdfs`] and its adaptations copied back), then persist.
-#[derive(Clone, Copy)]
-pub(crate) struct InterCdfs {
-    intra_inter: [[u16; 3]; 4],
-    /// `comp_inter_cdf[COMP_INTER_CONTEXTS]` (CDF_SIZE(2)): the single-vs-
-    /// compound reference flag, read for every comp-allowed (min-dim >= 8)
-    /// block of a `REFERENCE_MODE_SELECT` frame
-    /// ([`aom_dsp::entropy::partition::reference_mode_context`]).
-    comp_inter: [[u16; 3]; 5],
-    /// `comp_ref_type_cdf[COMPREF_CONTEXTS]` (CDF_SIZE(2)): the uni-vs-bidir
-    /// compound-reference-type flag (read_compound_ref's first symbol).
-    comp_ref_type: [[u16; 3]; 5],
-    /// `uni_comp_ref_cdf[UNI_COMP_REF_CONTEXTS][3]` (CDF_SIZE(2)): the three
-    /// bits of the unidirectional-pair tree (`{BWDREF,ALTREF}` vs the
-    /// LAST/LAST2|LAST3|GOLDEN sub-trees).
-    uni_comp_ref: [[[u16; 3]; 3]; 3],
-    /// `comp_ref_cdf[REF_CONTEXTS][FWD_REFS-1]` (CDF_SIZE(2)): the bidir
-    /// pair's forward-ref bits (LAST/LAST2/LAST3/GOLDEN tree).
-    comp_ref: [[[u16; 3]; 3]; 3],
-    /// `comp_bwdref_cdf[REF_CONTEXTS][BWD_REFS-1]` (CDF_SIZE(2)): the bidir
-    /// pair's backward-ref bits (BWDREF/ALTREF2/ALTREF tree).
-    comp_bwdref: [[[u16; 3]; 2]; 3],
-    /// `inter_compound_mode_cdf[MODE_CTX_REF_FRAMES]` (CDF_SIZE(
-    /// INTER_COMPOUND_MODES=8)): the compound sub-mode, read on the
-    /// `av1_mode_context_analyzer` context.
-    inter_compound_mode: [[u16; 9]; 8],
-    /// `compound_index_cdf[COMP_INDEX_CONTEXTS]` (CDF_SIZE(2)): the
-    /// distance-weighted-vs-average selector inside compound group 0.
-    compound_idx: [[u16; 3]; 6],
-    /// `comp_group_idx_cdf[COMP_GROUP_IDX_CONTEXTS]` (CDF_SIZE(2)): the
-    /// average-group vs masked-group selector (masked_compound_used only).
-    comp_group_idx: [[u16; 3]; 6],
-    /// `compound_type_cdf[BLOCK_SIZES_ALL]` (CDF_SIZE(MASKED_COMPOUND_TYPES=2)):
-    /// wedge-vs-diffwtd inside the masked group (consumed by the step-4b masked
-    /// predictor).
-    compound_type: [[u16; 3]; 22],
-    single_ref: [[[u16; 3]; 6]; 3],
-    newmv: [[u16; 3]; 6],
-    zeromv: [[u16; 3]; 2],
-    refmv: [[u16; 3]; 6],
-    drl: [[u16; 3]; 3],
-    switchable_interp: [[u16; 4]; 16],
-    nmv_joints: [u16; 5],
-    nmv_comps: [[u16; 69]; 2],
-    /// `obmc_cdf[BLOCK_SIZES_ALL]` (CDF_SIZE(2)): the 2-symbol OBMC-vs-SIMPLE
-    /// flag read when the motion-mode ceiling is `OBMC_CAUSAL`.
-    obmc: [[u16; 3]; 22],
-    /// `motion_mode_cdf[BLOCK_SIZES_ALL]` (CDF_SIZE(MOTION_MODES=3)): the
-    /// 3-symbol SIMPLE/OBMC/WARP mode read when the ceiling is `WARPED_CAUSAL`.
-    motion_mode: [[u16; 4]; 22],
-    /// `interintra_cdf[BLOCK_SIZE_GROUPS]` (CDF_SIZE(2)): the inter-intra flag.
-    interintra: [[u16; 3]; 4],
-    /// `interintra_mode_cdf[BLOCK_SIZE_GROUPS]` (CDF_SIZE(INTERINTRA_MODES=4)):
-    /// the inter-intra mode, read when the flag is set (decodemv.c:1391).
-    interintra_mode: [[u16; 5]; 4],
-    /// `wedge_interintra_cdf[BLOCK_SIZES_ALL]` (CDF_SIZE(2)): wedge-vs-smooth,
-    /// read when `av1_is_wedge_used(bsize)` (decodemv.c:1398).
-    wedge_interintra: [[u16; 3]; 22],
-    /// `wedge_idx_cdf[BLOCK_SIZES_ALL]` (CDF_SIZE(MAX_WEDGE_TYPES=16)): the
-    /// wedge shape (decodemv.c:1402). Shared with inter-inter COMPOUND_WEDGE.
-    wedge_idx: [[u16; 17]; 22],
-    /// `y_mode_cdf[BLOCK_SIZE_GROUPS]` (CDF_SIZE(INTRA_MODES=13)): the Y mode of
-    /// an INTRA block inside this inter frame (`read_intra_block_mode_info`,
-    /// decodemv.c:1077) — the size-group table, NOT the KEY frame's
-    /// neighbour-context `kf_y_cdf`. Lives here rather than on [`KfFrameContext`]
-    /// because the KEY-frame path never codes it.
-    y_mode: [[u16; 14]; 4],
-}
-
-impl InterCdfs {
-    fn defaults() -> Self {
-        use aom_dsp::entropy::default_cdfs as d;
-        InterCdfs {
-            intra_inter: d::DEFAULT_INTRA_INTER,
-            comp_inter: d::DEFAULT_COMP_INTER,
-            comp_ref_type: d::DEFAULT_COMP_REF_TYPE,
-            uni_comp_ref: d::DEFAULT_UNI_COMP_REF,
-            comp_ref: d::DEFAULT_COMP_REF,
-            comp_bwdref: d::DEFAULT_COMP_BWDREF,
-            inter_compound_mode: d::DEFAULT_INTER_COMPOUND_MODE,
-            compound_idx: d::DEFAULT_COMPOUND_IDX,
-            comp_group_idx: d::DEFAULT_COMP_GROUP_IDX,
-            compound_type: d::DEFAULT_COMPOUND_TYPE,
-            single_ref: d::DEFAULT_SINGLE_REF,
-            newmv: d::DEFAULT_NEWMV,
-            zeromv: d::DEFAULT_ZEROMV,
-            refmv: d::DEFAULT_REFMV,
-            drl: d::DEFAULT_DRL,
-            switchable_interp: d::DEFAULT_SWITCHABLE_INTERP,
-            nmv_joints: d::DEFAULT_NMV_JOINTS,
-            nmv_comps: d::DEFAULT_NMV_COMPS,
-            obmc: d::DEFAULT_OBMC,
-            motion_mode: d::DEFAULT_MOTION_MODE,
-            interintra: d::DEFAULT_INTERINTRA,
-            interintra_mode: d::DEFAULT_INTERINTRA_MODE,
-            wedge_interintra: d::DEFAULT_WEDGE_INTERINTRA,
-            wedge_idx: d::DEFAULT_WEDGE_IDX,
-            y_mode: d::DEFAULT_Y_MODE,
+        /// Assemble the 16-entry ref-frame CDF array `read_ref_frames` indexes —
+        /// the single-reference sub-tree slots `[10..16]` AND the compound slots
+        /// `[1..10]` (comp_ref_type / uni_comp_ref / comp_ref / comp_bwdref), each
+        /// at its pred context from the neighbour ref counts (`rc`) and the
+        /// edge-neighbour compound-ref-type context (`crt_ctx`). Slot `[0]`
+        /// (`comp_inter`) is filled by the caller. Returns the assembled array plus
+        /// the compound contexts for the adapted-row copy-back.
+        pub(super) fn ref_frame_cdfs(
+            &self,
+            rc: &[u8; 8],
+            crt_ctx: usize,
+        ) -> ([[u16; 3]; 16], (usize, [usize; 3], [usize; 3], [usize; 2])) {
+            use aom_dsp::entropy::partition as p;
+            let ctxs = Self::compound_ref_ctxs(rc, crt_ctx);
+            let mut cdfs = [[0u16; 3]; 16];
+            cdfs[1] = self.comp_ref_type[ctxs.0];
+            cdfs[2] = self.uni_comp_ref[ctxs.1[0]][0];
+            cdfs[3] = self.uni_comp_ref[ctxs.1[1]][1];
+            cdfs[4] = self.uni_comp_ref[ctxs.1[2]][2];
+            cdfs[5] = self.comp_ref[ctxs.2[0]][0];
+            cdfs[6] = self.comp_ref[ctxs.2[1]][1];
+            cdfs[7] = self.comp_ref[ctxs.2[2]][2];
+            cdfs[8] = self.comp_bwdref[ctxs.3[0]][0];
+            cdfs[9] = self.comp_bwdref[ctxs.3[1]][1];
+            cdfs[10] = self.single_ref[p::single_ref_p1_context(rc) as usize][0];
+            cdfs[11] = self.single_ref[p::pred_ctx_brfarf2_or_arf(rc) as usize][1];
+            cdfs[12] = self.single_ref[p::pred_ctx_ll2_or_l3gld(rc) as usize][2];
+            cdfs[13] = self.single_ref[p::pred_ctx_last_or_last2(rc) as usize][3];
+            cdfs[14] = self.single_ref[p::pred_ctx_last3_or_gld(rc) as usize][4];
+            cdfs[15] = self.single_ref[p::pred_ctx_brf_or_arf2(rc) as usize][5];
+            (cdfs, ctxs)
         }
     }
 
-    /// The compound-side ref-frame CDF contexts [`Self::ref_frame_cdfs`]
-    /// resolved for the block's neighbours — returned so the post-read
-    /// copy-back writes each adapted row to the slot it came from.
-    /// `crt` is `av1_get_comp_reference_type_context` (edge-neighbour
-    /// driven); the rest are the `neighbors_ref_counts` votings shared with
-    /// the single-ref contexts (`pred_common.c`).
-    fn compound_ref_ctxs(rc: &[u8; 8], crt: usize) -> (usize, [usize; 3], [usize; 3], [usize; 2]) {
-        use aom_dsp::entropy::partition as p;
-        (
-            crt,
-            [
-                // uni_comp_ref_cdf ctxs: p = fwd-vs-bwd counts (=
-                // single_ref_p1), p1 = LAST2 vs LAST3|GOLDEN, p2 = LAST3 vs
-                // GOLDEN (av1_get_pred_context_uni_comp_ref_{p,p1,p2}).
-                p::single_ref_p1_context(rc) as usize,
-                p::pred_ctx_last2_or_l3gld(rc) as usize,
-                p::pred_ctx_last3_or_gld(rc) as usize,
-            ],
-            [
-                // comp_ref_cdf ctxs: p = (L+L2) vs (L3+G), p1 = L vs L2,
-                // p2 = L3 vs G (av1_get_pred_context_comp_ref_{p,p1,p2}).
-                p::pred_ctx_ll2_or_l3gld(rc) as usize,
-                p::pred_ctx_last_or_last2(rc) as usize,
-                p::pred_ctx_last3_or_gld(rc) as usize,
-            ],
-            [
-                // comp_bwdref_cdf ctxs: p = (B+A2) vs A, p1 = B vs A2
-                // (av1_get_pred_context_comp_bwdref_{p,p1}).
-                p::pred_ctx_brfarf2_or_arf(rc) as usize,
-                p::pred_ctx_brf_or_arf2(rc) as usize,
-            ],
-        )
+    /// The complete adaptive entropy context of a frame — C's `FRAME_CONTEXT`, as
+    /// the port splits it: the shared KEY/intra + coefficient + var-tx contexts
+    /// ([`KfFrameContext`], whose `txfm_partition` field carries the tile-local
+    /// var-tx CDF on save) and the inter mode-info contexts (`InterCdfs`).
+    ///
+    /// Life cycle (multi-frame decode): a frame's base context is either the
+    /// defaults for its `base_qindex` (`primary_ref_frame == PRIMARY_REF_NONE`,
+    /// `setup_past_independence`) or the SAVED context of the reference slot its
+    /// `primary_ref_frame` names (forward CDF inheritance). Each tile starts from
+    /// a fresh copy of the base (`tile_data->tctx = *cm->fc`) and adapts
+    /// independently; at end of frame the `context_update_tile_id` tile's adapted
+    /// context becomes this frame's saved context (`REFRESH_FRAME_CONTEXT_BACKWARD`,
+    /// decodeframe.c:5489) unless `disable_frame_end_update_cdf`, in which case the
+    /// BASE context is saved unchanged.
+    #[derive(Clone)]
+    pub struct FrameContexts {
+        pub(crate) kf: aom_dsp::entropy::partition::KfFrameContext,
+        pub(crate) inter: InterCdfs,
     }
 
-    /// Assemble the 16-entry ref-frame CDF array `read_ref_frames` indexes —
-    /// the single-reference sub-tree slots `[10..16]` AND the compound slots
-    /// `[1..10]` (comp_ref_type / uni_comp_ref / comp_ref / comp_bwdref), each
-    /// at its pred context from the neighbour ref counts (`rc`) and the
-    /// edge-neighbour compound-ref-type context (`crt_ctx`). Slot `[0]`
-    /// (`comp_inter`) is filled by the caller. Returns the assembled array plus
-    /// the compound contexts for the adapted-row copy-back.
-    fn ref_frame_cdfs(
-        &self,
-        rc: &[u8; 8],
-        crt_ctx: usize,
-    ) -> ([[u16; 3]; 16], (usize, [usize; 3], [usize; 3], [usize; 2])) {
-        use aom_dsp::entropy::partition as p;
-        let ctxs = Self::compound_ref_ctxs(rc, crt_ctx);
-        let mut cdfs = [[0u16; 3]; 16];
-        cdfs[1] = self.comp_ref_type[ctxs.0];
-        cdfs[2] = self.uni_comp_ref[ctxs.1[0]][0];
-        cdfs[3] = self.uni_comp_ref[ctxs.1[1]][1];
-        cdfs[4] = self.uni_comp_ref[ctxs.1[2]][2];
-        cdfs[5] = self.comp_ref[ctxs.2[0]][0];
-        cdfs[6] = self.comp_ref[ctxs.2[1]][1];
-        cdfs[7] = self.comp_ref[ctxs.2[2]][2];
-        cdfs[8] = self.comp_bwdref[ctxs.3[0]][0];
-        cdfs[9] = self.comp_bwdref[ctxs.3[1]][1];
-        cdfs[10] = self.single_ref[p::single_ref_p1_context(rc) as usize][0];
-        cdfs[11] = self.single_ref[p::pred_ctx_brfarf2_or_arf(rc) as usize][1];
-        cdfs[12] = self.single_ref[p::pred_ctx_ll2_or_l3gld(rc) as usize][2];
-        cdfs[13] = self.single_ref[p::pred_ctx_last_or_last2(rc) as usize][3];
-        cdfs[14] = self.single_ref[p::pred_ctx_last3_or_gld(rc) as usize][4];
-        cdfs[15] = self.single_ref[p::pred_ctx_brf_or_arf2(rc) as usize][5];
-        (cdfs, ctxs)
-    }
-}
+    impl FrameContexts {
+        /// The default context for a `primary_ref = NONE` frame at `base_qindex`
+        /// (`av1_setup_past_independence` + `av1_default_coef_probs`).
+        pub fn defaults(base_qindex: i32) -> Self {
+            FrameContexts {
+                kf: aom_dsp::entropy::partition::KfFrameContext::default_for_qindex(base_qindex),
+                inter: InterCdfs::defaults(),
+            }
+        }
 
-/// The complete adaptive entropy context of a frame — C's `FRAME_CONTEXT`, as
-/// the port splits it: the shared KEY/intra + coefficient + var-tx contexts
-/// ([`KfFrameContext`], whose `txfm_partition` field carries the tile-local
-/// var-tx CDF on save) and the inter mode-info contexts (`InterCdfs`).
-///
-/// Life cycle (multi-frame decode): a frame's base context is either the
-/// defaults for its `base_qindex` (`primary_ref_frame == PRIMARY_REF_NONE`,
-/// `setup_past_independence`) or the SAVED context of the reference slot its
-/// `primary_ref_frame` names (forward CDF inheritance). Each tile starts from
-/// a fresh copy of the base (`tile_data->tctx = *cm->fc`) and adapts
-/// independently; at end of frame the `context_update_tile_id` tile's adapted
-/// context becomes this frame's saved context (`REFRESH_FRAME_CONTEXT_BACKWARD`,
-/// decodeframe.c:5489) unless `disable_frame_end_update_cdf`, in which case the
-/// BASE context is saved unchanged.
-#[derive(Clone)]
-pub struct FrameContexts {
-    pub(crate) kf: aom_dsp::entropy::partition::KfFrameContext,
-    pub(crate) inter: InterCdfs,
-}
-
-impl FrameContexts {
-    /// The default context for a `primary_ref = NONE` frame at `base_qindex`
-    /// (`av1_setup_past_independence` + `av1_default_coef_probs`).
-    pub fn defaults(base_qindex: i32) -> Self {
-        FrameContexts {
-            kf: aom_dsp::entropy::partition::KfFrameContext::default_for_qindex(base_qindex),
-            inter: InterCdfs::defaults(),
-        }
-    }
-
-    /// `av1_reset_cdf_symbol_counters` (entropy.c:85, called at the
-    /// end-of-frame context save, decodeframe.c:5492): zero every CDF row's
-    /// adaptation-counter slot so a frame inheriting this context via
-    /// `primary_ref_frame` restarts the update-rate ramp exactly as C does.
-    /// Without this the carried counters slow later frames' adaptation and
-    /// the chain drifts off the reference within a few frames.
-    pub fn reset_cdf_counters(&mut self) {
-        self.kf.reset_cdf_counters();
-        let ic = &mut self.inter;
-        #[inline]
-        fn r1<const L: usize>(row: &mut [u16; L], nsymbs: usize) {
-            row[nsymbs] = 0;
-        }
-        for a in ic.intra_inter.iter_mut() {
-            r1(a, 2);
-        }
-        for a in ic.comp_inter.iter_mut() {
-            r1(a, 2);
-        }
-        for a in ic.single_ref.iter_mut().flatten() {
-            r1(a, 2);
-        }
-        // The compound-ref tables (comp_ref_type / uni_comp_ref / comp_ref /
-        // comp_bwdref) — `RESET_CDF_COUNTER` at entropy.c:124-127 — and the
-        // compound block-type rows (inter_compound_mode / compound_idx /
-        // comp_group_idx / compound_type — :103, :129-130). Same reset as the
-        // single-ref tables; without it a `primary_ref_frame` inheritance would
-        // carry stale adaptation counters into the next frame's compound reads.
-        for a in ic.comp_ref_type.iter_mut() {
-            r1(a, 2);
-        }
-        for a in ic.uni_comp_ref.iter_mut().flatten() {
-            r1(a, 2);
-        }
-        for a in ic.comp_ref.iter_mut().flatten() {
-            r1(a, 2);
-        }
-        for a in ic.comp_bwdref.iter_mut().flatten() {
-            r1(a, 2);
-        }
-        for a in ic.inter_compound_mode.iter_mut() {
-            r1(a, 8); // INTER_COMPOUND_MODES
-        }
-        for a in ic.compound_idx.iter_mut() {
-            r1(a, 2);
-        }
-        for a in ic.comp_group_idx.iter_mut() {
-            r1(a, 2);
-        }
-        for a in ic.compound_type.iter_mut() {
-            r1(a, 2); // MASKED_COMPOUND_TYPES
-        }
-        for a in ic.newmv.iter_mut() {
-            r1(a, 2);
-        }
-        for a in ic.zeromv.iter_mut() {
-            r1(a, 2);
-        }
-        for a in ic.refmv.iter_mut() {
-            r1(a, 2);
-        }
-        for a in ic.drl.iter_mut() {
-            r1(a, 2);
-        }
-        for a in ic.switchable_interp.iter_mut() {
-            r1(a, 3); // SWITCHABLE_FILTERS
-        }
-        r1(&mut ic.nmv_joints, 4);
-        for c in ic.nmv_comps.iter_mut() {
-            aom_dsp::entropy::partition::reset_nmv_comp_counters(c);
-        }
-        for a in ic.obmc.iter_mut() {
-            r1(a, 2);
-        }
-        for a in ic.motion_mode.iter_mut() {
-            r1(a, 3); // MOTION_MODES
-        }
-        for a in ic.interintra.iter_mut() {
-            r1(a, 2);
-        }
-        for a in ic.interintra_mode.iter_mut() {
-            r1(a, 4); // INTERINTRA_MODES
-        }
-        for a in ic.wedge_interintra.iter_mut() {
-            r1(a, 2);
-        }
-        for a in ic.wedge_idx.iter_mut() {
-            r1(a, 16);
-        }
-        for a in ic.y_mode.iter_mut() {
-            r1(a, 13); // INTRA_MODES
+        /// `av1_reset_cdf_symbol_counters` (entropy.c:85, called at the
+        /// end-of-frame context save, decodeframe.c:5492): zero every CDF row's
+        /// adaptation-counter slot so a frame inheriting this context via
+        /// `primary_ref_frame` restarts the update-rate ramp exactly as C does.
+        /// Without this the carried counters slow later frames' adaptation and
+        /// the chain drifts off the reference within a few frames.
+        pub fn reset_cdf_counters(&mut self) {
+            self.kf.reset_cdf_counters();
+            let ic = &mut self.inter;
+            #[inline]
+            fn r1<const L: usize>(row: &mut [u16; L], nsymbs: usize) {
+                row[nsymbs] = 0;
+            }
+            for a in ic.intra_inter.iter_mut() {
+                r1(a, 2);
+            }
+            for a in ic.comp_inter.iter_mut() {
+                r1(a, 2);
+            }
+            for a in ic.single_ref.iter_mut().flatten() {
+                r1(a, 2);
+            }
+            // The compound-ref tables (comp_ref_type / uni_comp_ref / comp_ref /
+            // comp_bwdref) — `RESET_CDF_COUNTER` at entropy.c:124-127 — and the
+            // compound block-type rows (inter_compound_mode / compound_idx /
+            // comp_group_idx / compound_type — :103, :129-130). Same reset as the
+            // single-ref tables; without it a `primary_ref_frame` inheritance would
+            // carry stale adaptation counters into the next frame's compound reads.
+            for a in ic.comp_ref_type.iter_mut() {
+                r1(a, 2);
+            }
+            for a in ic.uni_comp_ref.iter_mut().flatten() {
+                r1(a, 2);
+            }
+            for a in ic.comp_ref.iter_mut().flatten() {
+                r1(a, 2);
+            }
+            for a in ic.comp_bwdref.iter_mut().flatten() {
+                r1(a, 2);
+            }
+            for a in ic.inter_compound_mode.iter_mut() {
+                r1(a, 8); // INTER_COMPOUND_MODES
+            }
+            for a in ic.compound_idx.iter_mut() {
+                r1(a, 2);
+            }
+            for a in ic.comp_group_idx.iter_mut() {
+                r1(a, 2);
+            }
+            for a in ic.compound_type.iter_mut() {
+                r1(a, 2); // MASKED_COMPOUND_TYPES
+            }
+            for a in ic.newmv.iter_mut() {
+                r1(a, 2);
+            }
+            for a in ic.zeromv.iter_mut() {
+                r1(a, 2);
+            }
+            for a in ic.refmv.iter_mut() {
+                r1(a, 2);
+            }
+            for a in ic.drl.iter_mut() {
+                r1(a, 2);
+            }
+            for a in ic.switchable_interp.iter_mut() {
+                r1(a, 3); // SWITCHABLE_FILTERS
+            }
+            r1(&mut ic.nmv_joints, 4);
+            for c in ic.nmv_comps.iter_mut() {
+                aom_dsp::entropy::partition::reset_nmv_comp_counters(c);
+            }
+            for a in ic.obmc.iter_mut() {
+                r1(a, 2);
+            }
+            for a in ic.motion_mode.iter_mut() {
+                r1(a, 3); // MOTION_MODES
+            }
+            for a in ic.interintra.iter_mut() {
+                r1(a, 2);
+            }
+            for a in ic.interintra_mode.iter_mut() {
+                r1(a, 4); // INTERINTRA_MODES
+            }
+            for a in ic.wedge_interintra.iter_mut() {
+                r1(a, 2);
+            }
+            for a in ic.wedge_idx.iter_mut() {
+                r1(a, 16);
+            }
+            for a in ic.y_mode.iter_mut() {
+                r1(a, 13); // INTRA_MODES
+            }
         }
     }
-}
 
-impl std::fmt::Debug for FrameContexts {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("FrameContexts { .. }")
-    }
-}
-
-/// Cached `AOM_DBG_BLOCKS` env flag: per-block decode tracing (block position,
-/// mode facts, arithmetic-decoder `tell_frac`) for differential debugging
-/// against the instrumented libaom accounting dump. One env lookup total.
-pub(crate) fn dbg_blocks() -> bool {
-    aom_dsp::trace_on!(aom_dsp::trace::Trace::DbgBlocks)
-}
-
-/// One 8x8 cell of a reference frame's stored motion grid.
-pub use aom_dsp::entropy::motion_field::MvRefCell;
-
-/// One tile's mi-space extent within the frame (`TileInfo::mi_row_start` /
-/// `mi_row_end` / `mi_col_start` / `mi_col_end`, `av1_tile_set_row` /
-/// `av1_tile_set_col`, tile_common.c: `row_start_sb[row] << mib_size_log2`,
-/// clamped to the frame's `mi_rows`/`mi_cols`). Drives tile-relative
-/// `up_available`/`left_available` (`mi_row/col > mi_row/col_start` — NOT
-/// `> 0`: a block at a tile's own top/left edge has no available neighbour
-/// even when the tile itself sits interior to the frame) and
-/// [`aom_dsp::entropy::partition::intra_avail`]'s `tile_col_end`/`tile_row_end`
-/// (has_top_right/has_bottom_left must not reach across a tile boundary).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TileBoundsKf {
-    /// First mode-info row of the tile (inclusive).
-    pub mi_row_start: i32,
-    /// One past the last mode-info row of the tile.
-    pub mi_row_end: i32,
-    /// First mode-info column of the tile (inclusive).
-    pub mi_col_start: i32,
-    /// One past the last mode-info column of the tile.
-    pub mi_col_end: i32,
-}
-
-impl TileBoundsKf {
-    /// The single-tile envelope: one tile spanning the whole frame — what
-    /// [`decode_tile_kf`] always uses.
-    fn whole_frame(cfg: &KfTileConfig) -> Self {
-        TileBoundsKf {
-            mi_row_start: 0,
-            mi_row_end: cfg.mi_rows,
-            mi_col_start: 0,
-            mi_col_end: cfg.mi_cols,
+    impl std::fmt::Debug for FrameContexts {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("FrameContexts { .. }")
         }
     }
-}
 
-/// One tile's entropy-coded byte payload + mi-space bounds, in raster
-/// `(tile_row, tile_col)` order — the input to [`decode_frame_tiles_kf`].
-#[derive(Clone, Copy, Debug)]
-pub struct TileBytesKf<'a> {
-    /// The tile's coded bytes (tile data, after the tile-size field).
-    pub bytes: &'a [u8],
-    /// The tile's mode-info bounds.
-    pub bounds: TileBoundsKf,
-}
-
-// ---- shared driver helpers (also used by the roundtrip mirror encoder) ----------
-
-/// `max_block_wide` / `max_block_high` (av1/common/blockd.h), luma: the block's
-/// in-frame extent in 4x4 units — full size, reduced by the (negative)
-/// eighth-pel distance past the frame edge.
-pub fn max_block_units(full_px: i32, mb_to_edge: i32) -> usize {
-    let px = if mb_to_edge < 0 {
-        full_px + (mb_to_edge >> 3)
-    } else {
-        full_px
-    };
-    (px >> 2) as usize
-}
-
-/// `av1_read_tx_type`'s intra CDF selection:
-/// `intra_ext_tx_cdf[eset][square_tx_size][intra_dir]` out of the frame
-/// context's per-eset arrays ([`KfFrameContext::ext_tx_1ddct`] /
-/// [`KfFrameContext::ext_tx_dtt4`], passed as disjoint borrows so the caller
-/// keeps the coefficient arena). The intra direction is
-/// `fimode_to_intradir[filter_intra_mode]` for a filter-intra block, else the
-/// Y mode. DCT-only sets (eset 0) never code a symbol — any slot satisfies the
-/// unused argument.
-pub fn intra_ext_tx_cdf<'a>(
-    ext_tx_1ddct: &'a mut [[[u16; 8]; 13]; 4],
-    ext_tx_dtt4: &'a mut [[[u16; 6]; 13]; 4],
-    tx_size: usize,
-    reduced_tx_set: bool,
-    use_filter_intra: bool,
-    filter_intra_mode: usize,
-    y_mode: usize,
-) -> &'a mut [u16] {
-    let d = ext_tx_derive(
-        tx_size,
-        false,
-        reduced_tx_set,
-        0,
-        use_filter_intra,
-        filter_intra_mode,
-        y_mode,
-    );
-    match d.eset {
-        1 => &mut ext_tx_1ddct[d.square as usize][d.intra_dir as usize],
-        2 => &mut ext_tx_dtt4[d.square as usize][d.intra_dir as usize],
-        _ => &mut ext_tx_dtt4[0][0], // DCT-only set: never coded
+    /// Cached `AOM_DBG_BLOCKS` env flag: per-block decode tracing (block position,
+    /// mode facts, arithmetic-decoder `tell_frac`) for differential debugging
+    /// against the instrumented libaom accounting dump. One env lookup total.
+    pub(crate) fn dbg_blocks() -> bool {
+        aom_dsp::trace_on!(aom_dsp::trace::Trace::DbgBlocks)
     }
-}
 
-/// `av1_read_tx_type`'s INTER CDF selection for an intra-block-copy block:
-/// `inter_ext_tx_cdf[eset][square_tx_size]` out of the frame context's padded
-/// `[EXT_TX_SETS_INTER][EXT_TX_SIZES][CDF_SIZE(TX_TYPES)]` table. Intrabc is
-/// `is_inter_block`, so `ext_tx_derive(is_inter = true)` picks the inter set; the
-/// intra-direction / filter-intra arguments are unused on the inter path.
-/// eset 0 (DCT-only) codes nothing — any slot satisfies the unused argument.
-pub fn inter_ext_tx_cdf(
-    inter_ext_tx: &mut [[[u16; 17]; 4]; 4],
-    tx_size: usize,
-    reduced_tx_set: bool,
-) -> &mut [u16] {
-    let d = ext_tx_derive(tx_size, true, reduced_tx_set, 0, false, 0, 0);
-    let (eset, square) = (d.eset as usize, d.square as usize);
-    // `square == EXT_TX_SIZES` (TX_64X64 -> TXSIZE_SQR == 4) selects the DCT-only
-    // set, which codes NO tx_type symbol (num == 1) — but a malformed inter block
-    // can reach here with such a tx_size and must not index the [4][4] table OOB.
-    // Return any in-bounds slot (it is never actually read on the DCT-only path);
-    // mirrors the intra path's `ext_tx_dtt4[0][0]` DCT-only fallback above.
-    // Byte-inert on conformant streams (their coded ext-tx tx sizes are 0..=3).
-    if eset >= 4 || square >= 4 {
-        return &mut inter_ext_tx[0][0];
+    /// One 8x8 cell of a reference frame's stored motion grid.
+    pub use aom_dsp::entropy::motion_field::MvRefCell;
+
+    /// One tile's mi-space extent within the frame (`TileInfo::mi_row_start` /
+    /// `mi_row_end` / `mi_col_start` / `mi_col_end`, `av1_tile_set_row` /
+    /// `av1_tile_set_col`, tile_common.c: `row_start_sb[row] << mib_size_log2`,
+    /// clamped to the frame's `mi_rows`/`mi_cols`). Drives tile-relative
+    /// `up_available`/`left_available` (`mi_row/col > mi_row/col_start` — NOT
+    /// `> 0`: a block at a tile's own top/left edge has no available neighbour
+    /// even when the tile itself sits interior to the frame) and
+    /// [`aom_dsp::entropy::partition::intra_avail`]'s `tile_col_end`/`tile_row_end`
+    /// (has_top_right/has_bottom_left must not reach across a tile boundary).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct TileBoundsKf {
+        /// First mode-info row of the tile (inclusive).
+        pub mi_row_start: i32,
+        /// One past the last mode-info row of the tile.
+        pub mi_row_end: i32,
+        /// First mode-info column of the tile (inclusive).
+        pub mi_col_start: i32,
+        /// One past the last mode-info column of the tile.
+        pub mi_col_end: i32,
     }
-    &mut inter_ext_tx[eset][square]
-}
+
+    impl TileBoundsKf {
+        /// The single-tile envelope: one tile spanning the whole frame — what
+        /// [`decode_tile_kf`] always uses.
+        pub(super) fn whole_frame(cfg: &KfTileConfig) -> Self {
+            TileBoundsKf {
+                mi_row_start: 0,
+                mi_row_end: cfg.mi_rows,
+                mi_col_start: 0,
+                mi_col_end: cfg.mi_cols,
+            }
+        }
+    }
+
+    /// One tile's entropy-coded byte payload + mi-space bounds, in raster
+    /// `(tile_row, tile_col)` order — the input to [`decode_frame_tiles_kf`].
+    #[derive(Clone, Copy, Debug)]
+    pub struct TileBytesKf<'a> {
+        /// The tile's coded bytes (tile data, after the tile-size field).
+        pub bytes: &'a [u8],
+        /// The tile's mode-info bounds.
+        pub bounds: TileBoundsKf,
+    }
+
+    // ---- shared driver helpers (also used by the roundtrip mirror encoder) ----------
+
+    /// `max_block_wide` / `max_block_high` (av1/common/blockd.h), luma: the block's
+    /// in-frame extent in 4x4 units — full size, reduced by the (negative)
+    /// eighth-pel distance past the frame edge.
+    pub fn max_block_units(full_px: i32, mb_to_edge: i32) -> usize {
+        let px = if mb_to_edge < 0 {
+            full_px + (mb_to_edge >> 3)
+        } else {
+            full_px
+        };
+        (px >> 2) as usize
+    }
+
+    /// `av1_read_tx_type`'s intra CDF selection:
+    /// `intra_ext_tx_cdf[eset][square_tx_size][intra_dir]` out of the frame
+    /// context's per-eset arrays ([`KfFrameContext::ext_tx_1ddct`] /
+    /// [`KfFrameContext::ext_tx_dtt4`], passed as disjoint borrows so the caller
+    /// keeps the coefficient arena). The intra direction is
+    /// `fimode_to_intradir[filter_intra_mode]` for a filter-intra block, else the
+    /// Y mode. DCT-only sets (eset 0) never code a symbol — any slot satisfies the
+    /// unused argument.
+    pub fn intra_ext_tx_cdf<'a>(
+        ext_tx_1ddct: &'a mut [[[u16; 8]; 13]; 4],
+        ext_tx_dtt4: &'a mut [[[u16; 6]; 13]; 4],
+        tx_size: usize,
+        reduced_tx_set: bool,
+        use_filter_intra: bool,
+        filter_intra_mode: usize,
+        y_mode: usize,
+    ) -> &'a mut [u16] {
+        let d = ext_tx_derive(
+            tx_size,
+            false,
+            reduced_tx_set,
+            0,
+            use_filter_intra,
+            filter_intra_mode,
+            y_mode,
+        );
+        match d.eset {
+            1 => &mut ext_tx_1ddct[d.square as usize][d.intra_dir as usize],
+            2 => &mut ext_tx_dtt4[d.square as usize][d.intra_dir as usize],
+            _ => &mut ext_tx_dtt4[0][0], // DCT-only set: never coded
+        }
+    }
+
+    /// `av1_read_tx_type`'s INTER CDF selection for an intra-block-copy block:
+    /// `inter_ext_tx_cdf[eset][square_tx_size]` out of the frame context's padded
+    /// `[EXT_TX_SETS_INTER][EXT_TX_SIZES][CDF_SIZE(TX_TYPES)]` table. Intrabc is
+    /// `is_inter_block`, so `ext_tx_derive(is_inter = true)` picks the inter set; the
+    /// intra-direction / filter-intra arguments are unused on the inter path.
+    /// eset 0 (DCT-only) codes nothing — any slot satisfies the unused argument.
+    pub fn inter_ext_tx_cdf(
+        inter_ext_tx: &mut [[[u16; 17]; 4]; 4],
+        tx_size: usize,
+        reduced_tx_set: bool,
+    ) -> &mut [u16] {
+        let d = ext_tx_derive(tx_size, true, reduced_tx_set, 0, false, 0, 0);
+        let (eset, square) = (d.eset as usize, d.square as usize);
+        // `square == EXT_TX_SIZES` (TX_64X64 -> TXSIZE_SQR == 4) selects the DCT-only
+        // set, which codes NO tx_type symbol (num == 1) — but a malformed inter block
+        // can reach here with such a tx_size and must not index the [4][4] table OOB.
+        // Return any in-bounds slot (it is never actually read on the DCT-only path);
+        // mirrors the intra path's `ext_tx_dtt4[0][0]` DCT-only fallback above.
+        // Byte-inert on conformant streams (their coded ext-tx tx sizes are 0..=3).
+        if eset >= 4 || square >= 4 {
+            return &mut inter_ext_tx[0][0];
+        }
+        &mut inter_ext_tx[eset][square]
+    }
+} // mod tile_internals
 
 // ---- the driver -----------------------------------------------------------------
 
@@ -3250,238 +3267,249 @@ impl<'c> TileKf<'c> {
     }
 }
 
-/// Decode one KEY-frame luma tile spanning the WHOLE FRAME (the single-tile
-/// envelope, `TileBoundsKf::whole_frame`): the `decode_tile` SB row/col loop
-/// — above contexts zeroed once, left contexts zeroed per SB row, each
-/// superblock decoded through the recursive partition walk with the per-leaf
-/// mode-info → coefficient → predict → reconstruct interleave.
-///
-/// `recon_init` fills the reconstruction plane before decoding; a conformant
-/// walk never *reads* an unwritten pixel (the availability logic only exposes
-/// previously reconstructed samples), so the roundtrip test gives encoder and
-/// decoder different fills to turn any availability bug into a hard mismatch.
-///
-/// For `TileInfoHeader::{cols,rows}` > 1x1, use [`decode_frame_tiles_kf`].
-pub fn decode_tile_kf(
-    dec: &mut OdEcDec,
-    cfg: &KfTileConfig,
-    cdfs: &mut KfFrameContext,
-    recon_init: u16,
-) -> KfTileDecode {
-    let mut t = TileKf::new(cfg, recon_init);
-    t.decode_one_tile(dec, cdfs, None);
-    t.into_decode()
-}
+#[cfg(feature = "__internals")]
+pub use tile_drivers::*;
+#[cfg(not(feature = "__internals"))]
+#[allow(unused_imports)]
+pub(crate) use tile_drivers::*;
 
-/// Decode a KEY frame with `tiles.len()` tiles (`tiles.len() == 1` is exactly
-/// [`decode_tile_kf`]'s envelope, byte-for-byte — both build a fresh
-/// [`TileKf`], `start_tile` it once, and run one [`TileKf::decode_one_tile`]).
-///
-/// Each tile gets: `av1_tile_init`'s bounds ([`TileBytesKf::bounds`]), a
-/// FRESH [`KfFrameContext`] (`tile_data->tctx = *cm->fc`, decodeframe.c's
-/// per-tile setup — CDF adaptation does NOT carry across tiles; every tile
-/// starts from the same default/base-qindex context and independently
-/// adapts), and a fresh [`OdEcDec`] over its own byte slice. Tiles are
-/// decoded in the given (raster, `tile_row`-major) order into ONE shared
-/// frame-aligned reconstruction: the recon planes and the mi/seg_map grids
-/// are frame-persistent across all tiles (each tile writes only its own
-/// `[mi_row_start, mi_row_end) x [mi_col_start, mi_col_end)` region; a block
-/// at a tile's own top/left edge never reads a neighbouring tile's data even
-/// though the underlying grids are shared — see [`TileBoundsKf`]).
-///
-/// NOT modelled: the `context_update_tile_id` tile's post-decode adapted
-/// CDFs becoming the frame's saved context (`REFRESH_FRAME_CONTEXT_BACKWARD`,
-/// decodeframe.c:5489, `*cm->fc = pbi->tile_data[context_update_tile_id].tctx`).
-/// That save only affects OTHER frames that reference this one as
-/// `primary_ref_frame` (inter prediction's CDF carry-in) — it has zero effect
-/// on this frame's own pixels, and this driver decodes exactly one KEY frame
-/// per call with no forward reference chain, so the saved context is never
-/// read back. Multiple tile GROUPS (a frame's tiles split across more than
-/// one `OBU_TILE_GROUP`) are also out of scope — see `frame.rs`.
-/// [`decode_frame_tiles_kf`] with a cooperative [`enough::Stop`] token —
-/// delegates to [`decode_frame_tiles_kf_pulse`] via [`how_far::StopOnly`].
-pub fn decode_frame_tiles_kf(
-    tiles: &[TileBytesKf],
-    cfg: &KfTileConfig,
-    recon_init: u16,
-    stop: Option<&dyn enough::Stop>,
-) -> KfTileDecode {
-    with_stop_pulse(stop, |pulse| {
-        decode_frame_tiles_kf_pulse(tiles, cfg, recon_init, pulse)
-    })
-}
+#[cfg_attr(not(feature = "__internals"), allow(dead_code))]
+mod tile_drivers {
+    use super::*;
 
-/// [`decode_frame_tiles_kf`] with a cooperative [`how_far::Pulse`] token.
-pub fn decode_frame_tiles_kf_pulse(
-    tiles: &[TileBytesKf],
-    cfg: &KfTileConfig,
-    recon_init: u16,
-    pulse: Option<&dyn how_far::Pulse>,
-) -> KfTileDecode {
-    decode_frame_tiles_kf_ctx_pulse(tiles, cfg, recon_init, None, 0, pulse)
-}
-
-/// [`decode_frame_tiles_kf`] with an explicit BASE entropy context and the
-/// `context_update_tile_id` whose end-of-tile adapted CDFs become the frame's
-/// saved context ([`KfTileDecode::saved_ctx`], `REFRESH_FRAME_CONTEXT_BACKWARD`).
-/// `base_ctx = None` loads the qindex defaults (`primary_ref = NONE`, exactly
-/// the old behaviour); a KEY frame is always `primary_ref = NONE` but its
-/// SAVED context feeds later inter frames, so the multi-frame driver calls
-/// this form.
-pub fn decode_frame_tiles_kf_ctx(
-    tiles: &[TileBytesKf],
-    cfg: &KfTileConfig,
-    recon_init: u16,
-    base_ctx: Option<&FrameContexts>,
-    context_update_tile_id: i32,
-    stop: Option<&dyn enough::Stop>,
-) -> KfTileDecode {
-    with_stop_pulse(stop, |pulse| {
-        decode_frame_tiles_kf_ctx_pulse(
-            tiles,
-            cfg,
-            recon_init,
-            base_ctx,
-            context_update_tile_id,
-            pulse,
-        )
-    })
-}
-
-/// [`decode_frame_tiles_kf_ctx`] with a cooperative [`how_far::Pulse`] token.
-pub fn decode_frame_tiles_kf_ctx_pulse(
-    tiles: &[TileBytesKf],
-    cfg: &KfTileConfig,
-    recon_init: u16,
-    base_ctx: Option<&FrameContexts>,
-    context_update_tile_id: i32,
-    pulse: Option<&dyn how_far::Pulse>,
-) -> KfTileDecode {
-    use how_far::prelude::*;
-    assert!(!tiles.is_empty(), "at least one tile");
-    let mut t = TileKf::new(cfg, recon_init);
-    if let Some(b) = base_ctx {
-        t.base_inter_cdfs = b.inter;
-        t.base_txfm_partition = b.kf.txfm_partition;
+    /// Decode one KEY-frame luma tile spanning the WHOLE FRAME (the single-tile
+    /// envelope, `TileBoundsKf::whole_frame`): the `decode_tile` SB row/col loop
+    /// — above contexts zeroed once, left contexts zeroed per SB row, each
+    /// superblock decoded through the recursive partition walk with the per-leaf
+    /// mode-info → coefficient → predict → reconstruct interleave.
+    ///
+    /// `recon_init` fills the reconstruction plane before decoding; a conformant
+    /// walk never *reads* an unwritten pixel (the availability logic only exposes
+    /// previously reconstructed samples), so the roundtrip test gives encoder and
+    /// decoder different fills to turn any availability bug into a hard mismatch.
+    ///
+    /// For `TileInfoHeader::{cols,rows}` > 1x1, use [`decode_frame_tiles_kf`].
+    pub fn decode_tile_kf(
+        dec: &mut OdEcDec,
+        cfg: &KfTileConfig,
+        cdfs: &mut KfFrameContext,
+        recon_init: u16,
+    ) -> KfTileDecode {
+        let mut t = TileKf::new(cfg, recon_init);
+        t.decode_one_tile(dec, cdfs, None);
+        t.into_decode()
     }
-    let mut saved: Option<Box<FrameContexts>> = None;
-    for (tile_idx, tb) in tiles.iter().enumerate() {
-        // Poll at each tile boundary too (SB-row polling in `decode_one_tile`
-        // gives finer granularity within a tile).
-        if let Err(r) = pulse.check() {
-            t.cancelled = Some(r);
-            break;
+
+    /// Decode a KEY frame with `tiles.len()` tiles (`tiles.len() == 1` is exactly
+    /// [`decode_tile_kf`]'s envelope, byte-for-byte — both build a fresh
+    /// [`TileKf`], `start_tile` it once, and run one [`TileKf::decode_one_tile`]).
+    ///
+    /// Each tile gets: `av1_tile_init`'s bounds ([`TileBytesKf::bounds`]), a
+    /// FRESH [`KfFrameContext`] (`tile_data->tctx = *cm->fc`, decodeframe.c's
+    /// per-tile setup — CDF adaptation does NOT carry across tiles; every tile
+    /// starts from the same default/base-qindex context and independently
+    /// adapts), and a fresh [`OdEcDec`] over its own byte slice. Tiles are
+    /// decoded in the given (raster, `tile_row`-major) order into ONE shared
+    /// frame-aligned reconstruction: the recon planes and the mi/seg_map grids
+    /// are frame-persistent across all tiles (each tile writes only its own
+    /// `[mi_row_start, mi_row_end) x [mi_col_start, mi_col_end)` region; a block
+    /// at a tile's own top/left edge never reads a neighbouring tile's data even
+    /// though the underlying grids are shared — see [`TileBoundsKf`]).
+    ///
+    /// NOT modelled: the `context_update_tile_id` tile's post-decode adapted
+    /// CDFs becoming the frame's saved context (`REFRESH_FRAME_CONTEXT_BACKWARD`,
+    /// decodeframe.c:5489, `*cm->fc = pbi->tile_data[context_update_tile_id].tctx`).
+    /// That save only affects OTHER frames that reference this one as
+    /// `primary_ref_frame` (inter prediction's CDF carry-in) — it has zero effect
+    /// on this frame's own pixels, and this driver decodes exactly one KEY frame
+    /// per call with no forward reference chain, so the saved context is never
+    /// read back. Multiple tile GROUPS (a frame's tiles split across more than
+    /// one `OBU_TILE_GROUP`) are also out of scope — see `frame.rs`.
+    /// [`decode_frame_tiles_kf`] with a cooperative [`enough::Stop`] token —
+    /// delegates to [`decode_frame_tiles_kf_pulse`] via [`how_far::StopOnly`].
+    pub fn decode_frame_tiles_kf(
+        tiles: &[TileBytesKf],
+        cfg: &KfTileConfig,
+        recon_init: u16,
+        stop: Option<&dyn enough::Stop>,
+    ) -> KfTileDecode {
+        with_stop_pulse(stop, |pulse| {
+            decode_frame_tiles_kf_pulse(tiles, cfg, recon_init, pulse)
+        })
+    }
+
+    /// [`decode_frame_tiles_kf`] with a cooperative [`how_far::Pulse`] token.
+    pub fn decode_frame_tiles_kf_pulse(
+        tiles: &[TileBytesKf],
+        cfg: &KfTileConfig,
+        recon_init: u16,
+        pulse: Option<&dyn how_far::Pulse>,
+    ) -> KfTileDecode {
+        decode_frame_tiles_kf_ctx_pulse(tiles, cfg, recon_init, None, 0, pulse)
+    }
+
+    /// [`decode_frame_tiles_kf`] with an explicit BASE entropy context and the
+    /// `context_update_tile_id` whose end-of-tile adapted CDFs become the frame's
+    /// saved context ([`KfTileDecode::saved_ctx`], `REFRESH_FRAME_CONTEXT_BACKWARD`).
+    /// `base_ctx = None` loads the qindex defaults (`primary_ref = NONE`, exactly
+    /// the old behaviour); a KEY frame is always `primary_ref = NONE` but its
+    /// SAVED context feeds later inter frames, so the multi-frame driver calls
+    /// this form.
+    pub fn decode_frame_tiles_kf_ctx(
+        tiles: &[TileBytesKf],
+        cfg: &KfTileConfig,
+        recon_init: u16,
+        base_ctx: Option<&FrameContexts>,
+        context_update_tile_id: i32,
+        stop: Option<&dyn enough::Stop>,
+    ) -> KfTileDecode {
+        with_stop_pulse(stop, |pulse| {
+            decode_frame_tiles_kf_ctx_pulse(
+                tiles,
+                cfg,
+                recon_init,
+                base_ctx,
+                context_update_tile_id,
+                pulse,
+            )
+        })
+    }
+
+    /// [`decode_frame_tiles_kf_ctx`] with a cooperative [`how_far::Pulse`] token.
+    pub fn decode_frame_tiles_kf_ctx_pulse(
+        tiles: &[TileBytesKf],
+        cfg: &KfTileConfig,
+        recon_init: u16,
+        base_ctx: Option<&FrameContexts>,
+        context_update_tile_id: i32,
+        pulse: Option<&dyn how_far::Pulse>,
+    ) -> KfTileDecode {
+        use how_far::prelude::*;
+        assert!(!tiles.is_empty(), "at least one tile");
+        let mut t = TileKf::new(cfg, recon_init);
+        if let Some(b) = base_ctx {
+            t.base_inter_cdfs = b.inter;
+            t.base_txfm_partition = b.kf.txfm_partition;
         }
-        let mut dec = OdEcDec::new(tb.bytes);
-        // `av1/decoder/decodeframe.c`: `r->allow_update_cdf = allow_update_cdf`
-        // where `allow_update_cdf = (!large_scale) && !disable_cdf_update`. The
-        // single-tile KEY frame is never `large_scale`, so the reader adapts
-        // CDFs iff `!disable_cdf_update`. Gates BOTH the mode-info symbol reads
-        // (partition/intra/mv/... via `read_symbol`) AND the coefficient reads
-        // (`aom_dsp::txb::read_coeffs_txb_full`, whose `rsym` delegates to
-        // `read_symbol`), since `read_symbol` is the sole `update_cdf` site.
-        dec.allow_update_cdf = !cfg.disable_cdf_update;
-        let mut cdfs = match base_ctx {
-            Some(b) => b.kf.clone(),
-            None => KfFrameContext::default_for_qindex(cfg.base_qindex),
-        };
-        t.start_tile(tb.bounds);
-        t.decode_one_tile(&mut dec, &mut cdfs, pulse);
-        if tile_idx as i32 == context_update_tile_id {
-            // `*cm->fc = pbi->tile_data[context_update_tile_id].tctx`
-            // (decodeframe.c:5489). `txfm_partition` rides the KfFrameContext
-            // slot (the tile-local copy is the authoritative adapting one).
-            // C then zeroes every CDF counter on the SAVED copy
-            // (av1_reset_cdf_symbol_counters, :5492).
-            cdfs.txfm_partition = t.txfm_partition;
-            let mut fcx = FrameContexts {
-                kf: cdfs,
-                inter: t.inter_cdfs,
+        let mut saved: Option<Box<FrameContexts>> = None;
+        for (tile_idx, tb) in tiles.iter().enumerate() {
+            // Poll at each tile boundary too (SB-row polling in `decode_one_tile`
+            // gives finer granularity within a tile).
+            if let Err(r) = pulse.check() {
+                t.cancelled = Some(r);
+                break;
+            }
+            let mut dec = OdEcDec::new(tb.bytes);
+            // `av1/decoder/decodeframe.c`: `r->allow_update_cdf = allow_update_cdf`
+            // where `allow_update_cdf = (!large_scale) && !disable_cdf_update`. The
+            // single-tile KEY frame is never `large_scale`, so the reader adapts
+            // CDFs iff `!disable_cdf_update`. Gates BOTH the mode-info symbol reads
+            // (partition/intra/mv/... via `read_symbol`) AND the coefficient reads
+            // (`aom_dsp::txb::read_coeffs_txb_full`, whose `rsym` delegates to
+            // `read_symbol`), since `read_symbol` is the sole `update_cdf` site.
+            dec.allow_update_cdf = !cfg.disable_cdf_update;
+            let mut cdfs = match base_ctx {
+                Some(b) => b.kf.clone(),
+                None => KfFrameContext::default_for_qindex(cfg.base_qindex),
             };
-            fcx.reset_cdf_counters();
-            saved = Some(Box::new(fcx));
+            t.start_tile(tb.bounds);
+            t.decode_one_tile(&mut dec, &mut cdfs, pulse);
+            if tile_idx as i32 == context_update_tile_id {
+                // `*cm->fc = pbi->tile_data[context_update_tile_id].tctx`
+                // (decodeframe.c:5489). `txfm_partition` rides the KfFrameContext
+                // slot (the tile-local copy is the authoritative adapting one).
+                // C then zeroes every CDF counter on the SAVED copy
+                // (av1_reset_cdf_symbol_counters, :5492).
+                cdfs.txfm_partition = t.txfm_partition;
+                let mut fcx = FrameContexts {
+                    kf: cdfs,
+                    inter: t.inter_cdfs,
+                };
+                fcx.reset_cdf_counters();
+                saved = Some(Box::new(fcx));
+            }
         }
+        let mut out = t.into_decode();
+        out.saved_ctx = saved;
+        out
     }
-    let mut out = t.into_decode();
-    out.saved_ctx = saved;
-    out
-}
 
-/// Decode the tiles of an INTER frame (single reference, the walking-skeleton
-/// envelope — see [`TileKf::decode_block_inter`]). Mirrors
-/// [`decode_frame_tiles_kf`] but drives the inter mode-info + motion-
-/// compensation path via `t.inter`. `primary_ref = NONE`, so the shared
-/// [`KfFrameContext`] (partition/skip CDFs) loads defaults exactly like a KEY
-/// frame; the inter-specific CDFs are built inline per block from the default
-/// tables.
-pub fn decode_frame_tiles_inter(
-    tiles: &[TileBytesKf],
-    cfg: &KfTileConfig,
-    inter: &InterFrameCfg,
-    recon_init: u16,
-    base_ctx: Option<&FrameContexts>,
-    context_update_tile_id: i32,
-    stop: Option<&dyn enough::Stop>,
-) -> KfTileDecode {
-    with_stop_pulse(stop, |pulse| {
-        decode_frame_tiles_inter_pulse(
-            tiles,
-            cfg,
-            inter,
-            recon_init,
-            base_ctx,
-            context_update_tile_id,
-            pulse,
-        )
-    })
-}
-
-/// [`decode_frame_tiles_inter`] with a cooperative [`how_far::Pulse`] token.
-pub fn decode_frame_tiles_inter_pulse(
-    tiles: &[TileBytesKf],
-    cfg: &KfTileConfig,
-    inter: &InterFrameCfg,
-    recon_init: u16,
-    base_ctx: Option<&FrameContexts>,
-    context_update_tile_id: i32,
-    pulse: Option<&dyn how_far::Pulse>,
-) -> KfTileDecode {
-    use how_far::prelude::*;
-    assert!(!tiles.is_empty(), "at least one tile");
-    let mut t = TileKf::new(cfg, recon_init);
-    t.inter = Some(*inter);
-    if let Some(b) = base_ctx {
-        t.base_inter_cdfs = b.inter;
-        t.base_txfm_partition = b.kf.txfm_partition;
+    /// Decode the tiles of an INTER frame (single reference, the walking-skeleton
+    /// envelope — see [`TileKf::decode_block_inter`]). Mirrors
+    /// [`decode_frame_tiles_kf`] but drives the inter mode-info + motion-
+    /// compensation path via `t.inter`. `primary_ref = NONE`, so the shared
+    /// [`KfFrameContext`] (partition/skip CDFs) loads defaults exactly like a KEY
+    /// frame; the inter-specific CDFs are built inline per block from the default
+    /// tables.
+    pub fn decode_frame_tiles_inter(
+        tiles: &[TileBytesKf],
+        cfg: &KfTileConfig,
+        inter: &InterFrameCfg,
+        recon_init: u16,
+        base_ctx: Option<&FrameContexts>,
+        context_update_tile_id: i32,
+        stop: Option<&dyn enough::Stop>,
+    ) -> KfTileDecode {
+        with_stop_pulse(stop, |pulse| {
+            decode_frame_tiles_inter_pulse(
+                tiles,
+                cfg,
+                inter,
+                recon_init,
+                base_ctx,
+                context_update_tile_id,
+                pulse,
+            )
+        })
     }
-    let mut saved: Option<Box<FrameContexts>> = None;
-    for (tile_idx, tb) in tiles.iter().enumerate() {
-        if let Err(r) = pulse.check() {
-            t.cancelled = Some(r);
-            break;
+
+    /// [`decode_frame_tiles_inter`] with a cooperative [`how_far::Pulse`] token.
+    pub fn decode_frame_tiles_inter_pulse(
+        tiles: &[TileBytesKf],
+        cfg: &KfTileConfig,
+        inter: &InterFrameCfg,
+        recon_init: u16,
+        base_ctx: Option<&FrameContexts>,
+        context_update_tile_id: i32,
+        pulse: Option<&dyn how_far::Pulse>,
+    ) -> KfTileDecode {
+        use how_far::prelude::*;
+        assert!(!tiles.is_empty(), "at least one tile");
+        let mut t = TileKf::new(cfg, recon_init);
+        t.inter = Some(*inter);
+        if let Some(b) = base_ctx {
+            t.base_inter_cdfs = b.inter;
+            t.base_txfm_partition = b.kf.txfm_partition;
         }
-        let mut dec = OdEcDec::new(tb.bytes);
-        dec.allow_update_cdf = !cfg.disable_cdf_update;
-        let mut cdfs = match base_ctx {
-            Some(b) => b.kf.clone(),
-            None => KfFrameContext::default_for_qindex(cfg.base_qindex),
-        };
-        t.start_tile(tb.bounds);
-        t.decode_one_tile(&mut dec, &mut cdfs, pulse);
-        if tile_idx as i32 == context_update_tile_id {
-            cdfs.txfm_partition = t.txfm_partition;
-            let mut fcx = FrameContexts {
-                kf: cdfs,
-                inter: t.inter_cdfs,
+        let mut saved: Option<Box<FrameContexts>> = None;
+        for (tile_idx, tb) in tiles.iter().enumerate() {
+            if let Err(r) = pulse.check() {
+                t.cancelled = Some(r);
+                break;
+            }
+            let mut dec = OdEcDec::new(tb.bytes);
+            dec.allow_update_cdf = !cfg.disable_cdf_update;
+            let mut cdfs = match base_ctx {
+                Some(b) => b.kf.clone(),
+                None => KfFrameContext::default_for_qindex(cfg.base_qindex),
             };
-            fcx.reset_cdf_counters();
-            saved = Some(Box::new(fcx));
+            t.start_tile(tb.bounds);
+            t.decode_one_tile(&mut dec, &mut cdfs, pulse);
+            if tile_idx as i32 == context_update_tile_id {
+                cdfs.txfm_partition = t.txfm_partition;
+                let mut fcx = FrameContexts {
+                    kf: cdfs,
+                    inter: t.inter_cdfs,
+                };
+                fcx.reset_cdf_counters();
+                saved = Some(Box::new(fcx));
+            }
         }
+        let mut out = t.into_decode();
+        out.saved_ctx = saved;
+        out
     }
-    let mut out = t.into_decode();
-    out.saved_ctx = saved;
-    out
-}
+} // mod tile_drivers
 
 #[cfg(test)]
 mod geometry_agreement {

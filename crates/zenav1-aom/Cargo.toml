@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Pure-Rust AV1 codec tested against libaom v3.15.3. Re-exports the DSP kernels and the feature-gated decoder and encoder."
+description = "Pure-Rust AV1 codec tested against libaom v3.15.3. Re-exports the feature-gated decoder and encoder."
 readme = "README.md"
 keywords = ["av1", "libaom", "codec", "avif", "video"]
 categories = ["multimedia::encoding", "multimedia::video", "compression"]
@@ -29,11 +29,10 @@ exclude = [
 name = "zenav1_aom"
 
 [dependencies]
-# The consolidated kernels are always present; decode/encode are feature-gated
-# so size-sensitive consumers can pull a decode-only stack (encoder never built).
-zenav1-aom-dsp = { path = "../aom-dsp", version = "0.1.0", default-features = false }
-zenav1-aom-decode = { path = "../aom-decode", version = "0.1.0", optional = true, default-features = false }
-zenav1-aom-encode = { path = "../aom-encode", version = "0.1.0", optional = true, default-features = false }
+# Decode and encode are feature-gated so size-sensitive consumers can pull a
+# decode-only stack (encoder never built).
+zenav1-aom-decode = { path = "../aom-decode", version = "0.2.0", optional = true, default-features = false }
+zenav1-aom-encode = { path = "../aom-encode", version = "0.2.0", optional = true, default-features = false }
 
 [features]
 # AVX-512 tiers, forwarded all the way down so a consumer of the FACADE can
@@ -41,7 +40,6 @@ zenav1-aom-encode = { path = "../aom-encode", version = "0.1.0", optional = true
 # decides what executes.
 default = ["decode", "encode", "avx512"]
 avx512 = [
-    "zenav1-aom-dsp/avx512",
     "zenav1-aom-decode?/avx512",
     "zenav1-aom-encode?/avx512",
 ]
@@ -50,7 +48,7 @@ encode = ["dep:zenav1-aom-encode"]
 zenpixels = ["zenav1-aom-encode?/zenpixels", "zenav1-aom-decode?/zenpixels"]
 zencodec = ["encode", "zenpixels", "zenav1-aom-encode/zencodec"]
 whereat = ["zenav1-aom-decode?/whereat"]
-rayon = ["zenav1-aom-dsp/rayon", "zenav1-aom-encode?/rayon"]
+rayon = ["zenav1-aom-encode?/rayon"]
 # The decoder's `experimental-video` inter extensions (docs/
 # HANDOFF-EXPERIMENTAL-VIDEO.md) — implies `decode`; meaningless without it.
 experimental-video = ["decode", "zenav1-aom-decode/experimental-video"]

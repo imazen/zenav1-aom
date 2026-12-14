@@ -6,31 +6,29 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenav1-aom-encode.txt 337 lines (supported surface) | zenav1-aom-encode.features.txt 35 added (features: avx512,census,rayon,trace-env,zencodec,zenpixels) | zenav1-aom-encode.internal.txt 5178 lines (354 hidden + 8145 excluded-feature)
+# files: zenav1-aom-encode.txt 225 lines (supported surface) | zenav1-aom-encode.features.txt 35 added (features: avx512,census,rayon,trace-env,zencodec,zenpixels) | zenav1-aom-encode.internal.txt 5315 lines (354 hidden + 8427 excluded-feature)
 # arch-unique surface: (none — portable on every target)
 
 ## summary
 #
 #   pub modules                                 3
-#   pub types (struct/enum/trait/alias)        31
+#   pub types (struct/enum/trait/alias)        18
 #   pub consts/statics                         13
-#   free functions                             23
-#   inherent methods                           64
-#   struct fields                             144
-#   enum variants                              26
-#   re-exports                                  1
-#   trait roster entries (type × trait)       136
-#   auto-trait-complete types                  30
+#   free functions                              5
+#   inherent methods                           59
+#   struct fields                              85
+#   enum variants                              23
+#   trait roster entries (type × trait)        86
+#   auto-trait-complete types                  17
 #   auto-trait exceptions                       1
 #
 # per-module pub lines:
 #   (root)                            9
-#   aom_encode                      296
+#   aom_encode                      197
 
-## items (305 lines)
+## items (206 lines)
 
 pub mod aom_encode
-pub use aom_encode::reconstruct_txb
 pub mod aom_encode::key_frame
 #[non_exhaustive] pub enum aom_encode::key_frame::AllocMode
 pub aom_encode::key_frame::AllocMode::Fallible
@@ -143,7 +141,6 @@ pub aom_encode::key_frame::KeyFrameConfig::enable_cdef: bool
 pub aom_encode::key_frame::KeyFrameConfig::enable_intrabc: bool
 pub aom_encode::key_frame::KeyFrameConfig::enable_palette: bool
 pub aom_encode::key_frame::KeyFrameConfig::enable_restoration: bool
-pub aom_encode::key_frame::KeyFrameConfig::film_grain: core::option::Option<aom_dsp::entropy::header::FilmGrainParams>
 pub aom_encode::key_frame::KeyFrameConfig::height: usize
 pub aom_encode::key_frame::KeyFrameConfig::mode: aom_encode::key_frame::KeyFrameMode
 pub aom_encode::key_frame::KeyFrameConfig::monochrome: bool
@@ -164,7 +161,6 @@ pub fn aom_encode::key_frame::KeyFrameConfig::apply_tune(&mut self, aom_encode::
 pub fn aom_encode::key_frame::KeyFrameConfig::check_limits(&self, &aom_encode::key_frame::EncodeLimits) -> core::result::Result<(), aom_encode::key_frame::KeyFrameError>
 pub fn aom_encode::key_frame::KeyFrameConfig::chroma_dims(&self) -> (usize, usize)
 pub fn aom_encode::key_frame::KeyFrameConfig::coded_width(&self) -> usize
-pub fn aom_encode::key_frame::KeyFrameConfig::derive_tiles(&self) -> core::result::Result<aom_dsp::entropy::header::TileInfoHeader, aom_encode::key_frame::KeyFrameError>
 pub fn aom_encode::key_frame::KeyFrameConfig::estimate(&self) -> aom_encode::key_frame::EncodeEstimate
 pub fn aom_encode::key_frame::KeyFrameConfig::num_planes(&self) -> usize
 pub fn aom_encode::key_frame::KeyFrameConfig::padded_plane_geometry(&self) -> (usize, usize)
@@ -194,13 +190,10 @@ pub const aom_encode::key_frame::MAX_FRAME_DIM: usize
 pub const aom_encode::key_frame::OBU_SEQUENCE_HEADER: u32
 pub const aom_encode::key_frame::OBU_TEMPORAL_DELIMITER: u32
 pub const aom_encode::key_frame::SCM_TRIAL_HINT_MIN: f32
-pub fn aom_encode::key_frame::derive_sequence_header(&aom_encode::key_frame::KeyFrameConfig) -> aom_dsp::entropy::header::SequenceHeaderObu
-pub fn aom_encode::key_frame::derive_tile_info(i32, i32, u32, i32, i32) -> aom_dsp::entropy::header::TileInfoHeader
 pub fn aom_encode::key_frame::encode_key_frame(aom_encode::key_frame::KeyFramePlanes<'_>, &aom_encode::key_frame::KeyFrameConfig) -> core::result::Result<alloc::vec::Vec<u8>, aom_encode::key_frame::KeyFrameError>
 pub fn aom_encode::key_frame::encode_key_frame_at(aom_encode::key_frame::KeyFramePlanes<'_>, &aom_encode::key_frame::KeyFrameConfig) -> core::result::Result<alloc::vec::Vec<u8>, whereat::at::At<aom_encode::key_frame::KeyFrameError>>
 pub fn aom_encode::key_frame::encode_key_frame_with(aom_encode::key_frame::KeyFramePlanes<'_>, &aom_encode::key_frame::KeyFrameConfig, &aom_encode::key_frame::EncodeConfig<'_>) -> core::result::Result<alloc::vec::Vec<u8>, aom_encode::key_frame::KeyFrameError>
 pub fn aom_encode::key_frame::encode_key_frame_with_at(aom_encode::key_frame::KeyFramePlanes<'_>, &aom_encode::key_frame::KeyFrameConfig, &aom_encode::key_frame::EncodeConfig<'_>) -> core::result::Result<alloc::vec::Vec<u8>, whereat::at::At<aom_encode::key_frame::KeyFrameError>>
-pub fn aom_encode::key_frame::sequence_header_obu(&aom_dsp::entropy::header::SequenceHeaderObu) -> alloc::vec::Vec<u8>
 pub fn aom_encode::key_frame::temporal_delimiter_obu() -> alloc::vec::Vec<u8>
 pub mod aom_encode::video
 #[non_exhaustive] pub struct aom_encode::video::GoodVideoConfig
@@ -241,115 +234,9 @@ pub fn aom_encode::video::LowDelayGoodEncoder::set_global_motion(&mut self, bool
 pub fn aom_encode::video::LowDelayGoodEncoder::set_obmc(&mut self, bool) -> core::result::Result<(), whereat::at::At<aom_encode::key_frame::KeyFrameError>>
 pub fn aom_encode::video::LowDelayGoodEncoder::set_reference_frame_mvs(&mut self, bool) -> core::result::Result<(), whereat::at::At<aom_encode::key_frame::KeyFrameError>>
 pub fn aom_encode::video::LowDelayGoodEncoder::set_warped_motion(&mut self, bool) -> core::result::Result<(), whereat::at::At<aom_encode::key_frame::KeyFrameError>>
-pub enum aom_encode::QuantKind
-pub aom_encode::QuantKind::B
-pub aom_encode::QuantKind::Dc
-pub aom_encode::QuantKind::Fp
-pub struct aom_encode::BlockContext<'a>
-pub aom_encode::BlockContext::above: &'a [i8]
-pub aom_encode::BlockContext::left: &'a [i8]
-pub aom_encode::BlockContext::plane: usize
-pub aom_encode::BlockContext::plane_bsize: usize
-pub struct aom_encode::BlockContexts
-pub aom_encode::BlockContexts::above: alloc::vec::Vec<i8>
-pub aom_encode::BlockContexts::left: alloc::vec::Vec<i8>
-pub struct aom_encode::OptimizeInputs<'a>
-pub aom_encode::OptimizeInputs::cost: &'a aom_dsp::txb::cost::CoeffCostTables<'a>
-pub aom_encode::OptimizeInputs::rdmult: i64
-pub aom_encode::OptimizeInputs::sharpness: i32
-pub struct aom_encode::QmCtx
-pub aom_encode::QmCtx::plane: usize
-pub aom_encode::QmCtx::qm_level: usize
-pub aom_encode::QmCtx::use_qm_dist_metric: bool
-pub struct aom_encode::QuantParams<'a>
-pub aom_encode::QuantParams::adaptive: bool
-pub aom_encode::QuantParams::bd: u8
-pub aom_encode::QuantParams::dequant: &'a [i16; 2]
-pub aom_encode::QuantParams::iqm: core::option::Option<&'a [u8]>
-pub aom_encode::QuantParams::lossless: bool
-pub aom_encode::QuantParams::qm: core::option::Option<&'a [u8]>
-pub aom_encode::QuantParams::qm_ctx: core::option::Option<aom_encode::QmCtx>
-pub aom_encode::QuantParams::quant: &'a [i16; 2]
-pub aom_encode::QuantParams::quant_shift: &'a [i16; 2]
-pub aom_encode::QuantParams::round: &'a [i16; 2]
-pub aom_encode::QuantParams::zbin: &'a [i16; 2]
-pub fn aom_encode::QuantParams<'a>::from_plane_rows(&aom_dsp::quant::build_quantizer::PlaneQuantRows<'a>, aom_encode::QuantKind, u8, bool) -> Self
-pub fn aom_encode::QuantParams<'a>::with_adaptive(self, bool) -> Self
-pub fn aom_encode::QuantParams<'a>::with_qm(self, usize, usize) -> Self
-pub fn aom_encode::QuantParams<'a>::with_qm_dist_metric(self) -> Self
-pub struct aom_encode::TuneKnobs
-pub aom_encode::TuneKnobs::iq_tuning: bool
-pub aom_encode::TuneKnobs::use_qm_dist_metric: bool
-pub struct aom_encode::TxTypeContext
-pub aom_encode::TxTypeContext::fi_mode: usize
-pub aom_encode::TxTypeContext::is_inter: bool
-pub aom_encode::TxTypeContext::mode: usize
-pub aom_encode::TxTypeContext::reduced: bool
-pub aom_encode::TxTypeContext::signal_gate: bool
-pub aom_encode::TxTypeContext::use_filter_intra: bool
-pub struct aom_encode::XformQuantOptResult
-pub aom_encode::XformQuantOptResult::coeff: alloc::vec::Vec<i32>
-pub aom_encode::XformQuantOptResult::dc_sign_ctx: usize
-pub aom_encode::XformQuantOptResult::dqcoeff: alloc::vec::Vec<i32>
-pub aom_encode::XformQuantOptResult::eob: u16
-pub aom_encode::XformQuantOptResult::qcoeff: alloc::vec::Vec<i32>
-pub aom_encode::XformQuantOptResult::rate: i32
-pub aom_encode::XformQuantOptResult::txb_entropy_ctx: u8
-pub aom_encode::XformQuantOptResult::txb_skip_ctx: usize
-pub struct aom_encode::XformQuantOptSummary
-pub aom_encode::XformQuantOptSummary::dc_sign_ctx: usize
-pub aom_encode::XformQuantOptSummary::eob: u16
-pub aom_encode::XformQuantOptSummary::rate: i32
-pub aom_encode::XformQuantOptSummary::txb_entropy_ctx: u8
-pub aom_encode::XformQuantOptSummary::txb_skip_ctx: usize
-pub struct aom_encode::XformQuantResult
-pub aom_encode::XformQuantResult::coeff: alloc::vec::Vec<i32>
-pub aom_encode::XformQuantResult::dqcoeff: alloc::vec::Vec<i32>
-pub aom_encode::XformQuantResult::eob: u16
-pub aom_encode::XformQuantResult::qcoeff: alloc::vec::Vec<i32>
-pub aom_encode::XformQuantResult::txb_entropy_ctx: u8
-pub struct aom_encode::XformQuantScratch
-pub aom_encode::XformQuantScratch::coeff: alloc::vec::Vec<i32>
-pub aom_encode::XformQuantScratch::cost_ctx: alloc::vec::Vec<i8>
-pub aom_encode::XformQuantScratch::dqcoeff: alloc::vec::Vec<i32>
-pub aom_encode::XformQuantScratch::fwd: aom_dsp::transform::txfm2d::FwdTxfmScratch
-pub aom_encode::XformQuantScratch::inv: aom_dsp::transform::inv_txfm2d::InvTxfmScratch
-pub aom_encode::XformQuantScratch::levels: alloc::vec::Vec<u8>
-pub aom_encode::XformQuantScratch::qcoeff: alloc::vec::Vec<i32>
-pub struct aom_encode::XformQuantSummary
-pub aom_encode::XformQuantSummary::eob: u16
-pub aom_encode::XformQuantSummary::txb_entropy_ctx: u8
-pub fn aom_encode::dist_block_tx_domain(&[i32], &[i32], usize, u8) -> (i64, i64)
-pub fn aom_encode::dist_block_tx_domain_qm(&[i32], &[i32], usize, u8, core::option::Option<&[u8]>, &[i16], bool) -> (i64, i64)
-pub fn aom_encode::dist_qmatrix<'a>(&aom_encode::QuantParams<'a>, usize, usize) -> core::option::Option<&'a [u8]>
-pub fn aom_encode::encode_block_coeffs(&[i16], usize, usize, aom_encode::QuantKind, &aom_encode::QuantParams<'_>, &aom_encode::BlockContext<'_>, &aom_encode::OptimizeInputs<'_>, bool, &mut aom_dsp::entropy::enc::OdEcEnc, &mut [u16]) -> aom_encode::XformQuantOptResult
-pub fn aom_encode::encode_block_coeffs_full(&[i16], usize, usize, aom_encode::QuantKind, &aom_encode::QuantParams<'_>, &aom_encode::BlockContext<'_>, &aom_encode::OptimizeInputs<'_>, &aom_encode::TxTypeContext, bool, &mut aom_dsp::entropy::enc::OdEcEnc, &mut [u16], &mut [u16]) -> aom_encode::XformQuantOptResult
-pub fn aom_encode::encode_coding_block_plane(&[&[i16]], usize, usize, usize, aom_encode::QuantKind, &aom_encode::QuantParams<'_>, &aom_encode::OptimizeInputs<'_>, &aom_encode::TxTypeContext, usize, bool, &mut aom_dsp::entropy::enc::OdEcEnc, &mut [u16], &mut [u16]) -> aom_encode::BlockContexts
-pub fn aom_encode::pixel_distortion(&[i32], usize, usize, &[u16], &[u16], i32) -> i64
-pub fn aom_encode::read_coding_block_plane(&mut aom_dsp::entropy::dec::OdEcDec<'_>, &mut [u16], &mut [u16], usize, usize, usize, usize, bool, &aom_encode::TxTypeContext) -> (alloc::vec::Vec<alloc::vec::Vec<i32>>, aom_encode::BlockContexts)
-pub fn aom_encode::tx_scale(usize) -> i32
-pub fn aom_encode::txb_rd_cost(&[i32], &[i32], &[i32], usize, usize, usize, usize, usize, &aom_dsp::txb::cost::CoeffCostTables<'_>, i32, u8) -> i64
-pub fn aom_encode::xform_quant(&[i16], usize, usize, aom_encode::QuantKind, &aom_encode::QuantParams<'_>, bool) -> aom_encode::XformQuantResult
-pub fn aom_encode::xform_quant_into(&[i16], usize, usize, aom_encode::QuantKind, &aom_encode::QuantParams<'_>, bool, &mut aom_encode::XformQuantScratch) -> aom_encode::XformQuantSummary
-pub fn aom_encode::xform_quant_optimize(&[i16], usize, usize, aom_encode::QuantKind, &aom_encode::QuantParams<'_>, &aom_encode::BlockContext<'_>, &aom_encode::OptimizeInputs<'_>) -> aom_encode::XformQuantOptResult
-pub fn aom_encode::xform_quant_optimize_split(&[i16], usize, usize, aom_encode::QuantKind, &aom_encode::QuantParams<'_>, &aom_encode::QuantParams<'_>, &aom_encode::BlockContext<'_>, &aom_encode::OptimizeInputs<'_>) -> aom_encode::XformQuantOptResult
-pub fn aom_encode::xform_quant_optimize_split_into(&[i16], usize, usize, aom_encode::QuantKind, &aom_encode::QuantParams<'_>, &aom_encode::QuantParams<'_>, &aom_encode::BlockContext<'_>, &aom_encode::OptimizeInputs<'_>, &mut aom_encode::XformQuantScratch) -> aom_encode::XformQuantOptSummary
 
-## trait impls (30 types)
+## trait impls (17 types)
 
-aom_encode::BlockContext<'a>: Clone, Copy, Debug
-aom_encode::BlockContexts: Clone, Debug, Eq, PartialEq
-aom_encode::OptimizeInputs<'a>: Clone, Copy
-aom_encode::QmCtx: Clone, Copy, Debug
-aom_encode::QuantKind: Clone, Copy, Debug, Eq, PartialEq
-aom_encode::QuantParams<'a>: Clone, Copy, Debug
-aom_encode::TuneKnobs: Clone, Copy, Debug, Default, Eq, PartialEq
-aom_encode::TxTypeContext: Clone, Copy, Debug
-aom_encode::XformQuantOptResult: Clone, Debug, Eq, PartialEq
-aom_encode::XformQuantOptSummary: Clone, Copy, Debug, Eq, PartialEq
-aom_encode::XformQuantResult: Clone, Debug, Eq, PartialEq
-aom_encode::XformQuantScratch: Clone, Debug, Default
-aom_encode::XformQuantSummary: Clone, Copy, Debug, Eq, PartialEq
 aom_encode::key_frame::AllocMode: Clone, Copy, Debug, Default, Eq, PartialEq
 aom_encode::key_frame::CodingTools: Clone, Copy, Debug, Default, Eq, PartialEq
 aom_encode::key_frame::ColorDescription: Clone, Copy, Debug, Default, Eq, PartialEq
@@ -370,5 +257,5 @@ aom_encode::video::GoodVideoConfig: Clone, Copy, Debug
 
 ## auto traits
 
-30 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+17 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 aom_encode::key_frame::EncodeConfig<'a>: !RefUnwindSafe !UnwindSafe
