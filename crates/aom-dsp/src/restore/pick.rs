@@ -73,27 +73,41 @@ const WIENER_TAP_SCALE_FACTOR: i64 = 1 << 16;
 /// `NUM_WIENER_ITERS` (pickrst.c).
 const NUM_WIENER_ITERS: i32 = 5;
 
+pub(crate) mod sealed {
+    /// Crate-private SIMD load hooks for [`super::LrPixel`]. Kept sealed so
+    /// architecture-specific `archmage` tokens and `core::arch` vector types
+    /// never leak into `zenav1-aom-dsp`'s public API.
+    pub trait LrPixelSimd: Copy {
+        /// Widen 16 pixels to the `i16x16` lanes both carriers produce (u8
+        /// through `cvtepu8`, u16 as the direct load).
+        #[cfg(target_arch = "x86_64")]
+        const LD16: fn(archmage::X64V3Token, &[Self; 16]) -> archmage::intrinsics::x86_64::__m256i;
+        /// Widen 8 pixels to the `i32x8` lanes both carriers produce.
+        #[cfg(target_arch = "x86_64")]
+        const LD8: fn(archmage::X64V3Token, &[Self; 8]) -> archmage::intrinsics::x86_64::__m256i;
+        /// Widen 8 pixels to the `s16x8` lanes both carriers produce.
+        #[cfg(target_arch = "aarch64")]
+        const LD8_S16: fn(
+            archmage::NeonToken,
+            &[Self; 8],
+        ) -> archmage::intrinsics::aarch64::int16x8_t;
+    }
+}
+
 /// Pixel carrier for the lowbd restoration-statistics kernels — `u8` at
 /// bd8, `u16` for the highbd-shaped callers. The kernels' arithmetic is
 /// identical on either carrier (bd8 pixel values fit `i16`/`u8`), so the
 /// load-site conversions below are the only pixel-width surface; halving
 /// them halves the `dgd`/`src` read bandwidth the window gathers pay.
-pub trait LrPixel: Copy {
+///
+/// Sealed to `u8` and `u16`.
+#[allow(private_bounds)]
+pub trait LrPixel: sealed::LrPixelSimd + Copy {
     const ZERO: Self;
     fn to_i16(self) -> i16;
     fn to_i32(self) -> i32;
     fn to_u16(self) -> u16;
     fn to_u64(self) -> u64;
-    /// Widen 16 pixels to the `i16x16` lanes both carriers produce (u8
-    /// through `cvtepu8`, u16 as the direct load).
-    #[cfg(target_arch = "x86_64")]
-    const LD16: fn(archmage::X64V3Token, &[Self; 16]) -> archmage::intrinsics::x86_64::__m256i;
-    /// Widen 8 pixels to the `i32x8` lanes both carriers produce.
-    #[cfg(target_arch = "x86_64")]
-    const LD8: fn(archmage::X64V3Token, &[Self; 8]) -> archmage::intrinsics::x86_64::__m256i;
-    /// Widen 8 pixels to the `s16x8` lanes both carriers produce.
-    #[cfg(target_arch = "aarch64")]
-    const LD8_S16: fn(archmage::NeonToken, &[Self; 8]) -> archmage::intrinsics::aarch64::int16x8_t;
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -136,6 +150,18 @@ fn lr_ld8_s16_u16(
     vreinterpretq_s16_u16(vld1q_u16(c))
 }
 
+impl sealed::LrPixelSimd for u8 {
+    #[cfg(target_arch = "x86_64")]
+    const LD16: fn(archmage::X64V3Token, &[u8; 16]) -> archmage::intrinsics::x86_64::__m256i =
+        lr_ld16_u8;
+    #[cfg(target_arch = "x86_64")]
+    const LD8: fn(archmage::X64V3Token, &[u8; 8]) -> archmage::intrinsics::x86_64::__m256i =
+        lr_ld8_u8;
+    #[cfg(target_arch = "aarch64")]
+    const LD8_S16: fn(archmage::NeonToken, &[u8; 8]) -> archmage::intrinsics::aarch64::int16x8_t =
+        lr_ld8_s16_u8;
+}
+
 impl LrPixel for u8 {
     const ZERO: Self = 0;
     #[inline(always)]
@@ -154,15 +180,18 @@ impl LrPixel for u8 {
     fn to_u64(self) -> u64 {
         self as u64
     }
+}
+
+impl sealed::LrPixelSimd for u16 {
     #[cfg(target_arch = "x86_64")]
-    const LD16: fn(archmage::X64V3Token, &[u8; 16]) -> archmage::intrinsics::x86_64::__m256i =
-        lr_ld16_u8;
+    const LD16: fn(archmage::X64V3Token, &[u16; 16]) -> archmage::intrinsics::x86_64::__m256i =
+        lr_ld16_u16;
     #[cfg(target_arch = "x86_64")]
-    const LD8: fn(archmage::X64V3Token, &[u8; 8]) -> archmage::intrinsics::x86_64::__m256i =
-        lr_ld8_u8;
+    const LD8: fn(archmage::X64V3Token, &[u16; 8]) -> archmage::intrinsics::x86_64::__m256i =
+        lr_ld8_u16;
     #[cfg(target_arch = "aarch64")]
-    const LD8_S16: fn(archmage::NeonToken, &[u8; 8]) -> archmage::intrinsics::aarch64::int16x8_t =
-        lr_ld8_s16_u8;
+    const LD8_S16: fn(archmage::NeonToken, &[u16; 8]) -> archmage::intrinsics::aarch64::int16x8_t =
+        lr_ld8_s16_u16;
 }
 
 impl LrPixel for u16 {
@@ -183,15 +212,6 @@ impl LrPixel for u16 {
     fn to_u64(self) -> u64 {
         self as u64
     }
-    #[cfg(target_arch = "x86_64")]
-    const LD16: fn(archmage::X64V3Token, &[u16; 16]) -> archmage::intrinsics::x86_64::__m256i =
-        lr_ld16_u16;
-    #[cfg(target_arch = "x86_64")]
-    const LD8: fn(archmage::X64V3Token, &[u16; 8]) -> archmage::intrinsics::x86_64::__m256i =
-        lr_ld8_u16;
-    #[cfg(target_arch = "aarch64")]
-    const LD8_S16: fn(archmage::NeonToken, &[u16; 8]) -> archmage::intrinsics::aarch64::int16x8_t =
-        lr_ld8_s16_u16;
 }
 
 /// `find_average` (pickrst.h): the u8-truncating mean of the lowbd window.
@@ -3709,7 +3729,8 @@ fn restoration_search(
     rsc: &mut RscState,
     rusi: &mut [RestUnitSearchInfo],
     disable_lr_filter: &[bool; RESTORE_TYPES],
-) {
+    pulse: Option<&dyn how_far::Pulse>,
+) -> Result<(), enough::StopReason> {
     rsc.reset();
     restoration_search_rows(
         ctx,
@@ -3720,7 +3741,8 @@ fn restoration_search(
         None,
         &input.tile_sb_rows,
         disable_lr_filter,
-    );
+        pulse,
+    )
 }
 
 /// The tile-row body of `restoration_search` over `tile_rows` (a slice of
@@ -3738,7 +3760,10 @@ fn restoration_search_rows(
     mut mask: Option<&mut [bool]>,
     tile_rows: &[(i32, i32)],
     disable_lr_filter: &[bool; RESTORE_TYPES],
-) {
+    pulse: Option<&dyn how_far::Pulse>,
+) -> Result<(), enough::StopReason> {
+    use how_far::prelude::*;
+    pulse.check()?;
     let plane = ctx.plane;
     let ru_size = lr_geom.unit_size[plane];
     let ext_size = ru_size * 3 / 2;
@@ -3759,6 +3784,7 @@ fn restoration_search_rows(
             for sb_row in sb_row_start..sb_row_end {
                 let mi_row = sb_row << input.mib_size_log2;
                 for sb_col in sb_col_start..sb_col_end {
+                    pulse.check()?;
                     let mi_col = sb_col << input.mib_size_log2;
                     let Some((rcol0, rcol1, rrow0, rrow1)) = lr_corners_in_sb(
                         lr_geom, plane, input.ss_x, input.ss_y, mi_row, mi_col, mib_size, mib_size,
@@ -3817,9 +3843,11 @@ fn restoration_search_rows(
                         }
                     }
                 }
+                pulse.advance(1);
             }
         }
     }
+    Ok(())
 }
 
 /// `copy_unit_info` (pickrst.c).
@@ -3846,6 +3874,31 @@ fn copy_unit_info(frame_rtype: u8, rusi: &RestUnitSearchInfo) -> LrUnitInfo {
 /// unit sizes and planes. Returns the chosen unit size, per-plane frame
 /// restoration types and per-unit parameters.
 pub fn pick_filter_restoration(input: &LrSearchInput<'_>) -> LrSearchOutcome {
+    // A `None` token is never polled, so this cannot fail; the default
+    // outcome (RESTORE_NONE everywhere) is the same early-return value the
+    // fn produces for degenerate inputs.
+    pick_filter_restoration_pulse(input, None).unwrap_or_default()
+}
+
+/// [`pick_filter_restoration`] with a cooperative [`enough::Stop`] token
+/// polled once per superblock row — delegates to
+/// [`pick_filter_restoration_pulse`] via [`how_far::StopOnly`].
+pub fn pick_filter_restoration_stop(
+    input: &LrSearchInput<'_>,
+    stop: Option<&dyn enough::Stop>,
+) -> Result<LrSearchOutcome, enough::StopReason> {
+    crate::with_stop_pulse(stop, |pulse| pick_filter_restoration_pulse(input, pulse))
+}
+
+/// [`pick_filter_restoration`] with a cooperative [`how_far::Pulse`] polled
+/// once per superblock row — a cpu_used=0 wiener/sgr sweep over a megapixel
+/// frame can run for hundreds of ms between the encoder's phase-boundary polls.
+/// Returns `Err(StopReason)` with the search abandoned; the caller discards
+/// the frame on cancellation anyway.
+pub fn pick_filter_restoration_pulse(
+    input: &LrSearchInput<'_>,
+    pulse: Option<&dyn how_far::Pulse>,
+) -> Result<LrSearchOutcome, enough::StopReason> {
     let num_planes = input.planes.len();
     let sb_wide = 1i32 << (input.mib_size_log2 + 2); // block_size_wide[sb_size]
 
@@ -3871,14 +3924,14 @@ pub fn pick_filter_restoration(input: &LrSearchInput<'_>) -> LrSearchOutcome {
         2
     };
     if plane_start > plane_end {
-        return outcome;
+        return Ok(outcome);
     }
 
     let disable_lr_filter = derive_flags_for_lr_processing(&input.sf);
     // Wiener+SGR both disabled: nothing to search (the C search loop would
     // skip every fn and pick NONE everywhere).
     if disable_lr_filter[RESTORE_NONE as usize] {
-        return outcome;
+        return Ok(outcome);
     }
 
     // Stage the searched planes (av1_extend_frame + boundary saves happen
@@ -3951,10 +4004,12 @@ pub fn pick_filter_restoration(input: &LrSearchInput<'_>) -> LrSearchOutcome {
                         Some(&mut mask_w),
                         &tile_rows,
                         &disable_lr_filter,
-                    );
-                    (rsc_w, rusi_w, mask_w)
+                        pulse,
+                    )?;
+                    Ok((rsc_w, rusi_w, mask_w))
                 });
-                for (rsc_w, rusi_w, mask_w) in outs {
+                for out in outs {
+                    let (rsc_w, rusi_w, mask_w) = out?;
                     for r in 0..RESTORE_TYPES {
                         rsc.total_sse[r] += rsc_w.total_sse[r];
                         rsc.total_bits[r] += rsc_w.total_bits[r];
@@ -3973,7 +4028,8 @@ pub fn pick_filter_restoration(input: &LrSearchInput<'_>) -> LrSearchOutcome {
                     &mut rsc,
                     &mut rusi,
                     &disable_lr_filter,
-                );
+                    pulse,
+                )?;
             }
 
             let num_rtypes = if plane_num_units > 1 {
@@ -4044,5 +4100,5 @@ pub fn pick_filter_restoration(input: &LrSearchInput<'_>) -> LrSearchOutcome {
     }
 
     outcome.unit_size = best_luma_unit_size;
-    outcome
+    Ok(outcome)
 }

@@ -90,6 +90,7 @@ use aom_dsp::txb::{CoeffCostTables, get_txb_ctx, txb_high, txb_wide};
 
 /// `TRELLIS_OPT_TYPE` (encodemb.h:43-48). C-valued discriminants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
 pub enum TrellisOptType {
     /// `NO_TRELLIS_OPT` — no trellis optimization.
     NoTrellisOpt = 0,

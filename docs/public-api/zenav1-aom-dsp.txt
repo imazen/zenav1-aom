@@ -6,8 +6,8 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenav1-aom-dsp.txt 1874 lines (supported surface) | zenav1-aom-dsp.features.txt 0 added (features: avx512,census,rayon,trace-env) | zenav1-aom-dsp.internal.txt 133 lines (78 hidden + 89 excluded-feature)
-# arch-unique surface: aarch64 5 | x86_64 8
+# files: zenav1-aom-dsp.txt 1884 lines (supported surface) | zenav1-aom-dsp.features.txt 0 added (features: avx512,census,rayon,trace-env) | zenav1-aom-dsp.internal.txt 133 lines (78 hidden + 89 excluded-feature)
+# arch-unique surface: x86_64 2
 
 ## summary
 #
@@ -15,7 +15,7 @@
 #   pub types (struct/enum/trait/alias)       101
 #   pub consts/statics                        212
 #   pub macros                                  4
-#   free functions                            550
+#   free functions                            560
 #   inherent methods                          107
 #   struct fields                             730
 #   enum variants                              39
@@ -25,9 +25,9 @@
 #
 # per-module pub lines:
 #   (root)                            8
-#   aom_dsp                        1792
+#   aom_dsp                        1802
 
-## items (1791 lines)
+## items (1801 lines)
 
 pub mod aom_dsp
 pub mod aom_dsp::blocksize
@@ -70,6 +70,7 @@ pub trait aom_dsp::cdef::frame::CdefPixel: core::marker::Copy
 pub fn aom_dsp::cdef::frame::CdefPixel::filter_block(&mut [Self], usize, usize, &[u16], usize, i32, i32, i32, i32, i32, i32, usize, usize, bool, bool)
 pub fn aom_dsp::cdef::frame::CdefPixel::widen_row(&mut [u16], &[Self])
 pub fn aom_dsp::cdef::frame::cdef_frame(&mut [u16], usize, &mut [u16], &mut [u16], usize, &aom_dsp::cdef::frame::CdefFrameParams<'_>)
+pub fn aom_dsp::cdef::frame::cdef_frame_pulse(&mut [u16], usize, &mut [u16], &mut [u16], usize, &aom_dsp::cdef::frame::CdefFrameParams<'_>, core::option::Option<&dyn how_far::pulse::Pulse>) -> core::result::Result<(), enough::reason::StopReason>
 pub fn aom_dsp::cdef::frame::cdef_frame_stop(&mut [u16], usize, &mut [u16], &mut [u16], usize, &aom_dsp::cdef::frame::CdefFrameParams<'_>, core::option::Option<&dyn enough::Stop>) -> core::result::Result<(), enough::reason::StopReason>
 pub fn aom_dsp::cdef::frame::cdef_frame_u8(&mut [u8], usize, &mut [u8], &mut [u8], usize, &aom_dsp::cdef::frame::CdefFrameParams<'_>)
 pub const aom_dsp::cdef::CDEF_BSTRIDE: usize
@@ -1457,9 +1458,15 @@ pub const aom_dsp::loopfilter::frame::MODE_LF_LUT: [u8; 25]
 pub fn aom_dsp::loopfilter::frame::lf_frame_init(&aom_dsp::loopfilter::frame::LfParams, usize, usize) -> aom_dsp::loopfilter::frame::LfInfo
 pub fn aom_dsp::loopfilter::frame::loop_filter_frame(&mut aom_dsp::loopfilter::frame::LfFrameBuf<'_>, &aom_dsp::loopfilter::frame::LfMiGrid<'_>, &aom_dsp::loopfilter::frame::LfParams, usize, usize)
 pub fn aom_dsp::loopfilter::frame::loop_filter_frame_opt(&mut aom_dsp::loopfilter::frame::LfFrameBuf<'_>, &aom_dsp::loopfilter::frame::LfMiGrid<'_>, &aom_dsp::loopfilter::frame::LfParams, usize, usize)
+pub fn aom_dsp::loopfilter::frame::loop_filter_frame_opt_pulse(&mut aom_dsp::loopfilter::frame::LfFrameBuf<'_>, &aom_dsp::loopfilter::frame::LfMiGrid<'_>, &aom_dsp::loopfilter::frame::LfParams, usize, usize, core::option::Option<&dyn how_far::pulse::Pulse>) -> core::result::Result<(), enough::reason::StopReason>
+pub fn aom_dsp::loopfilter::frame::loop_filter_frame_opt_stop(&mut aom_dsp::loopfilter::frame::LfFrameBuf<'_>, &aom_dsp::loopfilter::frame::LfMiGrid<'_>, &aom_dsp::loopfilter::frame::LfParams, usize, usize, core::option::Option<&dyn enough::Stop>) -> core::result::Result<(), enough::reason::StopReason>
+pub fn aom_dsp::loopfilter::frame::loop_filter_frame_pulse(&mut aom_dsp::loopfilter::frame::LfFrameBuf<'_>, &aom_dsp::loopfilter::frame::LfMiGrid<'_>, &aom_dsp::loopfilter::frame::LfParams, usize, usize, core::option::Option<&dyn how_far::pulse::Pulse>) -> core::result::Result<(), enough::reason::StopReason>
 pub fn aom_dsp::loopfilter::frame::loop_filter_frame_stop(&mut aom_dsp::loopfilter::frame::LfFrameBuf<'_>, &aom_dsp::loopfilter::frame::LfMiGrid<'_>, &aom_dsp::loopfilter::frame::LfParams, usize, usize, core::option::Option<&dyn enough::Stop>) -> core::result::Result<(), enough::reason::StopReason>
 pub fn aom_dsp::loopfilter::frame::loop_filter_frame_u8(&mut aom_dsp::loopfilter::frame::LfFrameBufU8<'_>, &aom_dsp::loopfilter::frame::LfMiGrid<'_>, &aom_dsp::loopfilter::frame::LfParams, usize, usize)
 pub fn aom_dsp::loopfilter::frame::loop_filter_frame_u8_opt(&mut aom_dsp::loopfilter::frame::LfFrameBufU8<'_>, &aom_dsp::loopfilter::frame::LfMiGrid<'_>, &aom_dsp::loopfilter::frame::LfParams, usize, usize)
+pub fn aom_dsp::loopfilter::frame::loop_filter_frame_u8_opt_pulse(&mut aom_dsp::loopfilter::frame::LfFrameBufU8<'_>, &aom_dsp::loopfilter::frame::LfMiGrid<'_>, &aom_dsp::loopfilter::frame::LfParams, usize, usize, core::option::Option<&dyn how_far::pulse::Pulse>) -> core::result::Result<(), enough::reason::StopReason>
+pub fn aom_dsp::loopfilter::frame::loop_filter_frame_u8_opt_stop(&mut aom_dsp::loopfilter::frame::LfFrameBufU8<'_>, &aom_dsp::loopfilter::frame::LfMiGrid<'_>, &aom_dsp::loopfilter::frame::LfParams, usize, usize, core::option::Option<&dyn enough::Stop>) -> core::result::Result<(), enough::reason::StopReason>
+pub fn aom_dsp::loopfilter::frame::loop_filter_frame_u8_pulse(&mut aom_dsp::loopfilter::frame::LfFrameBufU8<'_>, &aom_dsp::loopfilter::frame::LfMiGrid<'_>, &aom_dsp::loopfilter::frame::LfParams, usize, usize, core::option::Option<&dyn how_far::pulse::Pulse>) -> core::result::Result<(), enough::reason::StopReason>
 pub fn aom_dsp::loopfilter::frame::loop_filter_frame_u8_stop(&mut aom_dsp::loopfilter::frame::LfFrameBufU8<'_>, &aom_dsp::loopfilter::frame::LfMiGrid<'_>, &aom_dsp::loopfilter::frame::LfParams, usize, usize, core::option::Option<&dyn enough::Stop>) -> core::result::Result<(), enough::reason::StopReason>
 pub mod aom_dsp::loopfilter::highbd
 pub fn aom_dsp::loopfilter::highbd::horizontal(u32, &mut [u16], usize, usize, u8, u8, u8, i32)
@@ -1584,6 +1591,7 @@ pub aom_dsp::restore::frame::LrPlaneInput::deblocked: &'a [u16]
 pub aom_dsp::restore::frame::LrPlaneInput::stride: usize
 pub aom_dsp::restore::frame::LrPlaneInput::units: &'a [aom_dsp::entropy::lr::LrUnitInfo]
 pub fn aom_dsp::restore::frame::loop_restoration_filter_frame(&mut [aom_dsp::restore::frame::LrPlaneInput<'_>], &aom_dsp::entropy::lr::LrFrameConfig, usize, usize, i32, bool)
+pub fn aom_dsp::restore::frame::loop_restoration_filter_frame_pulse(&mut [aom_dsp::restore::frame::LrPlaneInput<'_>], &aom_dsp::entropy::lr::LrFrameConfig, usize, usize, i32, bool, core::option::Option<&dyn how_far::pulse::Pulse>) -> core::result::Result<(), enough::reason::StopReason>
 pub fn aom_dsp::restore::frame::loop_restoration_filter_frame_stop(&mut [aom_dsp::restore::frame::LrPlaneInput<'_>], &aom_dsp::entropy::lr::LrFrameConfig, usize, usize, i32, bool, core::option::Option<&dyn enough::Stop>) -> core::result::Result<(), enough::reason::StopReason>
 pub mod aom_dsp::restore::pick
 pub struct aom_dsp::restore::pick::LrPlanePixels<'a>
@@ -1634,7 +1642,7 @@ pub const aom_dsp::restore::pick::WIENER_FILT_STEP: i64
 pub const aom_dsp::restore::pick::WIENER_STATS_DOWNSAMPLE_FACTOR: i32
 pub const aom_dsp::restore::pick::WIENER_WIN2: usize
 pub const aom_dsp::restore::pick::WIENER_WIN_REDUCED: usize
-pub trait aom_dsp::restore::pick::LrPixel: core::marker::Copy
+pub trait aom_dsp::restore::pick::LrPixel: aom_dsp::restore::pick::sealed::LrPixelSimd + core::marker::Copy
 pub const aom_dsp::restore::pick::LrPixel::ZERO: Self
 pub fn aom_dsp::restore::pick::LrPixel::to_i16(self) -> i16
 pub fn aom_dsp::restore::pick::LrPixel::to_i32(self) -> i32
@@ -1648,6 +1656,8 @@ pub fn aom_dsp::restore::pick::encode_xq([i32; 2], usize) -> [i32; 2]
 pub fn aom_dsp::restore::pick::finalize_sym_filter(usize, &[i32; 7], &mut [i16; 8])
 pub fn aom_dsp::restore::pick::get_proj_subspace<P: aom_dsp::restore::pick::LrPixel>(&[P], usize, usize, usize, usize, &[P], usize, usize, &[i32], usize, &[i32], usize, usize) -> [i32; 2]
 pub fn aom_dsp::restore::pick::pick_filter_restoration(&aom_dsp::restore::pick::LrSearchInput<'_>) -> aom_dsp::restore::pick::LrSearchOutcome
+pub fn aom_dsp::restore::pick::pick_filter_restoration_pulse(&aom_dsp::restore::pick::LrSearchInput<'_>, core::option::Option<&dyn how_far::pulse::Pulse>) -> core::result::Result<aom_dsp::restore::pick::LrSearchOutcome, enough::reason::StopReason>
+pub fn aom_dsp::restore::pick::pick_filter_restoration_stop(&aom_dsp::restore::pick::LrSearchInput<'_>, core::option::Option<&dyn enough::Stop>) -> core::result::Result<aom_dsp::restore::pick::LrSearchOutcome, enough::reason::StopReason>
 pub fn aom_dsp::restore::pick::pixel_proj_error<P: aom_dsp::restore::pick::LrPixel>(&[P], usize, usize, usize, usize, &[P], usize, usize, &[i32], usize, &[i32], usize, [i32; 2], usize, bool) -> i64
 pub fn aom_dsp::restore::pick::wiener_decompose_sep_sym(usize, &[i64], &[i64], &mut [i32; 7], &mut [i32; 7])
 pub mod aom_dsp::restore::sgr
@@ -1909,35 +1919,12 @@ aom_dsp::loopfilter::frame::LfFrameBuf<'a>: !UnwindSafe
 aom_dsp::loopfilter::frame::LfFrameBufU8<'a>: !UnwindSafe
 aom_dsp::restore::frame::LrPlaneInput<'a>: !UnwindSafe
 aom_dsp::trace::TraceConfig: !RefUnwindSafe !UnwindSafe
-## arch shapes (11 shapes: 2 on every recorded arch, 9 arch-unique)
+## arch shapes (2 shapes: 2 on every recorded arch, 0 arch-unique)
 
-[x86_64] pub const aom_dsp::restore::pick::LrPixel::LD16: fn(archmage::tokens::generated::<arch>::<ArchToken>, &[Self; 16]) -> core::core_arch::<arch>::__m256i
-[x86_64] pub const aom_dsp::restore::pick::LrPixel::LD8: fn(archmage::tokens::generated::<arch>::<ArchToken>, &[Self; 8]) -> core::core_arch::<arch>::__m256i
-[aarch64] pub const aom_dsp::restore::pick::LrPixel::LD8_S16: fn(archmage::tokens::generated::<arch>::<ArchToken>, &[Self; 8]) -> core::core_arch::arm_shared::<tier>::int16x8_t
-[x86_64] pub const u16::LD16: fn(archmage::tokens::generated::<arch>::<ArchToken>, &[u16; 16]) -> core::core_arch::<arch>::__m256i
-[x86_64] pub const u16::LD8: fn(archmage::tokens::generated::<arch>::<ArchToken>, &[u16; 8]) -> core::core_arch::<arch>::__m256i
-[aarch64] pub const u16::LD8_S16: fn(archmage::tokens::generated::<arch>::<ArchToken>, &[u16; 8]) -> core::core_arch::arm_shared::<tier>::int16x8_t
-[x86_64] pub const u8::LD16: fn(archmage::tokens::generated::<arch>::<ArchToken>, &[u8; 16]) -> core::core_arch::<arch>::__m256i
-[x86_64] pub const u8::LD8: fn(archmage::tokens::generated::<arch>::<ArchToken>, &[u8; 8]) -> core::core_arch::<arch>::__m256i
-[aarch64] pub const u8::LD8_S16: fn(archmage::tokens::generated::<arch>::<ArchToken>, &[u8; 8]) -> core::core_arch::arm_shared::<tier>::int16x8_t
-[all] pub fn aom_dsp::dist::<tier>(&[u8], usize, &[u8], usize, usize, usize) -> i64
-[all] pub fn aom_dsp::dist::highbd_<tier>(&[u16], usize, &[u16], usize, usize, usize) -> i64
+[x86_64] pub fn aom_dsp::dist::<tier>(&[u8], usize, &[u8], usize, usize, usize) -> i64
+[x86_64] pub fn aom_dsp::dist::highbd_<tier>(&[u16], usize, &[u16], usize, usize, usize) -> i64
 
-## arch surface: aarch64 (5 lines)
+## arch surface: x86_64 (2 lines)
 
-pub const aom_dsp::restore::pick::LrPixel::LD8_S16: fn(archmage::tokens::generated::arm::NeonToken, &[Self; 8]) -> core::core_arch::arm_shared::neon::int16x8_t
-pub const u16::LD8_S16: fn(archmage::tokens::generated::arm::NeonToken, &[u16; 8]) -> core::core_arch::arm_shared::neon::int16x8_t
-pub const u8::LD8_S16: fn(archmage::tokens::generated::arm::NeonToken, &[u8; 8]) -> core::core_arch::arm_shared::neon::int16x8_t
-pub fn aom_dsp::dist::highbd_sse(&[u16], usize, &[u16], usize, usize, usize) -> i64
-pub fn aom_dsp::dist::sse(&[u8], usize, &[u8], usize, usize, usize) -> i64
-
-## arch surface: x86_64 (8 lines)
-
-pub const aom_dsp::restore::pick::LrPixel::LD16: fn(archmage::tokens::generated::x86::X64V3Token, &[Self; 16]) -> core::core_arch::x86::__m256i
-pub const aom_dsp::restore::pick::LrPixel::LD8: fn(archmage::tokens::generated::x86::X64V3Token, &[Self; 8]) -> core::core_arch::x86::__m256i
-pub const u16::LD16: fn(archmage::tokens::generated::x86::X64V3Token, &[u16; 16]) -> core::core_arch::x86::__m256i
-pub const u16::LD8: fn(archmage::tokens::generated::x86::X64V3Token, &[u16; 8]) -> core::core_arch::x86::__m256i
-pub const u8::LD16: fn(archmage::tokens::generated::x86::X64V3Token, &[u8; 16]) -> core::core_arch::x86::__m256i
-pub const u8::LD8: fn(archmage::tokens::generated::x86::X64V3Token, &[u8; 8]) -> core::core_arch::x86::__m256i
 pub fn aom_dsp::dist::highbd_sse(&[u16], usize, &[u16], usize, usize, usize) -> i64
 pub fn aom_dsp::dist::sse(&[u8], usize, &[u8], usize, usize, usize) -> i64

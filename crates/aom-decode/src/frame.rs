@@ -90,7 +90,8 @@
 use crate::superres;
 use crate::{
     DecodeConfig, DecodeError, FrameContexts, KfTileConfig, KfTileDecode, MI_SIZE_HIGH,
-    MI_SIZE_WIDE, MvRefCell, ReconPlane, TileBoundsKf, TileBytesKf, decode_frame_tiles_kf_ctx,
+    MI_SIZE_WIDE, MvRefCell, ReconPlane, TileBoundsKf, TileBytesKf,
+    decode_frame_tiles_kf_ctx_pulse,
 };
 use aom_dsp::entropy::header::{
     CdefHeader, FilmGrainParams, FrameHeaderObu, FrameHeaderPrefix, FrameSizeHeader,
@@ -110,6 +111,7 @@ const _: () = assert!(aom_dsp::txb::CDF_ARENA_LEN == 4045);
 
 /// A decoded KEY frame: cropped planes + the header facts harnesses assert on.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct FrameDecode {
     /// Cropped luma, tight `width`-strided rows, u16 at every bit depth.
     pub y: Vec<u16>,
@@ -965,9 +967,36 @@ pub fn decode_frame_obus_with(
     data: &[u8],
     config: &DecodeConfig,
 ) -> Result<FrameDecode, DecodeError> {
-    let (mut t, cfg, header) = decode_frame_obus_prefilter_with(data, config)?;
-    run_post_filters(&mut t, &cfg, &header, config.stop)?;
-    Ok(finish_and_grain(t, &cfg, &header, config.stop)?)
+    use how_far::{PhaseSpec, Stages, Total, prelude::*};
+    config.with_resolved_pulse(|pulse| {
+        if let Some(p) = pulse {
+            let (mut stages, [tiles_k, post_k, out_k]) = Stages::define(
+                p,
+                [
+                    PhaseSpec::new("tile_decode", 65, Total::Unknown).units("sb_rows"),
+                    PhaseSpec::new("post_filters", 25, Total::Unknown).units("rows"),
+                    PhaseSpec::new("output", 10, Total::Unknown).units("rows"),
+                ],
+            );
+            let tiles_s = stages.begin(tiles_k);
+            let (mut t, cfg, header) =
+                decode_frame_obus_prefilter_pulse(data, config, Some(&tiles_s))
+                    .finish_phase(tiles_s)?;
+            let post_s = stages.begin(post_k);
+            run_post_filters(&mut t, &cfg, &header, Some(&post_s))
+                .map_err(DecodeError::from)
+                .finish_phase(post_s)?;
+            let out_s = stages.begin(out_k);
+            let fd = finish_and_grain(t, &cfg, &header, Some(&out_s))
+                .map_err(DecodeError::from)
+                .finish_phase(out_s)?;
+            stages.complete(Ok(fd))
+        } else {
+            let (mut t, cfg, header) = decode_frame_obus_prefilter_pulse(data, config, None)?;
+            run_post_filters(&mut t, &cfg, &header, None)?;
+            Ok(finish_and_grain(t, &cfg, &header, None)?)
+        }
+    })
 }
 
 /// [`decode_frame_obus_with`], returning a source-located error
@@ -1006,15 +1035,12 @@ fn finish_and_grain(
     t: KfTileDecode,
     cfg: &KfTileConfig,
     header: &FrameHeaderObu,
-    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<FrameDecode, enough::StopReason> {
-    if let Some(s) = stop {
-        s.check()?;
-    }
-    let mut fd = finish_frame(t, cfg, header, stop)?;
-    if let Some(s) = stop {
-        s.check()?;
-    }
+    use how_far::prelude::*;
+    pulse.check()?;
+    let mut fd = finish_frame(t, cfg, header, pulse)?;
+    pulse.check()?;
     // Film grain is applied at the decoder as the final post-reconstruction
     // output stage (av1_add_film_grain), on the cropped display planes, exactly
     // as `aom_codec_get_frame` does. Byte-identical to C (film_grain_diff.rs).
@@ -1022,7 +1048,7 @@ fn finish_and_grain(
         // AOM_CICP_MC_IDENTITY (0) selects the luma legal range for chroma
         // under clip_to_restricted_range.
         let mc_identity = cfg.matrix_coefficients == 0;
-        let (gy, gu, gv) = crate::film_grain::add_film_grain_stop(
+        let (gy, gu, gv) = crate::film_grain::add_film_grain_pulse(
             &header.film_grain,
             fd.bit_depth,
             fd.monochrome,
@@ -1034,7 +1060,7 @@ fn finish_and_grain(
             &fd.y,
             &fd.u,
             &fd.v,
-            stop,
+            pulse,
         )?;
         fd.y = gy;
         fd.u = gu;
@@ -1400,19 +1426,14 @@ fn decode_frame_and_install(
     } else {
         None
     };
-    let (mut t, cfg, hdr) = if is_inter {
-        decode_inter_tile_payload(
-            sh,
-            header,
-            tile_data,
-            &bound,
-            base_ctx.as_ref(),
-            config.stop,
-        )?
-    } else {
-        decode_tile_payload(sh, header, tile_data, config.stop)?
-    };
-    run_post_filters(&mut t, &cfg, &hdr, config.stop)?;
+    let (mut t, cfg, hdr) = config.with_resolved_pulse(|pulse| {
+        if is_inter {
+            decode_inter_tile_payload(sh, header, tile_data, &bound, base_ctx.as_ref(), pulse)
+        } else {
+            decode_tile_payload(sh, header, tile_data, pulse)
+        }
+    })?;
+    config.with_resolved_pulse(|pulse| run_post_filters(&mut t, &cfg, &hdr, pulse))?;
 
     let refresh = hdr.prefix.refresh_frame_flags;
     // End-of-frame saved entropy context (`REFRESH_FRAME_CONTEXT_BACKWARD`):
@@ -1455,7 +1476,7 @@ fn decode_frame_and_install(
     } else {
         (None, Vec::new())
     };
-    let output = finish_and_grain(t, &cfg, &hdr, config.stop)?;
+    let output = config.with_resolved_pulse(|pulse| finish_and_grain(t, &cfg, &hdr, pulse))?;
     if refresh != 0 {
         // `cur_frame->ref_order_hints`: the order hints of THIS frame's own
         // refs, for later frames' temporal motion-field projection.
@@ -1499,7 +1520,7 @@ fn decode_inter_tile_payload(
     tile_data: &[u8],
     bound: &[Option<Rc<RefSlot>>; 7],
     base_ctx: Option<&FrameContexts>,
-    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<(KfTileDecode, KfTileConfig, FrameHeaderObu), DecodeError> {
     let cfg = build_tile_cfg(seq, p);
     let cur_oh = p.prefix.order_hint;
@@ -1624,17 +1645,16 @@ fn decode_inter_tile_payload(
     let tiles = split_tiles(tile_data, &p.tile_info, p.tile_size_bytes)?;
     // The INTER twin of the pre-allocation poll in [`decode_tile_payload`] —
     // `decode_frame_tiles_inter` opens with the same `TileKf::new`.
-    if let Some(s) = stop {
-        s.check()?;
-    }
-    let t = crate::decode_frame_tiles_inter(
+    use how_far::prelude::*;
+    pulse.check()?;
+    let t = crate::decode_frame_tiles_inter_pulse(
         &tiles,
         &cfg,
         &inter,
         0,
         base_ctx,
         p.context_update_tile_id,
-        stop,
+        pulse,
     );
     if let Some(name) = t.unsupported {
         return Err(DecodeError::UnsupportedFeature(name));
@@ -1667,15 +1687,15 @@ pub fn apply_restoration(
 
 /// [`apply_restoration`] with the caller's cooperative stop token, polled per
 /// plane and per restoration-unit row inside the frame walk
-/// (`loop_restoration_filter_frame_stop`).
+/// (`loop_restoration_filter_frame_pulse`).
 fn apply_restoration_stop(
     t: &mut KfTileDecode,
     cfg: &KfTileConfig,
     pre_cdef: Option<&(Vec<u16>, Vec<u16>, Vec<u16>)>,
     optimized_lr: bool,
-    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<(), enough::StopReason> {
-    use aom_dsp::restore::frame::{LrPlaneInput, loop_restoration_filter_frame_stop};
+    use aom_dsp::restore::frame::{LrPlaneInput, loop_restoration_filter_frame_pulse};
     let empty: (Vec<u16>, Vec<u16>, Vec<u16>) = (Vec::new(), Vec::new(), Vec::new());
     let (dy, du, dv) = pre_cdef.unwrap_or(&empty);
     // Phase A: run the (unchanged) highbd LR stage on widened working planes;
@@ -1704,14 +1724,14 @@ fn apply_restoration_stop(
             units: &t.lr_units[2],
         });
     }
-    let r = loop_restoration_filter_frame_stop(
+    let r = loop_restoration_filter_frame_pulse(
         &mut planes,
         &cfg.lr,
         cfg.subsampling_x,
         cfg.subsampling_y,
         cfg.bd,
         optimized_lr,
-        stop,
+        pulse,
     );
     // `planes` borrows the working planes; drop it before putting them back.
     drop(planes);
@@ -1882,13 +1902,12 @@ pub(crate) fn run_post_filters(
     t: &mut KfTileDecode,
     cfg: &KfTileConfig,
     header: &FrameHeaderObu,
-    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<(), enough::StopReason> {
-    if let Some(s) = stop {
-        s.check()?;
-    }
+    use how_far::prelude::*;
+    pulse.check()?;
     if header.loopfilter.filter_level != [0, 0] {
-        apply_deblock_stop(t, cfg, header, stop)?;
+        apply_deblock_stop(t, cfg, header, pulse)?;
     }
     // The C decoder's do_cdef gate (decodeframe.c:5417): !skip_loop_filter
     // (a decoder option, always off here) && !coded_lossless (rejected
@@ -1905,13 +1924,11 @@ pub(crate) fn run_post_filters(
     // rows are the context). Superres ALWAYS takes the non-optimized arm (even
     // with CDEF off) because the boundary rows must be upscaled.
     let optimized_lr = !do_cdef && !do_superres;
-    if let Some(s) = stop {
-        s.check()?;
-    }
+    pulse.check()?;
     let mut pre_cdef = (do_lr && !optimized_lr)
         .then(|| (t.recon.to_u16(), t.recon_u.to_u16(), t.recon_v.to_u16()));
     if do_cdef {
-        apply_cdef_stop(t, cfg, header, stop)?;
+        apply_cdef_stop(t, cfg, header, pulse)?;
     }
     // Superres upscale (decodeframe.c:5451 `superres_post_decode`): AFTER CDEF,
     // BEFORE loop restoration. Horizontal-only; widens the coded (downscaled)
@@ -1920,9 +1937,7 @@ pub(crate) fn run_post_filters(
     // `save_deblock_boundary_lines`, which runs `av1_upscale_normative_rows` on
     // those boundary rows — so LR runs entirely in the upscaled domain.
     if do_superres {
-        if let Some(s) = stop {
-            s.check()?;
-        }
+        pulse.check()?;
         let (ds_stride, ds_stride_uv) = (t.stride, t.stride_uv);
         apply_superres(t, cfg, header);
         if let Some((dy, du, dv)) = pre_cdef.take() {
@@ -1932,10 +1947,8 @@ pub(crate) fn run_post_filters(
         }
     }
     if do_lr {
-        if let Some(s) = stop {
-            s.check()?;
-        }
-        apply_restoration_stop(t, cfg, pre_cdef.as_ref(), optimized_lr, stop)?;
+        pulse.check()?;
+        apply_restoration_stop(t, cfg, pre_cdef.as_ref(), optimized_lr, pulse)?;
     }
     Ok(())
 }
@@ -1957,6 +1970,15 @@ pub fn decode_frame_obus_prefilter(
 pub fn decode_frame_obus_prefilter_with(
     data: &[u8],
     config: &DecodeConfig,
+) -> Result<(KfTileDecode, KfTileConfig, FrameHeaderObu), DecodeError> {
+    config.with_resolved_pulse(|pulse| decode_frame_obus_prefilter_pulse(data, config, pulse))
+}
+
+#[allow(clippy::type_complexity)]
+fn decode_frame_obus_prefilter_pulse(
+    data: &[u8],
+    config: &DecodeConfig,
+    pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<(KfTileDecode, KfTileConfig, FrameHeaderObu), DecodeError> {
     let mut pos = 0usize;
     let mut seq: Option<SequenceHeaderObu> = None;
@@ -2037,7 +2059,7 @@ pub fn decode_frame_obus_prefilter_with(
                     let off = rb.bytes_read();
                     (header, &payload[off..])
                 };
-                decoded = Some(decode_tile_payload(sh, &header, tile_data, config.stop)?);
+                decoded = Some(decode_tile_payload(sh, &header, tile_data, pulse)?);
             }
             5 | 15 => {} // OBU_METADATA | OBU_PADDING — content-neutral
             t => {
@@ -2059,8 +2081,9 @@ fn decode_tile_payload(
     seq: &SequenceHeaderObu,
     p: &FrameHeaderObu,
     tile_data: &[u8],
-    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<(KfTileDecode, KfTileConfig, FrameHeaderObu), DecodeError> {
+    use how_far::prelude::*;
     let cfg = build_tile_cfg(seq, p);
     let tiles = split_tiles(tile_data, &p.tile_info, p.tile_size_bytes)?;
     // Poll BEFORE `TileKf::new` commits the frame state, so a caller can
@@ -2077,13 +2100,11 @@ fn decode_tile_payload(
     // are written element by element. `mi_dv` dominates — `DvNbr` is 40 bytes,
     // i.e. 41.9 MB at 4096x4096. So this poll SHARPENS the attribution; it
     // does not by itself bring that cell under `poll_gap_map`'s 20 ms bar.
-    if let Some(s) = stop {
-        s.check()?;
-    }
+    pulse.check()?;
     // KEY frames always load the qindex defaults (`primary_ref = NONE`); the
     // `context_update_tile_id` tile's end-of-frame adapted CDFs ride out on
     // `t.saved_ctx` for the multi-frame driver (single-frame callers ignore it).
-    let t = decode_frame_tiles_kf_ctx(&tiles, &cfg, 0, None, p.context_update_tile_id, stop);
+    let t = decode_frame_tiles_kf_ctx_pulse(&tiles, &cfg, 0, None, p.context_update_tile_id, pulse);
     if let Some(name) = t.unsupported {
         return Err(DecodeError::UnsupportedFeature(name));
     }
@@ -2193,8 +2214,9 @@ fn finish_frame(
     t: KfTileDecode,
     cfg: &KfTileConfig,
     p: &FrameHeaderObu,
-    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<FrameDecode, enough::StopReason> {
+    use how_far::prelude::*;
     // The coded frame (crop) dims — superres is unscaled and frame-size
     // override rejected in this envelope, so the upscaled size IS the size.
     let width = p.frame_size.superres_upscaled_width as usize;
@@ -2203,10 +2225,8 @@ fn finish_frame(
 
     let mut y = vec![0u16; width * height];
     for r in 0..height {
-        if r % CROP_ROWS_PER_POLL == 0
-            && let Some(s) = stop
-        {
-            s.check()?;
+        if r % CROP_ROWS_PER_POLL == 0 {
+            pulse.step(1)?;
         }
         // Widening crop: the `FrameDecode` output surface stays `u16`; a bd8
         // (`LowBd`) plane widens bit-exactly here (see `crate::plane`).
@@ -2221,10 +2241,8 @@ fn finish_frame(
     let mut u = vec![0u16; width_uv * height_uv];
     let mut v = vec![0u16; width_uv * height_uv];
     for r in 0..height_uv {
-        if r % CROP_ROWS_PER_POLL == 0
-            && let Some(s) = stop
-        {
-            s.check()?;
+        if r % CROP_ROWS_PER_POLL == 0 {
+            pulse.step(1)?;
         }
         t.recon_u
             .copy_row_wide(r * t.stride_uv, &mut u[r * width_uv..(r + 1) * width_uv]);
@@ -2399,16 +2417,16 @@ pub fn apply_deblock(t: &mut KfTileDecode, cfg: &KfTileConfig, p: &FrameHeaderOb
 }
 
 /// [`apply_deblock`] with the caller's cooperative stop token, polled once per
-/// 32-mi strip inside the frame walk (`loop_filter_frame_stop`). See
+/// 32-mi strip inside the frame walk (`loop_filter_frame_pulse`). See
 /// [`run_post_filters`] for why a stage-BOUNDARY poll is not enough here.
 fn apply_deblock_stop(
     t: &mut KfTileDecode,
     cfg: &KfTileConfig,
     p: &FrameHeaderObu,
-    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<(), enough::StopReason> {
     use aom_dsp::loopfilter::frame::{
-        LfFrameBuf, LfFrameBufU8, LfMiGrid, loop_filter_frame_stop, loop_filter_frame_u8_stop,
+        LfFrameBuf, LfFrameBufU8, LfMiGrid, loop_filter_frame_pulse, loop_filter_frame_u8_pulse,
     };
 
     let (mi, params) = build_lf_inputs(t, cfg, p);
@@ -2446,16 +2464,16 @@ fn apply_deblock_stop(
                 ss_x: cfg.subsampling_x,
                 ss_y: cfg.subsampling_y,
             };
-            loop_filter_frame_u8_stop(&mut buf, &grid, &params, 0, num_planes, stop)?;
+            loop_filter_frame_u8_pulse(&mut buf, &grid, &params, 0, num_planes, pulse)?;
         }
         // bd10/12: the u16 walk (take_wide is a zero-copy move for HighBd).
         // A mixed-variant triple is structurally impossible (one routing flag
         // constructs all three planes) but would still be CORRECT here via the
         // widen/narrow delegation.
         (y_p, u_p, v_p) => {
-            let mut wy = y_p.take_wide_stop(stop)?;
-            let mut wu = u_p.take_wide_stop(stop)?;
-            let mut wv = v_p.take_wide_stop(stop)?;
+            let mut wy = y_p.take_wide_stop(pulse)?;
+            let mut wu = u_p.take_wide_stop(pulse)?;
+            let mut wv = v_p.take_wide_stop(pulse)?;
             let mut buf = LfFrameBuf {
                 y: &mut wy,
                 y_stride: t.stride,
@@ -2471,7 +2489,7 @@ fn apply_deblock_stop(
             // Put the (possibly partially filtered) planes back BEFORE
             // propagating a cancellation, so `t` is never left with its recon
             // planes taken out — a cancelled decode still drops `t` normally.
-            let r = loop_filter_frame_stop(&mut buf, &grid, &params, 0, num_planes, stop);
+            let r = loop_filter_frame_pulse(&mut buf, &grid, &params, 0, num_planes, pulse);
             y_p.put_wide(wy);
             u_p.put_wide(wu);
             v_p.put_wide(wv);
@@ -2500,16 +2518,16 @@ pub fn apply_cdef(t: &mut KfTileDecode, cfg: &KfTileConfig, p: &FrameHeaderObu) 
 }
 
 /// [`apply_cdef`] with the caller's cooperative stop token, polled once per
-/// 64-pixel filter-block row inside the frame walk (`cdef_frame_stop`). CDEF
+/// 64-pixel filter-block row inside the frame walk (`cdef_frame_pulse`). CDEF
 /// is the largest single un-interruptible stage of a decode — see
 /// [`run_post_filters`].
 fn apply_cdef_stop(
     t: &mut KfTileDecode,
     cfg: &KfTileConfig,
     p: &FrameHeaderObu,
-    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<(), enough::StopReason> {
-    use aom_dsp::cdef::frame::{CdefFrameParams, cdef_frame_stop};
+    use aom_dsp::cdef::frame::{CdefFrameParams, cdef_frame_pulse};
 
     let mi_rows = cfg.mi_rows as usize;
     let mi_cols = cfg.mi_cols as usize;
@@ -2564,21 +2582,21 @@ fn apply_cdef_stop(
     // `cdef_frame_u8` would avoid it, but that entry's own doc records it as
     // 6.6 % MORE Ir than delegating — the widen is a deliberate throughput
     // choice, so it is made interruptible rather than removed.
-    let mut wy = t.recon.take_wide_stop(stop)?;
-    let mut wu = t.recon_u.take_wide_stop(stop)?;
-    let mut wv = t.recon_v.take_wide_stop(stop)?;
+    let mut wy = t.recon.take_wide_stop(pulse)?;
+    let mut wu = t.recon_u.take_wide_stop(pulse)?;
+    let mut wv = t.recon_v.take_wide_stop(pulse)?;
     // Put the (possibly partially filtered) planes back BEFORE propagating a
     // cancellation, so `t` never survives with its recon planes taken out.
     // `put_wide` (unpolled) on the error path for the same reason: a cancelled
     // decode must still leave `t` droppable.
-    let r = cdef_frame_stop(
+    let r = cdef_frame_pulse(
         &mut wy,
         t.stride,
         &mut wu,
         &mut wv,
         t.stride_uv,
         &params,
-        stop,
+        pulse,
     );
     if r.is_err() {
         t.recon.put_wide(wy);
@@ -2586,9 +2604,9 @@ fn apply_cdef_stop(
         t.recon_v.put_wide(wv);
         return r;
     }
-    t.recon.put_wide_stop(wy, stop)?;
-    t.recon_u.put_wide_stop(wu, stop)?;
-    t.recon_v.put_wide_stop(wv, stop)?;
+    t.recon.put_wide_stop(wy, pulse)?;
+    t.recon_u.put_wide_stop(wu, pulse)?;
+    t.recon_v.put_wide_stop(wv, pulse)?;
     Ok(())
 }
 

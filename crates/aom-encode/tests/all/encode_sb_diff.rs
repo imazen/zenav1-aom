@@ -404,6 +404,7 @@ fn encode_sb_dry_run_matches_c_walk() {
         }
 
         let env = SbEncodeEnv {
+            stop: None,
             ref_frame: None,
             do_border_pad: false,
             sb_size: 12,

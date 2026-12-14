@@ -145,10 +145,10 @@ impl RefFrame {
         (width, height): (usize, usize),
         (ss_x, ss_y): (usize, usize),
         bd: u8,
-        stop: Option<&dyn enough::Stop>,
+        stop: Option<&dyn how_far::Pulse>,
     ) -> Result<Self, enough::StopReason> {
         use aom_dsp::entropy::lr::{LrFrameConfig, RESTORE_NONE};
-        use aom_dsp::restore::frame::{LrPlaneInput, loop_restoration_filter_frame_stop};
+        use aom_dsp::restore::frame::{LrPlaneInput, loop_restoration_filter_frame_pulse};
 
         let (width_uv, height_uv) = if header.num_planes == 1 {
             (0, 0)
@@ -210,7 +210,7 @@ impl RefFrame {
                     units: &lr.units[plane],
                 })
                 .collect();
-            loop_restoration_filter_frame_stop(
+            loop_restoration_filter_frame_pulse(
                 &mut inputs,
                 &cfg,
                 ss_x,
@@ -468,7 +468,7 @@ pub fn pack_lowdelay_p_tile(
     do_border_pad: bool,
     low_complexity_decode: Option<&crate::low_complexity_decode::FrameOverrides>,
 ) -> Vec<u8> {
-    pack_lowdelay_p(
+    pack_lowdelay_p_pulse(
         planes,
         dims,
         subsampling,
@@ -494,7 +494,7 @@ pub fn pack_lowdelay_p_tile(
 pub fn pack_lowdelay_p(
     planes: crate::key_frame::KeyFramePlanes<'_>,
     dims: (usize, usize),
-    (ss_x, ss_y): (usize, usize),
+    subsampling: (usize, usize),
     bd: u8,
     reference: &RefFrame,
     header: &mut FrameHeaderObu,
@@ -507,6 +507,45 @@ pub fn pack_lowdelay_p(
     low_complexity_decode: Option<&crate::low_complexity_decode::FrameOverrides>,
     keep_reference: bool,
     stop: Option<&dyn enough::Stop>,
+) -> Result<(Vec<u8>, Option<RefFrame>), enough::StopReason> {
+    crate::with_stop_pulse(stop, |pulse| {
+        pack_lowdelay_p_pulse(
+            planes,
+            dims,
+            subsampling,
+            bd,
+            reference,
+            header,
+            enable_filter_intra,
+            enable_intra_edge_filter,
+            previous_lf,
+            cpu_used,
+            enable_global_motion,
+            do_border_pad,
+            low_complexity_decode,
+            keep_reference,
+            pulse,
+        )
+    })
+}
+
+/// [`pack_lowdelay_p`] with a cooperative [`how_far::Pulse`] token.
+pub fn pack_lowdelay_p_pulse(
+    planes: crate::key_frame::KeyFramePlanes<'_>,
+    dims: (usize, usize),
+    (ss_x, ss_y): (usize, usize),
+    bd: u8,
+    reference: &RefFrame,
+    header: &mut FrameHeaderObu,
+    enable_filter_intra: bool,
+    enable_intra_edge_filter: bool,
+    previous_lf: &LoopfilterHeader,
+    cpu_used: i32,
+    enable_global_motion: bool,
+    do_border_pad: bool,
+    low_complexity_decode: Option<&crate::low_complexity_decode::FrameOverrides>,
+    keep_reference: bool,
+    stop: Option<&dyn how_far::Pulse>,
 ) -> Result<(Vec<u8>, Option<RefFrame>), enough::StopReason> {
     let mut references = [None; 7];
     references[0] = Some(reference);
@@ -623,7 +662,7 @@ pub(crate) struct InterFrameInput<'a> {
     pub(crate) previous_lf: &'a LoopfilterHeader,
     pub(crate) low_complexity_decode: Option<&'a crate::low_complexity_decode::FrameOverrides>,
     pub(crate) keep_reference: bool,
-    pub(crate) stop: Option<&'a dyn enough::Stop>,
+    pub(crate) stop: Option<&'a dyn how_far::Pulse>,
     pub(crate) primary: Option<&'a PFrameContext>,
     pub(crate) lf_context: Option<crate::lf_search::InterFilterContext>,
     pub(crate) update_type: crate::rd::FrameUpdateType,
@@ -648,7 +687,7 @@ pub(crate) fn pack_lowdelay_p_with_context(
     use crate::lf_search::{
         LfSearchFrame, build_lf_mi_grid, pick_inter_filter_level, skip_inter_luma_filter,
     };
-    use crate::pack::{LrPackParams, pack_tile_from_trees_lr, pack_tile_lr_stop};
+    use crate::pack::{LrPackParams, pack_tile_from_trees_lr_pulse, pack_tile_lr_pulse};
     use crate::partition_pick::PickFrameCfg;
     use crate::rd::{EncMode, FrameUpdateType, TuneMetric, av1_compute_rd_mult_based_on_qindex};
     use crate::real_costs::derive_real_costs;
@@ -840,6 +879,7 @@ pub(crate) fn pack_lowdelay_p_with_context(
     let env = SbEncodeEnv {
         ref_frame: Some(references),
         do_border_pad,
+        stop,
         sb_size: sb_block,
         mi_rows,
         mi_cols,
@@ -1019,7 +1059,7 @@ pub(crate) fn pack_lowdelay_p_with_context(
     let mut recon_v = src_v_strided.clone();
     let mut enc = OdEcEnc::new();
     let mut stored_motion = Vec::new();
-    let mut trees = pack_tile_lr_stop(
+    let mut trees = pack_tile_lr_pulse(
         &mut enc,
         &env,
         &pick_cfg,
@@ -1102,10 +1142,15 @@ pub(crate) fn pack_lowdelay_p_with_context(
     let coarse_lf_search = cpu_used >= 3;
     let (loopfilter_seed, filtered_sse) = if bd == 8 {
         let lowbd = lf_frame.stage_lowbd();
-        pick_inter_filter_level(&lf_frame.as_lowbd(&lowbd), previous_lf, coarse_lf_search)
+        pick_inter_filter_level(
+            &lf_frame.as_lowbd(&lowbd),
+            previous_lf,
+            coarse_lf_search,
+            stop,
+        )
     } else {
-        pick_inter_filter_level(&lf_frame, previous_lf, coarse_lf_search)
-    };
+        pick_inter_filter_level(&lf_frame, previous_lf, coarse_lf_search, stop)
+    }?;
     header.loopfilter = loopfilter_seed;
     if let Some(mode) = low_complexity_decode {
         if let Some(context) = lf_context {
@@ -1224,7 +1269,7 @@ pub(crate) fn pack_lowdelay_p_with_context(
     } else {
         inter_final.comp_inter = None;
     }
-    pack_tile_from_trees_lr(
+    pack_tile_from_trees_lr_pulse(
         &mut enc,
         &env,
         &pick_cfg,

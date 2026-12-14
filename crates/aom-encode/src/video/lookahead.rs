@@ -14,7 +14,8 @@ use crate::ref_gop::{
 };
 use crate::temporal_filter::{MAX_KEYFRAME_FUTURE, TF_BLOCK_DIM, filter_keyframe};
 use crate::tpl_model::{
-    INTER_REFS_PER_FRAME, TplAnalysisConfig, TplDepStats, TplParams, analyze_single_reference_frame,
+    INTER_REFS_PER_FRAME, TplAnalysisConfig, TplDepStats, TplParams,
+    analyze_single_reference_frame_pulse,
 };
 
 use super::{
@@ -220,10 +221,7 @@ impl LookaheadGoodEncoder {
         opts.check_alloc_budget(self.estimate().peak_memory_bytes)
             .map_err(|error| at!(error))?;
         validate_planes(planes, cfg).map_err(|error| at!(error))?;
-        if let Some(stop) = opts.stop {
-            stop.check()
-                .map_err(|reason| at!(KeyFrameError::Cancelled(reason)))?;
-        }
+        opts.check_stop().map_err(|error| at!(error))?;
         let (cw, ch) = if cfg.monochrome {
             (0, 0)
         } else {
@@ -304,13 +302,15 @@ impl LookaheadGoodEncoder {
             && let Some(next) = next
         {
             Some(
-                filter_keyframe(
-                    pending,
-                    &[next],
-                    &self.encoder.cfg,
-                    base_qindex_lowdelay_p_from_cq(self.encoder.cfg.cq_level),
-                    opts.stop,
-                )
+                opts.with_resolved_pulse(|pulse| {
+                    filter_keyframe(
+                        pending,
+                        &[next],
+                        &self.encoder.cfg,
+                        base_qindex_lowdelay_p_from_cq(self.encoder.cfg.cq_level),
+                        pulse,
+                    )
+                })
                 .map_err(|reason| at!(KeyFrameError::Cancelled(reason)))?,
             )
         } else {
@@ -350,13 +350,15 @@ impl LookaheadGoodEncoder {
                     source,
                 ));
             }
-            Some(Self::analyze_group(
-                &self.encoder,
-                &sources,
-                self.previous_group_reference.as_ref(),
-                None,
-                opts.stop,
-            )?)
+            Some(opts.with_resolved_pulse(|pulse| {
+                Self::analyze_group(
+                    &self.encoder,
+                    &sources,
+                    self.previous_group_reference.as_ref(),
+                    None,
+                    pulse,
+                )
+            })?)
         } else {
             None
         };
@@ -386,7 +388,7 @@ impl LookaheadGoodEncoder {
         sources: &[(FramePlan, &RefFrame)],
         previous_group_reference: Option<&(RefFrame, RefFrame)>,
         first_pass: Option<(i32, bool)>,
-        stop: Option<&dyn enough::Stop>,
+        stop: Option<&dyn how_far::Pulse>,
     ) -> Result<TplGroup, At<KeyFrameError>> {
         let mut tpl = TplParams::default();
         tpl.set_tpl_stats_block_size();
@@ -513,8 +515,9 @@ impl LookaheadGoodEncoder {
                     }
                 }
             }
-            let (mut frame, recon) = analyze_single_reference_frame(source, inputs, &cfg, stop)
-                .map_err(|reason| at!(KeyFrameError::Cancelled(reason)))?;
+            let (mut frame, recon) =
+                analyze_single_reference_frame_pulse(source, inputs, &cfg, stop)
+                    .map_err(|reason| at!(KeyFrameError::Cancelled(reason)))?;
             frame.ref_map_index = ref_map_index;
             let flags = get_refresh_frame_flags(
                 &pairs,

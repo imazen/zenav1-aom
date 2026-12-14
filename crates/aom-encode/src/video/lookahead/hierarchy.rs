@@ -91,8 +91,10 @@ impl AltRefLookahead {
             let time = |order: f64| (order * 10_000_000.0 / encoder.fps) as i64;
             let order = f64::from(source.order_hint);
             let duration = time(order + 1.0) - time(order);
-            let stats = first_pass
-                .analyze(&source, &encoder.cfg, duration, opts.stop)
+            let stats = opts
+                .with_resolved_pulse(|pulse| {
+                    first_pass.analyze(&source, &encoder.cfg, duration, pulse)
+                })
                 .map_err(|reason| at!(KeyFrameError::Cancelled(reason)))?;
             filter
                 .stats
@@ -163,13 +165,15 @@ impl AltRefLookahead {
                 .take(self.key_filter_neighbors())
                 .collect();
             Some(
-                filter_keyframe(
-                    &self.sources[0],
-                    &future,
-                    &encoder.cfg,
-                    base_qindex_lowdelay_p_from_cq(encoder.cfg.cq_level),
-                    opts.stop,
-                )
+                opts.with_resolved_pulse(|pulse| {
+                    filter_keyframe(
+                        &self.sources[0],
+                        &future,
+                        &encoder.cfg,
+                        base_qindex_lowdelay_p_from_cq(encoder.cfg.cq_level),
+                        pulse,
+                    )
+                })
                 .map_err(|reason| at!(KeyFrameError::Cancelled(reason)))?,
             )
         } else {
@@ -182,15 +186,17 @@ impl AltRefLookahead {
                 .find(|plan| plan.update == FrameUpdateType::Arf)
         {
             Some(
-                filter_reference(
-                    encoder,
-                    &self.sources,
-                    stats,
-                    0,
-                    (plan.display_order - start) as usize,
-                    false,
-                    opts.stop,
-                )
+                opts.with_resolved_pulse(|pulse| {
+                    filter_reference(
+                        encoder,
+                        &self.sources,
+                        stats,
+                        0,
+                        (plan.display_order - start) as usize,
+                        false,
+                        pulse,
+                    )
+                })
                 .map_err(|reason| at!(KeyFrameError::Cancelled(reason)))?,
             )
         } else {
@@ -226,15 +232,17 @@ impl AltRefLookahead {
                         .is_some_and(|key| key.prefix.allow_screen_content_tools));
             (boost, graphics)
         });
-        let group = LookaheadGoodEncoder::analyze_group(
-            encoder,
-            &sources,
-            self.previous_reference.as_ref(),
-            first_pass
-                .as_ref()
-                .map(|(boost, graphics)| (boost.score, *graphics)),
-            opts.stop,
-        )?;
+        let group = opts.with_resolved_pulse(|pulse| {
+            LookaheadGoodEncoder::analyze_group(
+                encoder,
+                &sources,
+                self.previous_reference.as_ref(),
+                first_pass
+                    .as_ref()
+                    .map(|(boost, graphics)| (boost.score, *graphics)),
+                pulse,
+            )
+        })?;
         let mut new_output = VecDeque::with_capacity(length as usize);
         let mut hidden = Vec::new();
         let key_uses_filter = keyframe_filter
@@ -242,90 +250,152 @@ impl AltRefLookahead {
                 .as_ref()
                 .is_some_and(|(_, use_filtered)| *use_filtered);
         let mut show_filtered_arf = false;
-        for (index, &(mut plan, analysis)) in sources.iter().enumerate() {
-            plan.arnr_enabled = self.filter.is_some();
-            if let Some((boost, _)) = &mut first_pass {
-                if matches!(
-                    plan.update,
-                    FrameUpdateType::Kf | FrameUpdateType::Gf | FrameUpdateType::Arf
-                ) && group.stats.tpl_stats_ready(index as i32)
-                {
-                    boost.combine_with_tpl(length, group.stats.frame_r0(index as i32));
+        let mut run_group =
+            |mut stages: Option<&mut how_far::Stages<'_>>| -> Result<(), At<KeyFrameError>> {
+                for (index, &(mut plan, analysis)) in sources.iter().enumerate() {
+                    plan.arnr_enabled = self.filter.is_some();
+                    if let Some((boost, _)) = &mut first_pass {
+                        if matches!(
+                            plan.update,
+                            FrameUpdateType::Kf | FrameUpdateType::Gf | FrameUpdateType::Arf
+                        ) && group.stats.tpl_stats_ready(index as i32)
+                        {
+                            boost.combine_with_tpl(length, group.stats.frame_r0(index as i32));
+                        }
+                        plan.boost_index = Some((boost.score / 100).min(15));
+                    }
+                    let center = (plan.display_order - start) as usize;
+                    let original = &self.sources[center];
+                    let use_key_filter = key_uses_filter && plan.update == FrameUpdateType::Kf;
+                    let mut source = if use_key_filter { analysis } else { original };
+                    if plan.update == FrameUpdateType::Arf
+                        && let Some((filtered, [sum, sse])) = &filtered_arf
+                    {
+                        let cfg = &encoder.cfg;
+                        let qindex = group.stats.tpl_get_q_index(
+                            index as i32,
+                            base_qindex_lowdelay_p_from_cq(cfg.cq_level),
+                            cfg.bit_depth,
+                        );
+                        show_filtered_arf = check_show_filtered_frame(
+                            cfg.width as i32,
+                            cfg.height as i32,
+                            *sum,
+                            *sse,
+                            qindex,
+                            cfg.bit_depth,
+                            true,
+                            false,
+                        );
+                        plan.showable = show_filtered_arf;
+                        source = filtered;
+                    }
+                    let mut unit = if plan.update == FrameUpdateType::IntnlOverlay {
+                        staged.show_existing(source)?
+                    } else if plan.update == FrameUpdateType::Overlay && show_filtered_arf {
+                        if let Some(stages) = stages.as_deref_mut() {
+                            stages.skip();
+                        }
+                        staged.show_existing(source)?
+                    } else {
+                        let mut encode_one = |frame_opts: &EncodeConfig<'_>| {
+                            // Only an internal ARF at least seven frames ahead is eligible.
+                            let second_arf = if plan.update == FrameUpdateType::IntnlArf
+                                && plan.display_order - staged.next_display_order >= 7
+                                && let Some(stats) = stats.as_deref()
+                            {
+                                Some(
+                                    frame_opts
+                                        .with_resolved_pulse(|pulse| {
+                                            filter_reference(
+                                                &staged,
+                                                &self.sources,
+                                                stats,
+                                                (staged.next_display_order - start) as usize,
+                                                center,
+                                                true,
+                                                pulse,
+                                            )
+                                        })
+                                        .map_err(|reason| at!(KeyFrameError::Cancelled(reason)))?
+                                        .0,
+                                )
+                            } else {
+                                None
+                            };
+                            let source = second_arf.as_ref().unwrap_or(source);
+                            staged.encode_planned(
+                                KeyFramePlanes::new(&source.y, &source.u, &source.v),
+                                frame_opts,
+                                Some((&group.stats, index as i32)),
+                                use_key_filter.then_some(original.y.as_slice()),
+                                Some(plan),
+                            )
+                        };
+                        if let Some(stages) = stages.as_deref_mut() {
+                            use enough::AsStopReason;
+                            stages.run_classified(
+                                |err: &At<KeyFrameError>| err.error().as_stop_reason().is_some(),
+                                |stage_pulse| {
+                                    let frame_opts = EncodeConfig {
+                                        stop: None,
+                                        pulse: Some(stage_pulse),
+                                        ..*opts
+                                    };
+                                    encode_one(&frame_opts)
+                                },
+                            )?
+                        } else {
+                            encode_one(opts)?
+                        }
+                    };
+                    if plan.hidden() {
+                        hidden.append(&mut unit);
+                    } else if hidden.is_empty() {
+                        new_output.push_back(unit);
+                    } else {
+                        let mut temporal_unit = temporal_delimiter_obu();
+                        temporal_unit.append(&mut hidden);
+                        temporal_unit.extend_from_slice(&unit[temporal_delimiter_obu().len()..]);
+                        new_output.push_back(temporal_unit);
+                    }
                 }
-                plan.boost_index = Some((boost.score / 100).min(15));
-            }
-            let center = (plan.display_order - start) as usize;
-            let original = &self.sources[center];
-            let use_key_filter = key_uses_filter && plan.update == FrameUpdateType::Kf;
-            let mut source = if use_key_filter { analysis } else { original };
-            if plan.update == FrameUpdateType::Arf
-                && let Some((filtered, [sum, sse])) = &filtered_arf
+                Ok(())
+            };
+        opts.with_resolved_pulse(|pulse| {
+            let specs: Vec<_> = pulse
+                .map(|_| {
+                    sources
+                        .iter()
+                        .filter(|(plan, _)| plan.update != FrameUpdateType::IntnlOverlay)
+                        .map(|(plan, _)| {
+                            let name = match plan.update {
+                                FrameUpdateType::Kf => "key_frame",
+                                FrameUpdateType::Gf => "gf_frame",
+                                FrameUpdateType::Arf => "arf_frame",
+                                FrameUpdateType::IntnlArf => "internal_arf",
+                                FrameUpdateType::Overlay => "overlay_frame",
+                                FrameUpdateType::Lf => "inter_frame",
+                                FrameUpdateType::IntnlOverlay => unreachable!(),
+                            };
+                            how_far::PhaseSpec::new(name, 1, how_far::Total::Unknown)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(pulse) = pulse
+                && !specs.is_empty()
             {
-                let cfg = &encoder.cfg;
-                let qindex = group.stats.tpl_get_q_index(
-                    index as i32,
-                    base_qindex_lowdelay_p_from_cq(cfg.cq_level),
-                    cfg.bit_depth,
-                );
-                show_filtered_arf = check_show_filtered_frame(
-                    cfg.width as i32,
-                    cfg.height as i32,
-                    *sum,
-                    *sse,
-                    qindex,
-                    cfg.bit_depth,
-                    true,
-                    false,
-                );
-                plan.showable = show_filtered_arf;
-                source = filtered;
-            }
-            // Only an internal ARF at least seven frames ahead is eligible.
-            let second_arf = if plan.update == FrameUpdateType::IntnlArf
-                && plan.display_order - staged.next_display_order >= 7
-                && let Some(stats) = stats.as_deref()
-            {
-                Some(
-                    filter_reference(
-                        &staged,
-                        &self.sources,
-                        stats,
-                        (staged.next_display_order - start) as usize,
-                        center,
-                        true,
-                        opts.stop,
-                    )
-                    .map_err(|reason| at!(KeyFrameError::Cancelled(reason)))?
-                    .0,
+                use enough::AsStopReason;
+                use how_far::Complete;
+                how_far::Stages::new(pulse, &specs).complete_with_classified(
+                    |err: &At<KeyFrameError>| err.error().as_stop_reason().is_some(),
+                    |stages| run_group(Some(stages)),
                 )
             } else {
-                None
-            };
-            let source = second_arf.as_ref().unwrap_or(source);
-            let mut unit = if plan.update == FrameUpdateType::IntnlOverlay
-                || (plan.update == FrameUpdateType::Overlay && show_filtered_arf)
-            {
-                staged.show_existing(source)?
-            } else {
-                staged.encode_planned(
-                    KeyFramePlanes::new(&source.y, &source.u, &source.v),
-                    opts,
-                    Some((&group.stats, index as i32)),
-                    use_key_filter.then_some(original.y.as_slice()),
-                    Some(plan),
-                )?
-            };
-            if plan.hidden() {
-                hidden.append(&mut unit);
-            } else if hidden.is_empty() {
-                new_output.push_back(unit);
-            } else {
-                let mut temporal_unit = temporal_delimiter_obu();
-                temporal_unit.append(&mut hidden);
-                temporal_unit.extend_from_slice(&unit[temporal_delimiter_obu().len()..]);
-                new_output.push_back(temporal_unit);
+                run_group(None)
             }
-        }
+        })?;
         debug_assert!(hidden.is_empty());
         debug_assert_eq!(new_output.len(), length as usize);
         let previous_source = self

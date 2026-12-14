@@ -683,6 +683,7 @@ fn run_pack_roundtrip_case(ss_x: usize, ss_y: usize, allintra: bool, qindex: usi
         let rdmult = 4000 + rng.range(0, 1 << 16);
 
         let env = SbEncodeEnv {
+            stop: None,
             ref_frame: None,
             do_border_pad: false,
             sb_size: SB,
@@ -1190,6 +1191,7 @@ fn pack_tile_roundtrips_with_real_costs() {
         let rdmult = 4000 + rng.range(0, 1 << 16);
 
         let env = SbEncodeEnv {
+            stop: None,
             ref_frame: None,
             do_border_pad: false,
             sb_size: SB,
@@ -1428,4 +1430,260 @@ fn intra_sb_rdmult_modifier_matches_hand_traced_c() {
     assert_eq!(fold_intra_sb_rdmult(1000, 0), 1);
     assert_eq!(fold_intra_sb_rdmult(1, 1), 1); // (1*1)>>7 == 0 -> floored to 1
     assert_eq!(fold_intra_sb_rdmult(100, 80), 62); // (8000)>>7 == 62 (not rounded)
+}
+
+#[test]
+fn pack_tile_one_shot_stop_and_pulse_latch_at_partition_root() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FireOnceTimedOut(AtomicUsize);
+    impl enough::Stop for FireOnceTimedOut {
+        fn check(&self) -> Result<(), enough::StopReason> {
+            if self.0.fetch_sub(1, Ordering::Relaxed) == 0 {
+                Err(enough::StopReason::TimedOut)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    struct FireOncePulse(AtomicUsize);
+    impl enough::Stop for FireOncePulse {
+        fn check(&self) -> Result<(), enough::StopReason> {
+            if self.0.fetch_sub(1, Ordering::Relaxed) == 0 {
+                Err(enough::StopReason::TimedOut)
+            } else {
+                Ok(())
+            }
+        }
+    }
+    impl how_far::Report for FireOncePulse {
+        fn advance(&self, _n: u64) {}
+        fn may_report(&self) -> bool {
+            false
+        }
+    }
+    impl how_far::Pulse for FireOncePulse {
+        fn split(
+            &self,
+            _execution: how_far::Execution,
+            _parts: &[how_far::PhaseSpec<'_>],
+        ) -> Result<Vec<how_far::Child<'_>>, how_far::PlanError> {
+            Err(how_far::PlanError::Unsupported)
+        }
+    }
+
+    let mi_rows = 16usize;
+    let mi_cols = 16usize;
+    let qindex = 128usize;
+    let bd = 8u8;
+    let mut quants = Quants::zeroed();
+    let mut deq = Dequants::zeroed();
+    av1_build_quantizer(bd, 0, 0, 0, 0, 0, &mut quants, &mut deq, 0);
+    let rows_y = set_q_index(&quants, &deq, qindex, 0);
+    let rows_u = set_q_index(&quants, &deq, qindex, 1);
+    let rows_v = set_q_index(&quants, &deq, qindex, 2);
+
+    let mut rng = Rng(0x5eed_cafe);
+    let src_y: Vec<u16> = (0..64 * STRIDE).map(|_| rng.range(0, 256) as u16).collect();
+    let src_u: Vec<u16> = (0..32 * STRIDE).map(|_| rng.range(0, 256) as u16).collect();
+    let src_v: Vec<u16> = (0..32 * STRIDE).map(|_| rng.range(0, 256) as u16).collect();
+
+    let mut mode_costs = IntraModeCosts::zeroed();
+    let kf_init = KfFrameContext::default_for_qindex(qindex as i32);
+    let mut uv_mode_cost = [[[0i32; 14]; 13]; 2];
+    for cfl_allowed in 0..2 {
+        for i in 0..13 {
+            aom_dsp::txb::cost_tokens_from_cdf(
+                &mut uv_mode_cost[cfl_allowed][i],
+                &kf_init.uv_mode[cfl_allowed][i],
+                None,
+            );
+        }
+    }
+    let mut cfl_costs = CflCosts::zeroed();
+    let alpha_flat: Vec<u16> = kf_init
+        .cfl_alpha
+        .iter()
+        .flat_map(|row| row.iter().copied())
+        .collect();
+    fill_cfl_costs(&mut cfl_costs, &kf_init.cfl_sign, &alpha_flat);
+    let tx_size_costs = TxSizeCosts::zeroed();
+    let mut skip_costs = [[0i32; 2]; 3];
+    for ctx in 0..3 {
+        aom_dsp::txb::cost_tokens_from_cdf(&mut skip_costs[ctx], &kf_init.skip[ctx], None);
+    }
+    let mut partition_costs = [[0i32; 10]; 20];
+    for ctx in 0..20 {
+        aom_dsp::txb::cost_tokens_from_cdf(
+            &mut partition_costs[ctx],
+            &kf_init.partition[ctx],
+            None,
+        );
+    }
+    mode_costs.intra_uv_mode_cost = uv_mode_cost;
+    let y_tbls: Vec<Vec<i32>> = [13 * 2, 4 * 3, 42 * 8, 9 * 2, 3 * 2, 21 * 26, 2 * 11]
+        .iter()
+        .map(|&n| tbl(&mut rng, n))
+        .collect();
+    let u_tbls: Vec<Vec<i32>> = [13 * 2, 4 * 3, 42 * 8, 9 * 2, 3 * 2, 21 * 26, 2 * 11]
+        .iter()
+        .map(|&n| tbl(&mut rng, n))
+        .collect();
+    let coeff_costs_y = coeff_cost_set_from_tables(
+        &y_tbls[0], &y_tbls[1], &y_tbls[2], &y_tbls[3], &y_tbls[4], &y_tbls[5], &y_tbls[6],
+    );
+    let coeff_costs_uv = coeff_cost_set_from_tables(
+        &u_tbls[0], &u_tbls[1], &u_tbls[2], &u_tbls[3], &u_tbls[4], &u_tbls[5], &u_tbls[6],
+    );
+    let ttc_dummy = TxTypeCosts::zeroed();
+    let pol = aom_encode::tx_search::TxTypeSearchPolicy::speed0_good();
+    let uv_lp = UvLoopPolicy::speed0_allintra();
+    let env = SbEncodeEnv {
+        stop: None,
+        ref_frame: None,
+        do_border_pad: false,
+        sb_size: SB,
+        mi_rows: mi_rows as i32,
+        mi_cols: mi_cols as i32,
+        frame_width: mi_cols as i32 * 4,
+        frame_height: mi_rows as i32 * 4,
+        tile_row_start: 0,
+        tile_col_start: 0,
+        tile_row_end: 1 << 16,
+        tile_col_end: 1 << 16,
+        monochrome: false,
+        ss_x: 1,
+        ss_y: 1,
+        bd,
+        lossless: false,
+        reduced_tx_set_used: false,
+        disable_edge_filter: false,
+        filter_type: 0,
+        stride: STRIDE,
+        src_y: &src_y,
+        src_u: &src_u,
+        src_v: &src_v,
+        src_y_frame: &src_y,
+        base_y: 0,
+        base_uv: 0,
+        rows_y: &rows_y,
+        rows_u: &rows_u,
+        rows_v: &rows_v,
+        rdmult: 8000,
+        ssim: None,
+        sharpness: 0,
+        enable_optimize_b: TrellisOptType::FullTrellisOpt,
+        use_chroma_trellis_rd_mult: true,
+        coeff_costs_y: &coeff_costs_y,
+        coeff_costs_uv: &coeff_costs_uv,
+        txfm_partition_costs: [[0i32; 2]; 21],
+        tx_type_costs: &ttc_dummy,
+        qm_levels: None,
+        tune: Default::default(),
+        deltaq: None,
+    };
+    let pick_cfg = PickFrameCfg {
+        fixed_partition_size: None,
+        fs_sf: Default::default(),
+        inter: None,
+        intrabc: None,
+        search_allow_intrabc: false,
+        intra_tools: Default::default(),
+        mode_costs: &mode_costs,
+        tx_size_costs: &tx_size_costs,
+        skip_costs: &skip_costs,
+        tx_type_costs_y: &ttc_dummy,
+        pol: &pol,
+        uv_lp: &uv_lp,
+        intra_uv_mode_cost: &uv_mode_cost,
+        cfl_costs: &cfl_costs,
+        partition_costs: &partition_costs,
+        partition_cdfs: &kf_init.partition,
+        allintra: true,
+        speed: 0,
+        qindex: qindex as i32,
+        enable_filter_intra: true,
+        enable_tx64: true,
+        enable_rect_tx: true,
+        intra_pruning_with_hog: true,
+        enable_rect_partitions: true,
+        less_rectangular_check_level: 1,
+        max_partition_size: 15,
+        min_partition_size: 3,
+        enable_1to4_partitions: false,
+        enable_ab_partitions: false,
+        allow_screen_content_tools: false,
+        qm_levels: None,
+        palette_costs: None,
+    };
+    let pack_cfg = PackCfg {
+        enable_filter_intra: true,
+        tx_mode_is_select: true,
+        signal_gate: true,
+        allow_update_cdf: true,
+        base_qindex: qindex as i32,
+        delta_q_present: false,
+        delta_q_res: 0,
+        allow_screen_content_tools: false,
+        allow_intrabc: false,
+        search_allow_intrabc: false,
+        search_tx_mode_is_select: true,
+    };
+
+    // Poll 0 hits the SB-loop check; poll 1 hits the root rd_pick_partition_real
+    // check (partition_pick.rs:3671), and pack.rs:2718 re-polls right after.
+    for fire_on_poll in 0..=4 {
+        let mut recon_y = src_y.clone();
+        let mut recon_u = src_u.clone();
+        let mut recon_v = src_v.clone();
+        let mut kf_write = KfFrameContext::default_for_qindex(qindex as i32);
+        let mut enc = OdEcEnc::new();
+        let stop = FireOnceTimedOut(AtomicUsize::new(fire_on_poll));
+        let err = aom_encode::pack::pack_tile_stop(
+            &mut enc,
+            &env,
+            &pick_cfg,
+            &pack_cfg,
+            &mut kf_write,
+            &mut recon_y,
+            &mut recon_u,
+            &mut recon_v,
+            0,
+            0,
+            1,
+            1,
+            SB_MI,
+            SB,
+            Some(&stop),
+        )
+        .expect_err("one-shot Stop must cancel pack_tile_stop");
+        assert_eq!(err, enough::StopReason::TimedOut);
+
+        let mut recon_y = src_y.clone();
+        let mut recon_u = src_u.clone();
+        let mut recon_v = src_v.clone();
+        let mut kf_write = KfFrameContext::default_for_qindex(qindex as i32);
+        let mut enc = OdEcEnc::new();
+        let pulse = FireOncePulse(AtomicUsize::new(fire_on_poll));
+        let err = aom_encode::pack::pack_tile_pulse(
+            &mut enc,
+            &env,
+            &pick_cfg,
+            &pack_cfg,
+            &mut kf_write,
+            &mut recon_y,
+            &mut recon_u,
+            &mut recon_v,
+            0,
+            0,
+            1,
+            1,
+            SB_MI,
+            SB,
+            Some(&pulse),
+        )
+        .expect_err("one-shot Pulse must cancel pack_tile_pulse");
+        assert_eq!(err, enough::StopReason::TimedOut);
+    }
 }

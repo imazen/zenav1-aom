@@ -7,6 +7,7 @@
 //! hardcoded [`DEFAULT_MAX_DECODE_PIXELS`] pixel ceiling and no width/height cap.
 
 use enough::Stop;
+use how_far::Pulse;
 
 use crate::{DecodeError, LimitKind};
 
@@ -45,6 +46,30 @@ impl DecodeLimits {
             max_height: None,
             max_memory_bytes: None,
         }
+    }
+
+    /// Cap total pixels (`width * height`).
+    pub const fn with_max_pixels(mut self, n: u64) -> Self {
+        self.max_pixels = Some(n);
+        self
+    }
+
+    /// Cap frame width in pixels.
+    pub const fn with_max_width(mut self, w: u32) -> Self {
+        self.max_width = Some(w);
+        self
+    }
+
+    /// Cap frame height in pixels.
+    pub const fn with_max_height(mut self, h: u32) -> Self {
+        self.max_height = Some(h);
+        self
+    }
+
+    /// Cap peak decode memory in bytes.
+    pub const fn with_max_memory_bytes(mut self, b: u64) -> Self {
+        self.max_memory_bytes = Some(b);
+        self
     }
 
     /// The effective pixel ceiling — the caller's `max_pixels`, or
@@ -150,6 +175,12 @@ pub struct DecodeConfig<'a> {
     /// max there, because deblock (26.9 ms) and CDEF (87.9 ms) each ran as one
     /// un-interruptible call after the last tile poll.
     pub stop: Option<&'a dyn Stop>,
+    /// Optional cooperative cancellation + progress pulse ([`how_far::Pulse`]),
+    /// a strict superset of [`enough::Stop`]. Attach one with
+    /// [`DecodeConfig::with_pulse`]. When both `pulse` and `stop` are set,
+    /// both stop policies are checked (via [`how_far::WithStop`]) and progress
+    /// reports flow to `pulse`.
+    pub pulse: Option<&'a dyn Pulse>,
     /// How frame-sized buffers are allocated ([`AllocMode`]). Default
     /// [`AllocMode::Fallible`]: a pre-flight reservation gates the decode and
     /// returns [`DecodeError::AllocFailed`] rather than aborting on OOM.
@@ -174,6 +205,36 @@ impl<'a> DecodeConfig<'a> {
     pub fn with_stop(mut self, stop: &'a dyn Stop) -> Self {
         self.stop = Some(stop);
         self
+    }
+
+    /// Attach a cooperative [`how_far::Pulse`] for both cancellation and
+    /// weighted progress reporting (a strict superset of [`Self::with_stop`]).
+    pub fn with_pulse(mut self, pulse: &'a dyn Pulse) -> Self {
+        self.pulse = Some(pulse);
+        self
+    }
+
+    /// Resolve the configured `pulse` and/or `stop` into a single borrowed
+    /// `Option<&dyn Pulse>` without heap allocation, passing `None` when
+    /// neither can stop or report.
+    pub(crate) fn with_resolved_pulse<R>(&self, f: impl FnOnce(Option<&dyn Pulse>) -> R) -> R {
+        use how_far::prelude::*;
+        match (self.pulse, self.stop) {
+            (Some(pulse), Some(stop)) => {
+                let combined = how_far::WithStop::borrowed(pulse, stop);
+                f(Some(&combined))
+            }
+            (Some(pulse), None) => f(pulse.live()),
+            (None, Some(stop)) => {
+                if stop.may_stop() {
+                    let wrapped = how_far::StopOnly::borrowed(stop);
+                    f(Some(&wrapped))
+                } else {
+                    f(None)
+                }
+            }
+            (None, None) => f(None),
+        }
     }
 
     /// Set the allocation mode (builder style).
@@ -225,6 +286,14 @@ impl core::fmt::Debug for DecodeConfig<'_> {
                     "<none>"
                 },
             )
+            .field(
+                "pulse",
+                &if self.pulse.is_some() {
+                    "<set>"
+                } else {
+                    "<none>"
+                },
+            )
             .field("alloc", &self.alloc)
             .finish()
     }
@@ -232,14 +301,12 @@ impl core::fmt::Debug for DecodeConfig<'_> {
 
 impl DecodeConfig<'_> {
     #[cfg(test)]
-    /// Poll the stop token, if one is set. Returns [`DecodeError::Cancelled`]
-    /// carrying the [`enough::StopReason`] when the token requests a stop, else
-    /// `Ok(())` (no token, or "continue").
+    /// Poll the configured pulse/stop token, if set. Returns
+    /// [`DecodeError::Cancelled`] carrying the [`enough::StopReason`] when
+    /// requested to stop, else `Ok(())`.
     pub(crate) fn check_stop(&self) -> Result<(), DecodeError> {
-        if let Some(s) = self.stop {
-            s.check()?;
-        }
-        Ok(())
+        use how_far::prelude::*;
+        self.with_resolved_pulse(|p| Ok(p.check()?))
     }
 }
 
@@ -297,11 +364,11 @@ mod tests {
 
     #[test]
     fn width_and_height_caps_are_enforced_independently() {
-        let d = DecodeLimits {
-            max_width: Some(1280),
-            max_height: Some(720),
-            ..Default::default()
-        };
+        let d = DecodeLimits::new()
+            .with_max_width(1280)
+            .with_max_height(720);
+        assert_eq!(d.max_width, Some(1280));
+        assert_eq!(d.max_height, Some(720));
         assert!(d.check_dims(1280, 720).is_ok());
         assert_eq!(
             kind_of(&d.check_dims(1281, 720).unwrap_err()),
@@ -377,5 +444,48 @@ mod tests {
             Err(DecodeError::Cancelled(StopReason::Cancelled)) => {}
             other => panic!("expected Cancelled(Cancelled), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn pulse_plumbing_and_combined_stop_policy() {
+        use enough::{StopReason, Unstoppable};
+        use how_far::{NoPulse, StopOnly};
+
+        struct AlwaysTimedOut;
+        impl Stop for AlwaysTimedOut {
+            fn check(&self) -> Result<(), StopReason> {
+                Err(StopReason::TimedOut)
+            }
+        }
+
+        // NoPulse and Unstoppable resolve to None (zero overhead).
+        assert!(
+            DecodeConfig::new()
+                .with_pulse(&NoPulse)
+                .with_resolved_pulse(|p| p.is_none())
+        );
+        assert!(
+            DecodeConfig::new()
+                .with_stop(&Unstoppable)
+                .with_resolved_pulse(|p| p.is_none())
+        );
+
+        // Pulse-only stop propagates exact StopReason.
+        let timed_out_pulse = StopOnly::borrowed(&AlwaysTimedOut);
+        assert!(matches!(
+            DecodeConfig::new()
+                .with_pulse(&timed_out_pulse)
+                .check_stop(),
+            Err(DecodeError::Cancelled(StopReason::TimedOut))
+        ));
+
+        // Combined with_pulse + with_stop checks both policies.
+        assert!(matches!(
+            DecodeConfig::new()
+                .with_pulse(&NoPulse)
+                .with_stop(&AlwaysTimedOut)
+                .check_stop(),
+            Err(DecodeError::Cancelled(StopReason::TimedOut))
+        ));
     }
 }

@@ -409,6 +409,7 @@ use crate::intra_rd::MAX_TXSIZE_LOOKUP;
 /// allowed to refine.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(i32)]
+#[allow(clippy::enum_variant_names)]
 pub enum SubpelForceStop {
     /// `EIGHTH_PEL` — no forced stop.
     EighthPel = 0,

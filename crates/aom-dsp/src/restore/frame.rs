@@ -69,11 +69,11 @@ pub fn loop_restoration_filter_frame(
     // A `None` token is never polled, so this cannot fail; discarding the
     // `Ok(())` keeps the historical signature panic-free.
     let _ =
-        loop_restoration_filter_frame_stop(planes, lr, ss_x, ss_y, bit_depth, optimized_lr, None);
+        loop_restoration_filter_frame_pulse(planes, lr, ss_x, ss_y, bit_depth, optimized_lr, None);
 }
 
-/// [`loop_restoration_filter_frame`] with a cooperative stop token polled at
-/// each plane and once per restoration-unit ROW within a plane.
+/// [`loop_restoration_filter_frame`] with a cooperative [`how_far::Pulse`]
+/// polled at each plane and once per restoration-unit ROW within a plane.
 ///
 /// The third whole-frame pass of the post-filter pipeline, and — like deblock
 /// and CDEF — one un-interruptible call without this. **Not size-calibrated
@@ -82,6 +82,31 @@ pub fn loop_restoration_filter_frame(
 /// `frame_restoration_type = RESTORE_NONE`, so this stage never ran and its
 /// cost at 4096x4096 is UNMEASURED. It is made pollable on the same reasoning
 /// as the other two, not on a measurement of its own.
+pub fn loop_restoration_filter_frame_pulse(
+    planes: &mut [LrPlaneInput<'_>],
+    lr: &LrFrameConfig,
+    ss_x: usize,
+    ss_y: usize,
+    bit_depth: i32,
+    optimized_lr: bool,
+    pulse: Option<&dyn how_far::Pulse>,
+) -> Result<(), enough::StopReason> {
+    use how_far::prelude::*;
+    pulse.check()?;
+    for (plane, p) in planes.iter_mut().enumerate() {
+        if lr.frame_restoration_type[plane] == RESTORE_NONE {
+            continue;
+        }
+        pulse.check()?;
+        filter_plane(p, lr, plane, ss_x, ss_y, bit_depth, optimized_lr, pulse)?;
+    }
+    Ok(())
+}
+
+/// [`loop_restoration_filter_frame`] with a cooperative [`enough::Stop`] token
+/// polled at each plane and once per restoration-unit ROW within a plane —
+/// delegates to [`loop_restoration_filter_frame_pulse`] via
+/// [`how_far::StopOnly`].
 pub fn loop_restoration_filter_frame_stop(
     planes: &mut [LrPlaneInput<'_>],
     lr: &LrFrameConfig,
@@ -91,16 +116,9 @@ pub fn loop_restoration_filter_frame_stop(
     optimized_lr: bool,
     stop: Option<&dyn enough::Stop>,
 ) -> Result<(), enough::StopReason> {
-    for (plane, p) in planes.iter_mut().enumerate() {
-        if lr.frame_restoration_type[plane] == RESTORE_NONE {
-            continue;
-        }
-        if let Some(s) = stop {
-            s.check()?;
-        }
-        filter_plane(p, lr, plane, ss_x, ss_y, bit_depth, optimized_lr, stop)?;
-    }
-    Ok(())
+    crate::with_stop_pulse(stop, |pulse| {
+        loop_restoration_filter_frame_pulse(planes, lr, ss_x, ss_y, bit_depth, optimized_lr, pulse)
+    })
 }
 
 #[derive(Clone)]
@@ -293,8 +311,9 @@ fn filter_plane(
     ss_y: usize,
     bit_depth: i32,
     optimized_lr: bool,
-    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<(), enough::StopReason> {
+    use how_far::prelude::*;
     let (pw, ph) = lr.plane_size(plane, ss_x, ss_y);
     let (pw, ph) = (pw as usize, ph as usize);
     let (sx, sy) = if plane > 0 { (ss_x, ss_y) } else { (0, 0) };
@@ -336,12 +355,8 @@ fn filter_plane(
     let voffset = RESTORATION_UNIT_OFFSET >> sy;
     let mut y0 = 0i32;
     let mut row_number = 0i32;
+    pulse.check()?;
     while y0 < ph as i32 {
-        // Cooperative cancellation: one poll per restoration-unit row (the
-        // `av1_foreach_rest_unit_in_row` granularity). Cannot alter a pixel.
-        if let Some(s) = stop {
-            s.check()?;
-        }
         let remaining_h = ph as i32 - y0;
         let h = if remaining_h < ext_size {
             remaining_h
@@ -388,6 +403,7 @@ fn filter_plane(
         }
         y0 += h;
         row_number += 1;
+        pulse.step(1)?;
     }
 
     // loop_restoration_copy_planes: the filtered crop back to the caller.
@@ -608,5 +624,46 @@ pub(crate) fn filter_unit<P: crate::restore::pick::LrPixel>(
         }
 
         i += h as i32;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct CancelImmediately;
+    impl enough::Stop for CancelImmediately {
+        fn check(&self) -> Result<(), enough::StopReason> {
+            Err(enough::StopReason::Cancelled)
+        }
+    }
+
+    #[test]
+    fn loop_restoration_filter_frame_stop_accepts_dyn_stop_and_cancels() {
+        let mut y = vec![128u16; 64 * 64];
+        let deblocked = vec![128u16; 64 * 64];
+        let mut planes = [LrPlaneInput {
+            cur: &mut y,
+            deblocked: &deblocked,
+            stride: 64,
+            units: &[],
+        }];
+        let lr = LrFrameConfig {
+            frame_restoration_type: [RESTORE_NONE; 3],
+            unit_size: [64; 3],
+            crop_width: 64,
+            crop_height: 64,
+            superres_denom: 0,
+        };
+        let stop: &dyn enough::Stop = &CancelImmediately;
+        assert_eq!(
+            loop_restoration_filter_frame_stop(&mut planes, &lr, 1, 1, 8, false, Some(stop)),
+            Err(enough::StopReason::Cancelled)
+        );
+        let ok_stop: &dyn enough::Stop = &enough::Unstoppable;
+        assert_eq!(
+            loop_restoration_filter_frame_stop(&mut planes, &lr, 1, 1, 8, false, Some(ok_stop)),
+            Ok(())
+        );
     }
 }

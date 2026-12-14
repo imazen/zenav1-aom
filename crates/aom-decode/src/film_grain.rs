@@ -580,8 +580,10 @@ fn add_film_grain_run(
     ss_y: i32,
     ss_x: i32,
     mc_identity: bool,
-    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<(), enough::StopReason> {
+    use how_far::prelude::*;
+    pulse.check()?;
     let mut scaling_lut = ScalingLut {
         y: [0; 256],
         cb: [0; 256],
@@ -692,9 +694,7 @@ fn add_film_grain_run(
         // The RNG is re-seeded from `y` at the top of every iteration
         // (`init_random_generator` below), so the walk carries no state across
         // rows that a poll could disturb.
-        if let Some(s) = stop {
-            s.check()?;
-        }
+        pulse.check()?;
         init_random_generator(&mut rng, y * 2, p.random_seed as u16);
 
         let mut x = 0i32;
@@ -1100,7 +1100,7 @@ pub fn add_film_grain(
     src_u: &[u16],
     src_v: &[u16],
 ) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
-    match add_film_grain_stop(
+    match add_film_grain_pulse(
         p,
         bit_depth,
         mono,
@@ -1121,20 +1121,12 @@ pub fn add_film_grain(
         // otherwise return are empty or partially-grained planes, i.e. silent
         // pixel corruption. Not reachable from a bitstream: no decode input
         // reaches this arm, because no decode input chooses the token.
-        Err(r) => unreachable!("add_film_grain_stop stopped without a stop token: {r:?}"),
+        Err(r) => unreachable!("add_film_grain_pulse stopped without a stop token: {r:?}"),
     }
 }
 
-/// [`add_film_grain`] with a cooperative stop token polled once per 32-luma-row
-/// grain subblock row (plus once around each of the two whole-frame copies).
-///
-/// The last whole-frame pass of a decode, and — like deblock and CDEF — one
-/// un-interruptible call without this. **MEASURED at 73.8 ms on a 4096x4096
-/// 4:2:0 frame** (lag-3 AR template, overlap on, chroma grain present;
-/// `cancel_latency::film_grain_stage_cost`), i.e. 3.6x the 20 ms cancellation
-/// bar on its own. It is invisible to the cancellation sweep because the
-/// reference encoder puts no grain in those streams — this is why the stage is
-/// timed directly instead of inferred from the poll-gap map.
+/// [`add_film_grain`] with a cooperative [`enough::Stop`] token — delegates to
+/// [`add_film_grain_pulse`] via [`how_far::StopOnly`].
 #[allow(clippy::too_many_arguments)]
 pub fn add_film_grain_stop(
     p: &FilmGrainParams,
@@ -1150,6 +1142,51 @@ pub fn add_film_grain_stop(
     src_v: &[u16],
     stop: Option<&dyn enough::Stop>,
 ) -> Result<(Vec<u16>, Vec<u16>, Vec<u16>), enough::StopReason> {
+    crate::with_stop_pulse(stop, |pulse| {
+        add_film_grain_pulse(
+            p,
+            bit_depth,
+            mono,
+            ss_x,
+            ss_y,
+            mc_identity,
+            d_w,
+            d_h,
+            src_y,
+            src_u,
+            src_v,
+            pulse,
+        )
+    })
+}
+
+/// [`add_film_grain`] with a cooperative [`how_far::Pulse`] polled once per
+/// 32-luma-row grain subblock row (plus once around each of the two
+/// whole-frame copies).
+///
+/// The last whole-frame pass of a decode, and — like deblock and CDEF — one
+/// un-interruptible call without this. **MEASURED at 73.8 ms on a 4096x4096
+/// 4:2:0 frame** (lag-3 AR template, overlap on, chroma grain present;
+/// `cancel_latency::film_grain_stage_cost`), i.e. 3.6x the 20 ms cancellation
+/// bar on its own. It is invisible to the cancellation sweep because the
+/// reference encoder puts no grain in those streams — this is why the stage is
+/// timed directly instead of inferred from the poll-gap map.
+#[allow(clippy::too_many_arguments)]
+pub fn add_film_grain_pulse(
+    p: &FilmGrainParams,
+    bit_depth: i32,
+    mono: bool,
+    ss_x: i32,
+    ss_y: i32,
+    mc_identity: bool,
+    d_w: usize,
+    d_h: usize,
+    src_y: &[u16],
+    src_u: &[u16],
+    src_v: &[u16],
+    pulse: Option<&dyn how_far::Pulse>,
+) -> Result<(Vec<u16>, Vec<u16>, Vec<u16>), enough::StopReason> {
+    use how_far::prelude::*;
     // av1_add_film_grain rounds the working dims up to even.
     let width = if d_w % 2 == 1 { d_w + 1 } else { d_w };
     let height = if d_h % 2 == 1 { d_h + 1 } else { d_h };
@@ -1210,12 +1247,10 @@ pub fn add_film_grain_stop(
         css_y,
         css_x,
         mc_identity,
-        stop,
+        pulse,
     )?;
 
-    if let Some(s) = stop {
-        s.check()?;
-    }
+    pulse.check()?;
     // Crop back to the coded dims. Polled per 64-row strip for the same reason
     // the reconstruction crop is (`frame::CROP_ROWS_PER_POLL`): these two copies
     // run AFTER the grain walk's last poll, so without a poll of their own they
@@ -1225,10 +1260,8 @@ pub fn add_film_grain_stop(
     const ROWS_PER_POLL: usize = 64;
     let mut out_y = vec![0u16; d_w * d_h];
     for r in 0..d_h {
-        if r % ROWS_PER_POLL == 0
-            && let Some(s) = stop
-        {
-            s.check()?;
+        if r % ROWS_PER_POLL == 0 {
+            pulse.check()?;
         }
         for c in 0..d_w {
             out_y[r * d_w + c] = luma[r * luma_stride + c];
@@ -1240,10 +1273,8 @@ pub fn add_film_grain_stop(
         out_u = vec![0u16; src_cw * src_ch];
         out_v = vec![0u16; src_cw * src_ch];
         for r in 0..src_ch {
-            if r % ROWS_PER_POLL == 0
-                && let Some(s) = stop
-            {
-                s.check()?;
+            if r % ROWS_PER_POLL == 0 {
+                pulse.check()?;
             }
             for c in 0..src_cw {
                 out_u[r * src_cw + c] = cb[r * chroma_stride + c];

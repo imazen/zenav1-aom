@@ -1911,7 +1911,8 @@ pub fn pack_tile(
     )
 }
 
-/// [`pack_tile`] with a cooperative stop token, polled once per superblock.
+/// [`pack_tile`] with a cooperative [`enough::Stop`] token, polled once per
+/// superblock — delegates to [`pack_tile_pulse`] via [`how_far::StopOnly`].
 /// See [`pack_tile_lr_stop`] for the cadence and what a cancellation leaves
 /// behind.
 #[allow(clippy::too_many_arguments)]
@@ -1932,9 +1933,38 @@ pub fn pack_tile_stop(
     sb_size: usize,
     stop: Option<&dyn enough::Stop>,
 ) -> Result<Vec<SbTree>, enough::StopReason> {
-    pack_tile_lr_stop(
+    crate::with_stop_pulse(stop, |pulse| {
+        pack_tile_pulse(
+            enc, env, pick_cfg, pack_cfg, kf, recon_y, recon_u, recon_v, mi_row0, mi_col0,
+            n_sb_rows, n_sb_cols, sb_mi, sb_size, pulse,
+        )
+    })
+}
+
+/// [`pack_tile`] with a cooperative [`how_far::Pulse`], polled once per
+/// superblock. See [`pack_tile_lr_pulse`] for the cadence and what a
+/// cancellation leaves behind.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_tile_pulse(
+    enc: &mut OdEcEnc,
+    env: &SbEncodeEnv,
+    pick_cfg: &PickFrameCfg,
+    pack_cfg: &PackCfg,
+    kf: &mut KfFrameContext,
+    recon_y: &mut [u16],
+    recon_u: &mut [u16],
+    recon_v: &mut [u16],
+    mi_row0: i32,
+    mi_col0: i32,
+    n_sb_rows: i32,
+    n_sb_cols: i32,
+    sb_mi: i32,
+    sb_size: usize,
+    pulse: Option<&dyn how_far::Pulse>,
+) -> Result<Vec<SbTree>, enough::StopReason> {
+    pack_tile_lr_pulse(
         enc, env, pick_cfg, pack_cfg, kf, recon_y, recon_u, recon_v, mi_row0, mi_col0, n_sb_rows,
-        n_sb_cols, sb_mi, sb_size, None, None, stop, None,
+        n_sb_cols, sb_mi, sb_size, None, None, pulse, None,
     )
 }
 
@@ -1977,15 +2007,47 @@ pub fn pack_tile_lr(
 ) -> Vec<SbTree> {
     // A `None` token is never polled, so this cannot stop; discarding the
     // `Ok` keeps the historical signature infallible.
-    pack_tile_lr_stop(
+    pack_tile_lr_pulse(
         enc, env, pick_cfg, pack_cfg, kf, recon_y, recon_u, recon_v, mi_row0, mi_col0, n_sb_rows,
         n_sb_cols, sb_mi, sb_size, lr, inter_cdfs, None, None,
     )
     .unwrap_or_else(|_| unreachable!("a None stop token cannot cancel"))
 }
 
-/// [`pack_tile_lr`] with a cooperative stop token, polled once per SUPERBLOCK
-/// of the tile.
+/// [`pack_tile_lr`] with a cooperative [`enough::Stop`] token, polled once per
+/// SUPERBLOCK of the tile — delegates to [`pack_tile_lr_pulse`] via
+/// [`how_far::StopOnly`].
+#[allow(clippy::too_many_arguments)]
+pub fn pack_tile_lr_stop(
+    enc: &mut OdEcEnc,
+    env: &SbEncodeEnv<'_>,
+    pick_cfg: &PickFrameCfg,
+    pack_cfg: &PackCfg,
+    kf: &mut KfFrameContext,
+    recon_y: &mut [u16],
+    recon_u: &mut [u16],
+    recon_v: &mut [u16],
+    mi_row0: i32,
+    mi_col0: i32,
+    n_sb_rows: i32,
+    n_sb_cols: i32,
+    sb_mi: i32,
+    sb_size: usize,
+    lr: Option<&LrPackParams<'_>>,
+    inter_cdfs: Option<&mut crate::inter_costs::InterFrameCdfs>,
+    stop: Option<&dyn enough::Stop>,
+    motion: Option<([i8; 8], &mut Vec<aom_dsp::entropy::motion_field::MvRefCell>)>,
+) -> Result<Vec<SbTree>, enough::StopReason> {
+    crate::with_stop_pulse(stop, |pulse| {
+        pack_tile_lr_pulse(
+            enc, env, pick_cfg, pack_cfg, kf, recon_y, recon_u, recon_v, mi_row0, mi_col0,
+            n_sb_rows, n_sb_cols, sb_mi, sb_size, lr, inter_cdfs, pulse, motion,
+        )
+    })
+}
+
+/// [`pack_tile_lr`] with a cooperative [`how_far::Pulse`], polled once per
+/// SUPERBLOCK of the tile.
 ///
 /// The encoder had no cancellation at all, which is not a theoretical gap: with
 /// screen-content tools on, the IntraBC DV search runs **~80 s on a single
@@ -2000,9 +2062,38 @@ pub fn pack_tile_lr(
 /// `Err(StopReason)` with the entropy coder and recon planes PARTIALLY written
 /// — for a cancelled encode, whose caller discards them.
 #[allow(clippy::too_many_arguments)]
-pub fn pack_tile_lr_stop(
+pub fn pack_tile_lr_pulse<'a>(
     enc: &mut OdEcEnc,
-    env: &SbEncodeEnv,
+    env: &SbEncodeEnv<'a>,
+    pick_cfg: &PickFrameCfg,
+    pack_cfg: &PackCfg,
+    kf: &mut KfFrameContext,
+    recon_y: &mut [u16],
+    recon_u: &mut [u16],
+    recon_v: &mut [u16],
+    mi_row0: i32,
+    mi_col0: i32,
+    n_sb_rows: i32,
+    n_sb_cols: i32,
+    sb_mi: i32,
+    sb_size: usize,
+    lr: Option<&LrPackParams<'_>>,
+    inter_cdfs: Option<&mut crate::inter_costs::InterFrameCdfs>,
+    stop: Option<&'a dyn how_far::Pulse>,
+    motion: Option<([i8; 8], &mut Vec<aom_dsp::entropy::motion_field::MvRefCell>)>,
+) -> Result<Vec<SbTree>, enough::StopReason> {
+    crate::with_latched_pulse(stop, |latched| {
+        pack_tile_lr_pulse_inner(
+            enc, env, pick_cfg, pack_cfg, kf, recon_y, recon_u, recon_v, mi_row0, mi_col0,
+            n_sb_rows, n_sb_cols, sb_mi, sb_size, lr, inter_cdfs, latched, motion,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_tile_lr_pulse_inner<'a>(
+    enc: &mut OdEcEnc,
+    env: &SbEncodeEnv<'a>,
     pick_cfg: &PickFrameCfg,
     pack_cfg: &PackCfg,
     kf: &mut KfFrameContext,
@@ -2017,7 +2108,7 @@ pub fn pack_tile_lr_stop(
     sb_size: usize,
     lr: Option<&LrPackParams<'_>>,
     mut inter_cdfs: Option<&mut crate::inter_costs::InterFrameCdfs>,
-    stop: Option<&dyn enough::Stop>,
+    stop: Option<&'a dyn how_far::Pulse>,
     motion: Option<([i8; 8], &mut Vec<aom_dsp::entropy::motion_field::MvRefCell>)>,
 ) -> Result<Vec<SbTree>, enough::StopReason> {
     // C write_modes (bitstream.c): `w->allow_update_cdf = !large_scale_tile
@@ -2356,6 +2447,10 @@ pub fn pack_tile_lr_stop(
                     rows_y: dq_rows.as_ref().map(|r| &r.0).unwrap_or(env.rows_y),
                     rows_u: dq_rows.as_ref().map(|r| &r.1).unwrap_or(env.rows_u),
                     rows_v: dq_rows.as_ref().map(|r| &r.2).unwrap_or(env.rows_v),
+                    // The fn's own token (not env's): every inner poll reads
+                    // `env.stop` — stamping it here is what makes the
+                    // partition-node / leaf / candidate checks live.
+                    stop,
                     ..*env
                 }
             } else {
@@ -2366,6 +2461,7 @@ pub fn pack_tile_lr_stop(
                     rows_y: dq_rows.as_ref().map(|r| &r.0).unwrap_or(env.rows_y),
                     rows_u: dq_rows.as_ref().map(|r| &r.1).unwrap_or(env.rows_u),
                     rows_v: dq_rows.as_ref().map(|r| &r.2).unwrap_or(env.rows_v),
+                    stop,
                     ..*env
                 }
             };
@@ -2644,12 +2740,24 @@ pub fn pack_tile_lr_stop(
                     &mut visits,
                     &mut last_source_variance,
                 );
+                // A token that fired inside the walk unwinds to
+                // `(None, invalid, false)` — which would TRIP the `found`
+                // assert below and panic instead of cancelling. Re-poll
+                // first so a partial tree can never reach `pack_sb`.
+                if let Some(s) = stop {
+                    s.check()?;
+                }
                 assert!(
                     found,
                     "partition search must find a valid tree at ({mi_row}, {mi_col})"
                 );
                 tree.expect("found implies a winning tree")
             };
+            // Covers the VBP/fixed/nonrd arms: a token fired inside their
+            // walk also unwinds here, before the tree can reach `pack_sb`.
+            if let Some(s) = stop {
+                s.check()?;
+            }
 
             if let Some(models) = sb_pick_cfg.inter.and_then(|inter| inter.inter_rd_models) {
                 let mut models = models
@@ -2723,6 +2831,9 @@ pub fn pack_tile_lr_stop(
                 search_base_qindex = kfs.current_base_qindex;
             }
             trees.push(tree);
+            if let Some(s) = stop {
+                s.advance(1);
+            }
         }
     }
     if let (Some((_, out)), Some((_, cells))) = (motion, nbr.frame_motion) {
@@ -2780,11 +2891,43 @@ pub fn pack_tile_from_trees(
     sb_size: usize,
     cdef: Option<CdefPackState>,
 ) {
-    pack_tile_from_trees_lr(
+    pack_tile_from_trees_lr_pulse(
         enc, env, pick_cfg, pack_cfg, kf, recon_y, recon_u, recon_v, trees, mi_row0, mi_col0,
         n_sb_rows, n_sb_cols, sb_mi, sb_size, cdef, None, None, None,
     )
     .unwrap_or_else(|_| unreachable!("a None stop token cannot cancel"))
+}
+
+/// [`pack_tile_from_trees_lr_pulse`] with a cooperative [`enough::Stop`]
+/// token — delegates via [`how_far::StopOnly`].
+#[allow(clippy::too_many_arguments)]
+pub fn pack_tile_from_trees_lr(
+    enc: &mut OdEcEnc,
+    env: &SbEncodeEnv,
+    pick_cfg: &PickFrameCfg,
+    pack_cfg: &PackCfg,
+    kf: &mut KfFrameContext,
+    recon_y: &mut [u16],
+    recon_u: &mut [u16],
+    recon_v: &mut [u16],
+    trees: &mut [SbTree],
+    mi_row0: i32,
+    mi_col0: i32,
+    n_sb_rows: i32,
+    n_sb_cols: i32,
+    sb_mi: i32,
+    sb_size: usize,
+    cdef: Option<CdefPackState>,
+    lr: Option<&LrPackParams<'_>>,
+    inter_cdfs: Option<&mut crate::inter_costs::InterFrameCdfs>,
+    stop: Option<&dyn enough::Stop>,
+) -> Result<(), enough::StopReason> {
+    crate::with_stop_pulse(stop, |pulse| {
+        pack_tile_from_trees_lr_pulse(
+            enc, env, pick_cfg, pack_cfg, kf, recon_y, recon_u, recon_v, trees, mi_row0, mi_col0,
+            n_sb_rows, n_sb_cols, sb_mi, sb_size, cdef, lr, inter_cdfs, pulse,
+        )
+    })
 }
 
 /// [`pack_tile_from_trees`] plus the interleaved loop-restoration unit writes
@@ -2805,7 +2948,7 @@ pub fn pack_tile_from_trees(
 /// (called from `write_modes` once per tile) — so the per-RU delta-coding
 /// references are tile-local exactly as in `pack_tile_lr`.
 #[allow(clippy::too_many_arguments)]
-pub fn pack_tile_from_trees_lr(
+pub fn pack_tile_from_trees_lr_pulse(
     enc: &mut OdEcEnc,
     env: &SbEncodeEnv,
     pick_cfg: &PickFrameCfg,
@@ -2824,7 +2967,7 @@ pub fn pack_tile_from_trees_lr(
     cdef: Option<CdefPackState>,
     lr: Option<&LrPackParams<'_>>,
     mut inter_cdfs: Option<&mut crate::inter_costs::InterFrameCdfs>,
-    stop: Option<&dyn enough::Stop>,
+    stop: Option<&dyn how_far::Pulse>,
 ) -> Result<(), enough::StopReason> {
     let mut lr_refs = LrRefState::default();
     // `part_sf.partition_search_type == VAR_BASED_PARTITION` — allintra
@@ -3107,6 +3250,9 @@ pub fn pack_tile_from_trees_lr(
             if env.deltaq.is_some_and(|dq| dq.objective.is_some()) && inter_cdfs.is_some() {
                 search_base_qindex = kfs.current_base_qindex;
             }
+        }
+        if let Some(s) = stop {
+            s.advance(n_sb_cols as u64);
         }
     }
     Ok(())

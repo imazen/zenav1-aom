@@ -25,7 +25,8 @@ where
     T: Send,
 {
     use rayon::prelude::*;
-    (0..workers).into_par_iter().map(|w| f(w)).collect()
+    let f = &f;
+    (0..workers).into_par_iter().map(f).collect()
 }
 
 #[cfg(not(feature = "rayon"))]

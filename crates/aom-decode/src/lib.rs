@@ -206,6 +206,16 @@ pub const EXPERIMENTAL_VIDEO: bool = cfg!(feature = "experimental-video");
 
 use enough::StopReason;
 
+/// Adapt an optional [`enough::Stop`] token to [`how_far::Pulse`] on the stack
+/// without heap allocation.
+pub(crate) fn with_stop_pulse<R>(
+    stop: Option<&dyn enough::Stop>,
+    f: impl FnOnce(Option<&dyn how_far::Pulse>) -> R,
+) -> R {
+    let wrapped = stop.map(how_far::StopOnly::borrowed);
+    f(wrapped.as_ref().map(|w| w as &dyn how_far::Pulse))
+}
+
 // Crate-boundary info for located decode and pixel-view errors.
 #[cfg(any(feature = "whereat", feature = "zenpixels"))]
 whereat::define_at_crate_info!();
@@ -225,14 +235,17 @@ mod pixels;
 #[cfg(feature = "__internals")]
 pub mod film_grain;
 #[cfg(not(feature = "__internals"))]
+#[allow(dead_code)]
 pub(crate) mod film_grain;
 #[cfg(feature = "__internals")]
 pub mod plane;
 #[cfg(not(feature = "__internals"))]
+#[allow(dead_code)]
 pub(crate) mod plane;
 #[cfg(feature = "__internals")]
 pub mod superres;
 #[cfg(not(feature = "__internals"))]
+#[allow(dead_code)]
 pub(crate) mod superres;
 
 pub use plane::ReconPlane;
@@ -2544,19 +2557,16 @@ impl<'c> TileKf<'c> {
         &mut self,
         dec: &mut OdEcDec,
         cdfs: &mut KfFrameContext,
-        stop: Option<&dyn enough::Stop>,
+        pulse: Option<&dyn how_far::Pulse>,
     ) {
+        use how_far::prelude::*;
         let sb_size = self.st.sb_size;
         let mib_size = self.st.mib_size;
         let mut mi_row = self.tile.mi_row_start;
         while mi_row < self.tile.mi_row_end {
-            // Cooperative cancellation (`CLAUDE.md` §6): poll the caller's stop
-            // token once per superblock row, so a long decode is cancellable
-            // within bounded work. `None` (Unstoppable) compiles to nothing;
-            // cancellation poisons the walk exactly like the `corrupt` channel.
-            if let Some(s) = stop
-                && let Err(r) = s.check()
-            {
+            // Cooperative cancellation + progress: poll the caller's pulse once
+            // per superblock row. `None` compiles to a single hoisted branch.
+            if let Err(r) = pulse.check() {
                 self.cancelled = Some(r);
                 return;
             }
@@ -2571,6 +2581,7 @@ impl<'c> TileKf<'c> {
                 }
                 mi_col += mib_size;
             }
+            pulse.advance(1);
             mi_row += mib_size;
         }
     }
@@ -3287,13 +3298,27 @@ pub fn decode_tile_kf(
 /// per call with no forward reference chain, so the saved context is never
 /// read back. Multiple tile GROUPS (a frame's tiles split across more than
 /// one `OBU_TILE_GROUP`) are also out of scope — see `frame.rs`.
+/// [`decode_frame_tiles_kf`] with a cooperative [`enough::Stop`] token —
+/// delegates to [`decode_frame_tiles_kf_pulse`] via [`how_far::StopOnly`].
 pub fn decode_frame_tiles_kf(
     tiles: &[TileBytesKf],
     cfg: &KfTileConfig,
     recon_init: u16,
     stop: Option<&dyn enough::Stop>,
 ) -> KfTileDecode {
-    decode_frame_tiles_kf_ctx(tiles, cfg, recon_init, None, 0, stop)
+    with_stop_pulse(stop, |pulse| {
+        decode_frame_tiles_kf_pulse(tiles, cfg, recon_init, pulse)
+    })
+}
+
+/// [`decode_frame_tiles_kf`] with a cooperative [`how_far::Pulse`] token.
+pub fn decode_frame_tiles_kf_pulse(
+    tiles: &[TileBytesKf],
+    cfg: &KfTileConfig,
+    recon_init: u16,
+    pulse: Option<&dyn how_far::Pulse>,
+) -> KfTileDecode {
+    decode_frame_tiles_kf_ctx_pulse(tiles, cfg, recon_init, None, 0, pulse)
 }
 
 /// [`decode_frame_tiles_kf`] with an explicit BASE entropy context and the
@@ -3311,6 +3336,28 @@ pub fn decode_frame_tiles_kf_ctx(
     context_update_tile_id: i32,
     stop: Option<&dyn enough::Stop>,
 ) -> KfTileDecode {
+    with_stop_pulse(stop, |pulse| {
+        decode_frame_tiles_kf_ctx_pulse(
+            tiles,
+            cfg,
+            recon_init,
+            base_ctx,
+            context_update_tile_id,
+            pulse,
+        )
+    })
+}
+
+/// [`decode_frame_tiles_kf_ctx`] with a cooperative [`how_far::Pulse`] token.
+pub fn decode_frame_tiles_kf_ctx_pulse(
+    tiles: &[TileBytesKf],
+    cfg: &KfTileConfig,
+    recon_init: u16,
+    base_ctx: Option<&FrameContexts>,
+    context_update_tile_id: i32,
+    pulse: Option<&dyn how_far::Pulse>,
+) -> KfTileDecode {
+    use how_far::prelude::*;
     assert!(!tiles.is_empty(), "at least one tile");
     let mut t = TileKf::new(cfg, recon_init);
     if let Some(b) = base_ctx {
@@ -3321,9 +3368,7 @@ pub fn decode_frame_tiles_kf_ctx(
     for (tile_idx, tb) in tiles.iter().enumerate() {
         // Poll at each tile boundary too (SB-row polling in `decode_one_tile`
         // gives finer granularity within a tile).
-        if let Some(s) = stop
-            && let Err(r) = s.check()
-        {
+        if let Err(r) = pulse.check() {
             t.cancelled = Some(r);
             break;
         }
@@ -3341,7 +3386,7 @@ pub fn decode_frame_tiles_kf_ctx(
             None => KfFrameContext::default_for_qindex(cfg.base_qindex),
         };
         t.start_tile(tb.bounds);
-        t.decode_one_tile(&mut dec, &mut cdfs, stop);
+        t.decode_one_tile(&mut dec, &mut cdfs, pulse);
         if tile_idx as i32 == context_update_tile_id {
             // `*cm->fc = pbi->tile_data[context_update_tile_id].tctx`
             // (decodeframe.c:5489). `txfm_partition` rides the KfFrameContext
@@ -3378,6 +3423,30 @@ pub fn decode_frame_tiles_inter(
     context_update_tile_id: i32,
     stop: Option<&dyn enough::Stop>,
 ) -> KfTileDecode {
+    with_stop_pulse(stop, |pulse| {
+        decode_frame_tiles_inter_pulse(
+            tiles,
+            cfg,
+            inter,
+            recon_init,
+            base_ctx,
+            context_update_tile_id,
+            pulse,
+        )
+    })
+}
+
+/// [`decode_frame_tiles_inter`] with a cooperative [`how_far::Pulse`] token.
+pub fn decode_frame_tiles_inter_pulse(
+    tiles: &[TileBytesKf],
+    cfg: &KfTileConfig,
+    inter: &InterFrameCfg,
+    recon_init: u16,
+    base_ctx: Option<&FrameContexts>,
+    context_update_tile_id: i32,
+    pulse: Option<&dyn how_far::Pulse>,
+) -> KfTileDecode {
+    use how_far::prelude::*;
     assert!(!tiles.is_empty(), "at least one tile");
     let mut t = TileKf::new(cfg, recon_init);
     t.inter = Some(*inter);
@@ -3387,9 +3456,7 @@ pub fn decode_frame_tiles_inter(
     }
     let mut saved: Option<Box<FrameContexts>> = None;
     for (tile_idx, tb) in tiles.iter().enumerate() {
-        if let Some(s) = stop
-            && let Err(r) = s.check()
-        {
+        if let Err(r) = pulse.check() {
             t.cancelled = Some(r);
             break;
         }
@@ -3400,7 +3467,7 @@ pub fn decode_frame_tiles_inter(
             None => KfFrameContext::default_for_qindex(cfg.base_qindex),
         };
         t.start_tile(tb.bounds);
-        t.decode_one_tile(&mut dec, &mut cdfs, stop);
+        t.decode_one_tile(&mut dec, &mut cdfs, pulse);
         if tile_idx as i32 == context_update_tile_id {
             cdfs.txfm_partition = t.txfm_partition;
             let mut fcx = FrameContexts {

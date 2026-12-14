@@ -157,3 +157,12 @@ impl From<StopReason> for DecodeError {
         DecodeError::Cancelled(r)
     }
 }
+
+impl enough::AsStopReason for DecodeError {
+    fn as_stop_reason(&self) -> Option<StopReason> {
+        match self {
+            DecodeError::Cancelled(r) => Some(*r),
+            _ => None,
+        }
+    }
+}

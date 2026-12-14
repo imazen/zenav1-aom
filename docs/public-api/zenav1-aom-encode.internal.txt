@@ -12,22 +12,22 @@
 #   pub modules                                83
 #   pub types (struct/enum/trait/alias)       306
 #   pub consts/statics                        641
-#   free functions                            639
-#   inherent methods                         1024
-#   struct fields                            2045
+#   free functions                            653
+#   inherent methods                         1025
+#   struct fields                            2047
 #   enum variants                             179
 #   re-exports                                  1
-#   trait roster entries (type × trait)      1194
-#   auto-trait-complete types                 283
-#   auto-trait exceptions                      10
+#   trait roster entries (type × trait)      1195
+#   auto-trait-complete types                 279
+#   auto-trait exceptions                      14
 #
 # per-module pub lines:
 #   (root)                           22
-#   aom_encode                     4888
+#   aom_encode                     4905
 #   u16                               4
 #   u8                                4
 
-## items (4882 lines)
+## items (4899 lines)
 
 #[non_exhaustive] pub enum aom_encode::low_complexity_decode::SplitPartitionPenalty
 #[non_exhaustive] pub enum aom_encode::partition_pick::PartitionModeCache
@@ -291,6 +291,7 @@ pub aom_encode::encode_sb::SbEncodeEnv::src_y_frame: &'a [u16]
 pub aom_encode::encode_sb::SbEncodeEnv::ss_x: usize
 pub aom_encode::encode_sb::SbEncodeEnv::ss_y: usize
 pub aom_encode::encode_sb::SbEncodeEnv::ssim: core::option::Option<aom_encode::encode_sb::SsimRdmult<'a>>
+pub aom_encode::encode_sb::SbEncodeEnv::stop: core::option::Option<&'a dyn how_far::pulse::Pulse>
 pub aom_encode::encode_sb::SbEncodeEnv::stride: usize
 pub aom_encode::encode_sb::SbEncodeEnv::tile_col_end: i32
 pub aom_encode::encode_sb::SbEncodeEnv::tile_col_start: i32
@@ -714,6 +715,7 @@ pub aom_encode::intra_rd::IntraSbySearchCfg::pol: &'a aom_encode::tx_search::TxT
 pub aom_encode::intra_rd::IntraSbySearchCfg::qindex: i32
 pub aom_encode::intra_rd::IntraSbySearchCfg::source_variance: u32
 pub aom_encode::intra_rd::IntraSbySearchCfg::speed: i32
+pub aom_encode::intra_rd::IntraSbySearchCfg::stop: core::option::Option<&'a dyn how_far::pulse::Pulse>
 pub aom_encode::intra_rd::IntraSbySearchCfg::top_intra_model_count_allowed: i32
 pub aom_encode::intra_rd::IntraSbySearchCfg::try_palette: bool
 pub aom_encode::intra_rd::IntraSbySearchCfg::winner_mode: core::option::Option<&'a aom_encode::intra_rd::WinnerModeCfg<'a>>
@@ -2973,6 +2975,7 @@ pub fn aom_encode::denoise::DenoiseAndModel::new(i32, usize, f32) -> Self
 pub fn aom_encode::denoise::DenoiseAndModel::run(&mut self, [&[u16]; 3], usize, usize, usize, usize, usize, i32, i32, bool, &mut aom_dsp::entropy::header::FilmGrainParams) -> bool
 pub fn aom_encode::denoise::estimate_film_grain([&[u16]; 3], usize, usize, usize, usize, usize, i32, i32, bool, i32, usize, f32, i32) -> core::option::Option<(aom_dsp::entropy::header::FilmGrainParams, [alloc::vec::Vec<u16>; 3])>
 pub fn aom_encode::denoise::wiener_denoise_2d([&[u16]; 3], [&mut [u16]; 3], usize, usize, [usize; 3], [i32; 2], [&[f32]; 3], usize, i32) -> bool
+pub fn aom_encode::dump_trellis_calls()
 pub fn aom_encode::enc_misc::dropout_qcoeff_num(&mut [i32], &mut [i32], usize, usize, &[i16], i32, i32) -> usize
 pub fn aom_encode::enc_misc::get_intra_cost_penalty(i32, i32, u8) -> i32
 pub fn aom_encode::enc_misc::hash_is_horizontal_perfect(&[u16], usize, usize, usize, usize) -> bool
@@ -3194,6 +3197,7 @@ pub fn aom_encode::inter_frame::derive_lowdelay_p_frame_header(&aom_dsp::entropy
 pub fn aom_encode::inter_frame::derive_lowdelay_video_sequence_header(&aom_encode::key_frame::KeyFrameConfig, f64) -> aom_dsp::entropy::header::SequenceHeaderObu
 pub fn aom_encode::inter_frame::encode_lowdelay_key_with_reference(aom_encode::key_frame::KeyFramePlanes<'_>, &aom_encode::key_frame::KeyFrameConfig, &aom_encode::key_frame::EncodeConfig<'_>, f64, bool) -> core::result::Result<(alloc::vec::Vec<u8>, aom_dsp::entropy::header::FrameHeaderObu, aom_encode::inter_frame::RefFrame), aom_encode::key_frame::KeyFrameError>
 pub fn aom_encode::inter_frame::pack_lowdelay_p(aom_encode::key_frame::KeyFramePlanes<'_>, (usize, usize), (usize, usize), u8, &aom_encode::inter_frame::RefFrame, &mut aom_dsp::entropy::header::FrameHeaderObu, bool, bool, &aom_dsp::entropy::header::LoopfilterHeader, i32, bool, bool, core::option::Option<&aom_encode::low_complexity_decode::FrameOverrides>, bool, core::option::Option<&dyn enough::Stop>) -> core::result::Result<(alloc::vec::Vec<u8>, core::option::Option<aom_encode::inter_frame::RefFrame>), enough::reason::StopReason>
+pub fn aom_encode::inter_frame::pack_lowdelay_p_pulse(aom_encode::key_frame::KeyFramePlanes<'_>, (usize, usize), (usize, usize), u8, &aom_encode::inter_frame::RefFrame, &mut aom_dsp::entropy::header::FrameHeaderObu, bool, bool, &aom_dsp::entropy::header::LoopfilterHeader, i32, bool, bool, core::option::Option<&aom_encode::low_complexity_decode::FrameOverrides>, bool, core::option::Option<&dyn how_far::pulse::Pulse>) -> core::result::Result<(alloc::vec::Vec<u8>, core::option::Option<aom_encode::inter_frame::RefFrame>), enough::reason::StopReason>
 pub fn aom_encode::inter_frame::pack_lowdelay_p_tile(aom_encode::key_frame::KeyFramePlanes<'_>, (usize, usize), (usize, usize), u8, &aom_encode::inter_frame::RefFrame, &mut aom_dsp::entropy::header::FrameHeaderObu, bool, bool, &aom_dsp::entropy::header::LoopfilterHeader, i32, bool, bool, core::option::Option<&aom_encode::low_complexity_decode::FrameOverrides>) -> alloc::vec::Vec<u8>
 pub fn aom_encode::inter_fullpel::ObmcSubpelResult::assert_fields_are_eq(&self)
 pub fn aom_encode::inter_fullpel::ObmcSubpelResult::clone(&self) -> aom_encode::inter_fullpel::ObmcSubpelResult
@@ -3362,7 +3366,7 @@ pub fn aom_encode::intra_uv_rd::is_diagonal_mode(i32) -> bool
 pub fn aom_encode::intra_uv_rd::plane_px_dims(usize, usize, usize) -> (i32, i32)
 pub fn aom_encode::intra_uv_rd::plane_sign_to_joint_sign(usize, i32, i32) -> i32
 pub fn aom_encode::intra_uv_rd::rd_pick_intra_angle_sbuv(&aom_encode::intra_uv_rd::UvRdEnv<'_>, &mut [u16], &mut [u16], usize, i32, i64, &aom_encode::mode_costs::IntraModeCosts, &aom_encode::tx_search::TxTypeSearchPolicy, &aom_encode::intra_uv_rd::UvLoopPolicy, &mut aom_encode::tx_search::IntraTxScratch) -> core::option::Option<(i32, i32, i64, bool, i64)>
-pub fn aom_encode::intra_uv_rd::rd_pick_intra_sbuv_mode(&aom_encode::intra_uv_rd::UvRdEnv<'_>, &mut [u16], &mut [u16], &mut aom_dsp::intra::cfl::CflCtx, usize, bool, &[[i32; 14]; 13], &aom_encode::mode_costs::IntraModeCosts, &aom_encode::mode_costs::CflCosts, &aom_encode::tx_search::TxTypeSearchPolicy, &aom_encode::intra_uv_rd::UvLoopPolicy, core::option::Option<&aom_encode::palette_search::UvPaletteArgs<'_>>) -> (aom_encode::intra_uv_rd::UvModeResult, alloc::vec::Vec<aom_encode::intra_uv_rd::UvModeVisit>)
+pub fn aom_encode::intra_uv_rd::rd_pick_intra_sbuv_mode(&aom_encode::intra_uv_rd::UvRdEnv<'_>, &mut [u16], &mut [u16], &mut aom_dsp::intra::cfl::CflCtx, usize, bool, &[[i32; 14]; 13], &aom_encode::mode_costs::IntraModeCosts, &aom_encode::mode_costs::CflCosts, &aom_encode::tx_search::TxTypeSearchPolicy, &aom_encode::intra_uv_rd::UvLoopPolicy, core::option::Option<&aom_encode::palette_search::UvPaletteArgs<'_>>, core::option::Option<&dyn how_far::pulse::Pulse>) -> (aom_encode::intra_uv_rd::UvModeResult, alloc::vec::Vec<aom_encode::intra_uv_rd::UvModeVisit>)
 pub fn aom_encode::intra_uv_rd::txfm_rd_in_plane_uv(&aom_encode::intra_uv_rd::UvRdEnv<'_>, &mut [u16], usize, usize, i32, core::option::Option<&mut aom_encode::intra_uv_rd::CflPredict<'_>>, usize, i64, i64, &aom_encode::tx_search::TxTypeSearchPolicy, &mut aom_encode::tx_search::IntraTxScratch) -> core::option::Option<(aom_encode::tx_search::RdStats, aom_encode::tx_search::TxbWinners)>
 pub fn aom_encode::intra_uv_rd::txfm_rd_in_plane_uv_p(&aom_encode::intra_uv_rd::UvRdEnv<'_>, &mut [u16], usize, usize, i32, core::option::Option<&mut aom_encode::intra_uv_rd::CflPredict<'_>>, usize, i64, i64, &aom_encode::tx_search::TxTypeSearchPolicy, core::option::Option<&aom_encode::intra_uv_rd::PaletteUvPred<'_>>, &mut aom_encode::tx_search::IntraTxScratch) -> core::option::Option<(aom_encode::tx_search::RdStats, aom_encode::tx_search::TxbWinners)>
 pub fn aom_encode::intra_uv_rd::txfm_uvrd(&aom_encode::intra_uv_rd::UvRdEnv<'_>, &mut [u16], &mut [u16], usize, i32, i64, &aom_encode::tx_search::TxTypeSearchPolicy, &mut aom_encode::tx_search::IntraTxScratch) -> core::option::Option<(aom_encode::tx_search::RdStats, aom_encode::tx_search::TxbWinners, aom_encode::tx_search::TxbWinners)>
@@ -3419,7 +3423,9 @@ pub fn aom_encode::key_frame::KeyFrameMode::assert_fields_are_eq(&self)
 pub fn aom_encode::key_frame::QualityTools::assert_fields_are_eq(&self)
 pub fn aom_encode::key_frame::TrellisMode::assert_fields_are_eq(&self)
 pub fn aom_encode::key_frame::Tune::assert_fields_are_eq(&self)
+pub fn aom_encode::key_frame::derive_frame_header(&aom_encode::key_frame::KeyFrameConfig, &aom_dsp::entropy::header::SequenceHeaderObu, &aom_encode::screen_detect::ScreenContentDecision, aom_dsp::entropy::header::TileInfoHeader) -> aom_dsp::entropy::header::FrameHeaderObu
 pub fn aom_encode::key_frame::encode_lowdelay_good_key_frame(aom_encode::key_frame::KeyFramePlanes<'_>, &aom_encode::key_frame::KeyFrameConfig, &aom_encode::key_frame::EncodeConfig<'_>, f64, bool) -> core::result::Result<alloc::vec::Vec<u8>, aom_encode::key_frame::KeyFrameError>
+pub fn aom_encode::key_frame::txb_split_count(&[aom_encode::encode_sb::SbTree], i32, i32, i32, i32, usize) -> u32
 pub fn aom_encode::lf_search::LfSearchFrame<'_, u16>::as_lowbd<'b>(&'b self, &'b aom_encode::lf_search::LfSearchFrameU8Bufs) -> aom_encode::lf_search::LfSearchFrame<'b, u8>
 pub fn aom_encode::lf_search::LfSearchFrame<'_, u16>::stage_lowbd(&self) -> aom_encode::lf_search::LfSearchFrameU8Bufs
 pub fn aom_encode::lf_search::LfSearchFrame<'a, P>::clone(&self) -> aom_encode::lf_search::LfSearchFrame<'a, P>
@@ -3434,6 +3440,10 @@ pub fn aom_encode::lf_search::frame_lf_sharpness(bool, bool, i32, bool, i32) -> 
 pub fn aom_encode::lf_search::pick_filter_level<P: aom_encode::lf_search::LfTrialPixel>(&aom_encode::lf_search::LfSearchFrame<'_, P>, bool, i32, bool) -> aom_encode::lf_search::LoopFilterLevels
 pub fn aom_encode::lf_search::pick_filter_level_from_q(i32, u8, bool, i32) -> aom_encode::lf_search::LoopFilterLevels
 pub fn aom_encode::lf_search::pick_filter_level_mt<P: aom_encode::lf_search::LfTrialPixel>(&aom_encode::lf_search::LfSearchFrame<'_, P>, bool, i32, bool, usize) -> aom_encode::lf_search::LoopFilterLevels
+pub fn aom_encode::lf_search::pick_filter_level_mt_pulse<P: aom_encode::lf_search::LfTrialPixel>(&aom_encode::lf_search::LfSearchFrame<'_, P>, bool, i32, bool, usize, core::option::Option<&dyn how_far::pulse::Pulse>) -> core::result::Result<aom_encode::lf_search::LoopFilterLevels, enough::reason::StopReason>
+pub fn aom_encode::lf_search::pick_filter_level_mt_stop<P: aom_encode::lf_search::LfTrialPixel>(&aom_encode::lf_search::LfSearchFrame<'_, P>, bool, i32, bool, usize, core::option::Option<&dyn enough::Stop>) -> core::result::Result<aom_encode::lf_search::LoopFilterLevels, enough::reason::StopReason>
+pub fn aom_encode::lf_search::pick_filter_level_pulse<P: aom_encode::lf_search::LfTrialPixel>(&aom_encode::lf_search::LfSearchFrame<'_, P>, bool, i32, bool, core::option::Option<&dyn how_far::pulse::Pulse>) -> core::result::Result<aom_encode::lf_search::LoopFilterLevels, enough::reason::StopReason>
+pub fn aom_encode::lf_search::pick_filter_level_stop<P: aom_encode::lf_search::LfTrialPixel>(&aom_encode::lf_search::LfSearchFrame<'_, P>, bool, i32, bool, core::option::Option<&dyn enough::Stop>) -> core::result::Result<aom_encode::lf_search::LoopFilterLevels, enough::reason::StopReason>
 pub fn aom_encode::lf_search::sse_plane(&[u16], usize, &[u16], usize, usize, usize) -> i64
 pub fn aom_encode::lf_search::stamp_lf_delta_lf(&mut [aom_dsp::loopfilter::frame::LfMi], &[i32], i32, i32, i32, i32)
 pub fn aom_encode::low_complexity_decode::FrameOverrides::clone(&self) -> aom_encode::low_complexity_decode::FrameOverrides
@@ -3608,8 +3618,11 @@ pub fn aom_encode::pack::pack_sb(&mut aom_dsp::entropy::enc::OdEcEnc, &aom_encod
 pub fn aom_encode::pack::pack_tile(&mut aom_dsp::entropy::enc::OdEcEnc, &aom_encode::encode_sb::SbEncodeEnv<'_>, &aom_encode::partition_pick::PickFrameCfg<'_>, &aom_encode::pack::PackCfg, &mut aom_dsp::entropy::partition::KfFrameContext, &mut [u16], &mut [u16], &mut [u16], i32, i32, i32, i32, i32, usize) -> alloc::vec::Vec<aom_encode::encode_sb::SbTree>
 pub fn aom_encode::pack::pack_tile_from_trees(&mut aom_dsp::entropy::enc::OdEcEnc, &aom_encode::encode_sb::SbEncodeEnv<'_>, &aom_encode::partition_pick::PickFrameCfg<'_>, &aom_encode::pack::PackCfg, &mut aom_dsp::entropy::partition::KfFrameContext, &mut [u16], &mut [u16], &mut [u16], &mut [aom_encode::encode_sb::SbTree], i32, i32, i32, i32, i32, usize, core::option::Option<aom_encode::pack::CdefPackState>)
 pub fn aom_encode::pack::pack_tile_from_trees_lr(&mut aom_dsp::entropy::enc::OdEcEnc, &aom_encode::encode_sb::SbEncodeEnv<'_>, &aom_encode::partition_pick::PickFrameCfg<'_>, &aom_encode::pack::PackCfg, &mut aom_dsp::entropy::partition::KfFrameContext, &mut [u16], &mut [u16], &mut [u16], &mut [aom_encode::encode_sb::SbTree], i32, i32, i32, i32, i32, usize, core::option::Option<aom_encode::pack::CdefPackState>, core::option::Option<&aom_encode::pack::LrPackParams<'_>>, core::option::Option<&mut aom_encode::inter_costs::InterFrameCdfs>, core::option::Option<&dyn enough::Stop>) -> core::result::Result<(), enough::reason::StopReason>
+pub fn aom_encode::pack::pack_tile_from_trees_lr_pulse(&mut aom_dsp::entropy::enc::OdEcEnc, &aom_encode::encode_sb::SbEncodeEnv<'_>, &aom_encode::partition_pick::PickFrameCfg<'_>, &aom_encode::pack::PackCfg, &mut aom_dsp::entropy::partition::KfFrameContext, &mut [u16], &mut [u16], &mut [u16], &mut [aom_encode::encode_sb::SbTree], i32, i32, i32, i32, i32, usize, core::option::Option<aom_encode::pack::CdefPackState>, core::option::Option<&aom_encode::pack::LrPackParams<'_>>, core::option::Option<&mut aom_encode::inter_costs::InterFrameCdfs>, core::option::Option<&dyn how_far::pulse::Pulse>) -> core::result::Result<(), enough::reason::StopReason>
 pub fn aom_encode::pack::pack_tile_lr(&mut aom_dsp::entropy::enc::OdEcEnc, &aom_encode::encode_sb::SbEncodeEnv<'_>, &aom_encode::partition_pick::PickFrameCfg<'_>, &aom_encode::pack::PackCfg, &mut aom_dsp::entropy::partition::KfFrameContext, &mut [u16], &mut [u16], &mut [u16], i32, i32, i32, i32, i32, usize, core::option::Option<&aom_encode::pack::LrPackParams<'_>>, core::option::Option<&mut aom_encode::inter_costs::InterFrameCdfs>) -> alloc::vec::Vec<aom_encode::encode_sb::SbTree>
+pub fn aom_encode::pack::pack_tile_lr_pulse<'a>(&mut aom_dsp::entropy::enc::OdEcEnc, &aom_encode::encode_sb::SbEncodeEnv<'a>, &aom_encode::partition_pick::PickFrameCfg<'_>, &aom_encode::pack::PackCfg, &mut aom_dsp::entropy::partition::KfFrameContext, &mut [u16], &mut [u16], &mut [u16], i32, i32, i32, i32, i32, usize, core::option::Option<&aom_encode::pack::LrPackParams<'_>>, core::option::Option<&mut aom_encode::inter_costs::InterFrameCdfs>, core::option::Option<&'a dyn how_far::pulse::Pulse>, core::option::Option<([i8; 8], &mut alloc::vec::Vec<aom_dsp::entropy::motion_field::MvRefCell>)>) -> core::result::Result<alloc::vec::Vec<aom_encode::encode_sb::SbTree>, enough::reason::StopReason>
 pub fn aom_encode::pack::pack_tile_lr_stop(&mut aom_dsp::entropy::enc::OdEcEnc, &aom_encode::encode_sb::SbEncodeEnv<'_>, &aom_encode::partition_pick::PickFrameCfg<'_>, &aom_encode::pack::PackCfg, &mut aom_dsp::entropy::partition::KfFrameContext, &mut [u16], &mut [u16], &mut [u16], i32, i32, i32, i32, i32, usize, core::option::Option<&aom_encode::pack::LrPackParams<'_>>, core::option::Option<&mut aom_encode::inter_costs::InterFrameCdfs>, core::option::Option<&dyn enough::Stop>, core::option::Option<([i8; 8], &mut alloc::vec::Vec<aom_dsp::entropy::motion_field::MvRefCell>)>) -> core::result::Result<alloc::vec::Vec<aom_encode::encode_sb::SbTree>, enough::reason::StopReason>
+pub fn aom_encode::pack::pack_tile_pulse(&mut aom_dsp::entropy::enc::OdEcEnc, &aom_encode::encode_sb::SbEncodeEnv<'_>, &aom_encode::partition_pick::PickFrameCfg<'_>, &aom_encode::pack::PackCfg, &mut aom_dsp::entropy::partition::KfFrameContext, &mut [u16], &mut [u16], &mut [u16], i32, i32, i32, i32, i32, usize, core::option::Option<&dyn how_far::pulse::Pulse>) -> core::result::Result<alloc::vec::Vec<aom_encode::encode_sb::SbTree>, enough::reason::StopReason>
 pub fn aom_encode::pack::pack_tile_stop(&mut aom_dsp::entropy::enc::OdEcEnc, &aom_encode::encode_sb::SbEncodeEnv<'_>, &aom_encode::partition_pick::PickFrameCfg<'_>, &aom_encode::pack::PackCfg, &mut aom_dsp::entropy::partition::KfFrameContext, &mut [u16], &mut [u16], &mut [u16], i32, i32, i32, i32, i32, usize, core::option::Option<&dyn enough::Stop>) -> core::result::Result<alloc::vec::Vec<aom_encode::encode_sb::SbTree>, enough::reason::StopReason>
 pub fn aom_encode::palette_search::PaletteUvInfo::assert_fields_are_eq(&self)
 pub fn aom_encode::palette_search::PaletteUvInfo::clone(&self) -> aom_encode::palette_search::PaletteUvInfo
@@ -3635,6 +3648,7 @@ pub fn aom_encode::palette_search::palette_y_extra_rate(&aom_encode::tx_search::
 pub fn aom_encode::palette_search::rd_pick_palette_intra_sbuv(&aom_encode::intra_uv_rd::UvRdEnv<'_>, &mut [u16], &mut [u16], &aom_encode::palette_search::UvPaletteArgs<'_>, &aom_encode::mode_costs::IntraModeCosts, &mut aom_encode::intra_uv_rd::UvModeResult)
 pub fn aom_encode::palette_search::rd_pick_palette_intra_sby(&mut aom_encode::tx_search::TxfmYrdEnv<'_>, &mut [u16], &aom_encode::palette_search::PaletteSearchArgs<'_>, &mut i64, &mut core::option::Option<aom_encode::intra_rd::IntraSbyBest>, &mut alloc::vec::Vec<aom_encode::intra_rd::WinnerModeEntry>) -> bool
 pub fn aom_encode::palette_search::remove_duplicates(&mut [i16], usize) -> usize
+pub fn aom_encode::params::AomParams::assert_fields_are_eq(&self)
 pub fn aom_encode::part4_prune::predict_4partition_prune(usize, i32, i64, [[i64; 2]; 2], [i64; 4], u32, [u32; 4], [u32; 4], usize, i32, bool, bool) -> (bool, bool)
 pub fn aom_encode::partition::PartRdStats::assert_fields_are_eq(&self)
 pub fn aom_encode::partition::PartRdStats::clone(&self) -> aom_encode::partition::PartRdStats
@@ -3755,6 +3769,8 @@ pub fn aom_encode::pickcdef::CdefSearchResult::clone(&self) -> aom_encode::pickc
 pub fn aom_encode::pickcdef::CdefSearchResult::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn aom_encode::pickcdef::av1_cdef_search(&aom_encode::pickcdef::CdefSearchFrame<'_>, i32) -> aom_encode::pickcdef::CdefSearchResult
 pub fn aom_encode::pickcdef::av1_cdef_search_adaptive(&aom_encode::pickcdef::CdefSearchFrame<'_>, i32, core::option::Option<aom_encode::pickcdef::CdefAdaptive>) -> aom_encode::pickcdef::CdefSearchResult
+pub fn aom_encode::pickcdef::av1_cdef_search_adaptive_pulse(&aom_encode::pickcdef::CdefSearchFrame<'_>, i32, core::option::Option<aom_encode::pickcdef::CdefAdaptive>, core::option::Option<&dyn how_far::pulse::Pulse>) -> core::result::Result<aom_encode::pickcdef::CdefSearchResult, enough::reason::StopReason>
+pub fn aom_encode::pickcdef::av1_cdef_search_adaptive_stop(&aom_encode::pickcdef::CdefSearchFrame<'_>, i32, core::option::Option<aom_encode::pickcdef::CdefAdaptive>, core::option::Option<&dyn enough::Stop>) -> core::result::Result<aom_encode::pickcdef::CdefSearchResult, enough::reason::StopReason>
 pub fn aom_encode::pickcdef::av1_pick_cdef_from_qp(i32, i32, u8, i32, bool, bool, bool) -> aom_encode::pickcdef::CdefSearchResult
 pub fn aom_encode::pickcdef::get_cdef_filter_strengths(i32, i32) -> (i32, i32)
 pub fn aom_encode::prune_tx_2d::prune_tx_2d(&[i16], usize, usize, usize, usize, u16) -> core::option::Option<aom_encode::prune_tx_2d::PruneTx2dResult>
@@ -4296,6 +4312,7 @@ pub fn aom_encode::tpl_model::TplTxfmStats::default() -> Self
 pub fn aom_encode::tpl_model::TplTxfmStats::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn aom_encode::tpl_model::TplTxfmStats::init(&mut self)
 pub fn aom_encode::tpl_model::analyze_single_reference_frame(&aom_encode::inter_frame::RefFrame, [core::option::Option<(&aom_encode::inter_frame::RefFrame, &aom_encode::inter_frame::RefFrame)>; 7], &aom_encode::tpl_model::TplAnalysisConfig, core::option::Option<&dyn enough::Stop>) -> core::result::Result<(aom_encode::tpl_model::TplDepFrame, aom_encode::inter_frame::RefFrame), enough::reason::StopReason>
+pub fn aom_encode::tpl_model::analyze_single_reference_frame_pulse(&aom_encode::inter_frame::RefFrame, [core::option::Option<(&aom_encode::inter_frame::RefFrame, &aom_encode::inter_frame::RefFrame)>; 7], &aom_encode::tpl_model::TplAnalysisConfig, core::option::Option<&dyn how_far::pulse::Pulse>) -> core::result::Result<(aom_encode::tpl_model::TplDepFrame, aom_encode::inter_frame::RefFrame), enough::reason::StopReason>
 pub fn aom_encode::tpl_model::coded_to_superres_mi(i32, i32) -> i32
 pub fn aom_encode::tpl_model::compare_sad(i32, i32) -> core::cmp::Ordering
 pub fn aom_encode::tpl_model::delta_rate_cost(i64, i64, i64, i32) -> i64
@@ -4912,7 +4929,7 @@ pub type aom_encode::tx_search::TxbWinners = smallvec::SmallVec<[aom_encode::tx_
 pub type aom_encode::var_part::Leaf8x8 = (u32, i32)
 pub use aom_encode::intrabc_search::DEFAULT_TXFM_PARTITION_CDF
 
-## trait impls (263 types)
+## trait impls (264 types)
 
 aom_encode::BlockContext<'a>: TrivialClone
 aom_encode::OptimizeInputs<'a>: TrivialClone
@@ -5052,6 +5069,7 @@ aom_encode::pack::CdefPackState: Clone, Debug
 aom_encode::pack::PackCfg: Clone, Copy, Debug, TrivialClone
 aom_encode::palette_search::PaletteUvInfo: Clone, Debug, Eq, PartialEq
 aom_encode::palette_search::PaletteYInfo: Clone, Debug, Eq, PartialEq
+aom_encode::params::AomParams: TrivialClone
 aom_encode::partition::PartRdStats: Clone, Copy, Debug, Eq, PartialEq, TrivialClone
 aom_encode::partition::PartTree: Clone, Debug, Eq, PartialEq
 aom_encode::partition_pick::FrameSizeSf: Clone, Copy, Debug, Default, Eq, PartialEq, TrivialClone
@@ -5180,9 +5198,13 @@ u8: aom_encode::lf_search::LfTrialPixel, aom_encode::temporal_filter::TfPixel, a
 
 ## auto traits
 
-283 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+279 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+aom_encode::encode_sb::SbEncodeEnv<'a>: !RefUnwindSafe !UnwindSafe
 aom_encode::encode_sb::TileCtxState: !Freeze !RefUnwindSafe !Sync
 aom_encode::inter_pred_enc::PixelsMut<'a>: !UnwindSafe
+aom_encode::inter_rd::InterLeafArgs<'a>: !RefUnwindSafe !UnwindSafe
+aom_encode::inter_rd::InterTransformSearch<'a>: !RefUnwindSafe !UnwindSafe
+aom_encode::intra_rd::IntraSbySearchCfg<'a>: !RefUnwindSafe !UnwindSafe
 aom_encode::intra_uv_rd::CflPredict<'a>: !UnwindSafe
 aom_encode::intrabc_search::IntrabcLeafArgs<'a>: !RefUnwindSafe !Send !Sync !UnwindSafe
 aom_encode::lf_search::LfSearchFrame<'a, P>: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe

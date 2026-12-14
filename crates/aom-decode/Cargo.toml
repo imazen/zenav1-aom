@@ -1,11 +1,12 @@
 [package]
 name = "zenav1-aom-decode"
-version = "0.0.1"
+version.workspace = true
 edition = "2024"
+rust-version.workspace = true
 license.workspace = true
 # Inherited so the optional `whereat` feature can link located errors to the repo.
 repository.workspace = true
-description = "Decoder composition layer for aom-rs: KEY-frame luma tile reconstruction driver (partition walk + per-leaf mode-info/coeff decode + intra predict + inverse transform), roundtrip-pinned to the byte-identical-to-C writers."
+description = "Pure-Rust AV1 decoder tested against libaom v3.15.3: tile reconstruction, intra/inter prediction, inverse transform, deblock, CDEF, loop restoration, superres, and film grain."
 readme = "README.md"
 keywords = ["av1", "libaom", "decoder", "avif", "video"]
 categories = ["multimedia::encoding", "multimedia::video", "compression"]
@@ -13,13 +14,17 @@ categories = ["multimedia::encoding", "multimedia::video", "compression"]
 # Keep snapshot docs, the apidoc runner and repo-local session files
 # out of the published crate.
 exclude = [
-    "docs/",
-    "apidoc/",
-    "CLAUDE.md",
-    "FEEDBACK.md",
-    ".claude/",
-    ".github/",
-    "justfile",
+    "/tests/**",
+    "/examples/**",
+    "/benches/**",
+    "/docs/**",
+    "/apidoc/**",
+    "/AGENTS.md",
+    "/CLAUDE.md",
+    "/FEEDBACK.md",
+    "/.claude/**",
+    "/.github/**",
+    "/justfile",
 ]
 [lib]
 # Short lib name kept after the package rename to zenav1-aom-decode.
@@ -29,14 +34,16 @@ name = "aom_decode"
 # Consolidated DSP/entropy kernels (was: aom-cdef/entropy/inter/intra/loopfilter/
 # quant/recon/restore/transform/txb — folded into aom-dsp per GitHub #2).
 zenav1-aom-dsp = { path = "../aom-dsp", version = "0.0.1", default-features = false }
-# Cooperative cancellation (stop token) — zero-dep, no_std; threaded through the
-# `*_with` decode entries and polled at SB-row / tile / frame boundaries.
-enough = "0.4.4"
+# Cooperative cancellation and progress (`how_far::Pulse` is a superset of
+# `enough::Stop`) — threaded through the `*_with` decode entries and polled at
+# SB-row / tile / post-filter / frame boundaries.
+enough = "0.4.5"
+how-far = "0.1.0"
 # Optional source-location tracking for decode errors (default off). When on,
 # the `*_at` entries return `whereat::At<DecodeError>` linking the failure to
 # this crate + commit + decode-boundary location.
 whereat = { version = "0.1.5", optional = true }
-zenpixels = { version = "0.5.0", optional = true, default-features = false }
+zenpixels = { version = ">=0.6.0, <0.7.0", optional = true, default-features = false }
 
 [features]
 zenpixels = ["dep:zenpixels", "dep:whereat"]

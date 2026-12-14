@@ -626,6 +626,7 @@ fn attempt_case_content_uv_sep(
     // speed-0 policy (the GOOD setter is out of the all-intra slice).
     let sf = SpeedFeatures::set_allintra(speed, p.allow_screen_content_tools, false);
     let env = SbEncodeEnv {
+        stop: None,
         ref_frame: None,
         do_border_pad: false,
         sb_size: SB,

@@ -369,6 +369,7 @@ fn localize_mono(
     let src_v_strided = vec![0u16; stride * (h + 4)];
 
     let env = SbEncodeEnv {
+        stop: None,
         ref_frame: None,
         do_border_pad: false,
         sb_size: SB,

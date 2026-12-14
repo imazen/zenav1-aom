@@ -5,9 +5,9 @@ use std::borrow::Cow;
 
 use whereat::{At, at};
 use zenpixels::{
-    BitPacking, ChannelOrder, ChromaSiting, Cicp, CicpTag, CodePlane, ColorSpace,
-    MatrixCoefficients, Orientation, PixelView, PlanarView, PlaneComponents, PlaneFormat,
-    PlaneRole, PlaneView, SampleType, SignalRange,
+    BitPacking, ChannelOrder, ChromaSiting, Cicp, CicpTag, ColorSpace, MatrixCoefficients,
+    Orientation, PixelFormat, PixelView, PlanarView, PlaneRole, PlaneView, SampleEncoding,
+    SampleType, SignalRange,
 };
 
 use crate::key_frame::{
@@ -119,47 +119,132 @@ pub(crate) fn prepare_planar<'a, 's>(
 }
 
 #[derive(Clone, Copy)]
+enum ChannelSource<'a> {
+    Plane(PlaneView<'a>),
+    Packed {
+        view: &'a PixelView<'a>,
+        encoding: SampleEncoding,
+        components: usize,
+    },
+}
+
+#[derive(Clone, Copy)]
 struct Channel<'a> {
-    plane: PlaneView<'a>,
+    source: ChannelSource<'a>,
     component: usize,
 }
 
-impl<'a> Channel<'a> {
-    fn depth(self) -> Result<u8, KeyFrameError> {
-        let bits = self.codes()?.encoding().code_bits();
-        if !matches!(bits, 8 | 10 | 12) {
-            return Err(KeyFrameError::Unsupported(
-                "zenpixels AV1 code depth must be 8, 10 or 12",
-            ));
+fn sample_encoding_for(sample: SampleType, packing: BitPacking) -> Option<SampleEncoding> {
+    if !matches!(sample, SampleType::U8 | SampleType::U16) {
+        return None;
+    }
+    let storage_bits = sample.bits();
+    let (code_bits, bit_shift) = match packing {
+        BitPacking::Full => (storage_bits, 0),
+        BitPacking::Lsb { bits } => (bits.get(), 0),
+        BitPacking::Msb { bits } => {
+            let b = bits.get();
+            if b > storage_bits {
+                return None;
+            }
+            (b, storage_bits - b)
         }
-        Ok(bits)
+        BitPacking::Shifted { bits, shift } => (bits.get(), shift.get()),
+        _ => return None,
+    };
+    SampleEncoding::new(sample, code_bits, bit_shift).ok()
+}
+
+impl<'a> Channel<'a> {
+    fn width(self) -> usize {
+        match self.source {
+            ChannelSource::Plane(plane) => plane.width() as usize,
+            ChannelSource::Packed { view, .. } => view.width() as usize,
+        }
     }
 
-    fn codes(self) -> Result<CodePlane<'a>, KeyFrameError> {
-        self.plane.as_code_plane(self.component).map_err(|_| {
-            KeyFrameError::Unsupported("zenpixels channel is not an integer code plane")
-        })
+    fn height(self) -> usize {
+        match self.source {
+            ChannelSource::Plane(plane) => plane.height() as usize,
+            ChannelSource::Packed { view, .. } => view.height() as usize,
+        }
+    }
+
+    fn encoding(self) -> Result<SampleEncoding, KeyFrameError> {
+        let enc = match self.source {
+            ChannelSource::Plane(plane) => {
+                let format = plane.format();
+                if self.component >= usize::from(format.components()) {
+                    return Err(KeyFrameError::Unsupported(
+                        "zenpixels channel is not an integer code plane",
+                    ));
+                }
+                sample_encoding_for(format.sample(), format.packing())
+            }
+            ChannelSource::Packed { encoding, .. } => Some(encoding),
+        };
+        enc.ok_or(KeyFrameError::Unsupported(
+            "zenpixels channel is not an integer code plane",
+        ))
+    }
+
+    fn depth(self) -> Result<u8, KeyFrameError> {
+        av1_depth(self.encoding()?.code_bits())
     }
 
     fn borrow_u16(
         self,
         bits: u8,
         opts: &EncodeConfig<'_>,
-    ) -> Result<Option<&'a [u16]>, KeyFrameError> {
-        let format = self.plane.format();
-        if format.components() != 1
-            || format.sample() != SampleType::U16
-            || !matches!(format.packing(), BitPacking::Lsb { .. })
-        {
-            return Ok(None);
-        }
-        let Ok(samples) = bytemuck::try_cast_slice::<u8, u16>(self.plane.data()) else {
-            return Ok(None);
+    ) -> Result<Option<(&'a [u16], usize)>, KeyFrameError> {
+        let (samples, stride, width, height) = match self.source {
+            ChannelSource::Plane(plane) => {
+                let format = plane.format();
+                if format.components() != 1
+                    || format.sample() != SampleType::U16
+                    || !matches!(format.packing(), BitPacking::Lsb { .. })
+                {
+                    return Ok(None);
+                }
+                let Ok(Some((samples, stride))) = plane.as_strided_samples::<u16>() else {
+                    return Ok(None);
+                };
+                (
+                    samples,
+                    stride,
+                    plane.width() as usize,
+                    plane.height() as usize,
+                )
+            }
+            ChannelSource::Packed {
+                view, components, ..
+            } => {
+                let layout = view.format().layout();
+                if components != 1
+                    || layout.sample() != SampleType::U16
+                    || !matches!(layout.packing(), BitPacking::Lsb { .. })
+                {
+                    return Ok(None);
+                }
+                let Some((bytes, stride_bytes)) = view.as_strided() else {
+                    return Ok(None);
+                };
+                if stride_bytes % size_of::<u16>() != 0 {
+                    return Ok(None);
+                }
+                let Ok(samples) = bytemuck::try_cast_slice::<u8, u16>(bytes) else {
+                    return Ok(None);
+                };
+                (
+                    samples,
+                    stride_bytes / size_of::<u16>(),
+                    view.width() as usize,
+                    view.height() as usize,
+                )
+            }
         };
-        let stride = self.plane.stride_bytes() / size_of::<u16>();
-        let width = self.plane.width() as usize;
         let limit = 1u16 << bits;
-        for row in 0..self.plane.height() as usize {
+        for row in 0..height {
             opts.check_stop()?;
             if samples[row * stride..row * stride + width]
                 .iter()
@@ -169,8 +254,135 @@ impl<'a> Channel<'a> {
                 return Ok(None);
             }
         }
-        Ok(Some(samples))
+        Ok(Some((samples, stride)))
     }
+
+    fn read_u16_plane(self, opts: &EncodeConfig<'_>) -> Result<Vec<u16>, KeyFrameError> {
+        let width = self.width();
+        let height = self.height();
+        let mut samples = reserve_samples(width, height)?;
+        samples.resize(width * height, 0);
+        if let ChannelSource::Plane(plane) = self.source
+            && let Ok(codes) = plane.as_code_plane(self.component)
+        {
+            for (y, row) in samples.chunks_exact_mut(width).enumerate() {
+                opts.check_stop()?;
+                codes
+                    .read_codes(0, y, row)
+                    .map_err(|_| KeyFrameError::InternalInvariant("validated zenpixels row"))?;
+            }
+            return Ok(samples);
+        }
+        let enc = self.encoding()?;
+        let shift = enc.bit_shift();
+        let mask = ((1u32 << enc.code_bits()) - 1) as u16;
+        let (rows, components) = match self.source {
+            ChannelSource::Plane(plane) => (plane.rows(), usize::from(plane.format().components())),
+            ChannelSource::Packed {
+                view, components, ..
+            } => (view.rows(), components),
+        };
+        let comp = self.component;
+        match enc.storage() {
+            SampleType::U8 => {
+                for (src_row, dst_row) in rows.zip(samples.chunks_exact_mut(width)) {
+                    opts.check_stop()?;
+                    for (x, dst) in dst_row.iter_mut().enumerate() {
+                        let raw = u16::from(src_row[x * components + comp]);
+                        *dst = (raw >> shift) & mask;
+                    }
+                }
+            }
+            SampleType::U16 => {
+                for (src_row, dst_row) in rows.zip(samples.chunks_exact_mut(width)) {
+                    opts.check_stop()?;
+                    for (x, dst) in dst_row.iter_mut().enumerate() {
+                        let off = (x * components + comp) * size_of::<u16>();
+                        let raw = u16::from_ne_bytes([src_row[off], src_row[off + 1]]);
+                        *dst = (raw >> shift) & mask;
+                    }
+                }
+            }
+            _ => {
+                return Err(KeyFrameError::Unsupported(
+                    "zenpixels channel is not an integer code plane",
+                ));
+            }
+        }
+        Ok(samples)
+    }
+}
+
+struct PackedFormat {
+    encoding: SampleEncoding,
+    monochrome: bool,
+    components: usize,
+    order: [Option<usize>; 3],
+    color: ColorDescription,
+}
+
+impl PackedFormat {
+    fn new(format: &PixelFormat, mut color: ColorDescription) -> Result<Self, KeyFrameError> {
+        let layout = format.layout();
+        let (monochrome, components, order) = match layout.order() {
+            ChannelOrder::Gray => (true, 1usize, [Some(0), None, None]),
+            ChannelOrder::Rgb => (false, 3usize, [Some(1), Some(2), Some(0)]),
+            ChannelOrder::Bgr => (false, 3usize, [Some(1), Some(0), Some(2)]),
+            _ => {
+                return Err(KeyFrameError::Unsupported(
+                    "zenpixels packed input must be gray, RGB or BGR",
+                ));
+            }
+        };
+        let encoding = sample_encoding_for(layout.sample(), layout.packing())
+            .ok_or(KeyFrameError::Unsupported("zenpixels packed sample layout"))?;
+        av1_depth(encoding.code_bits())?;
+        let space = format.color();
+        apply_color_space(space, &mut color, monochrome)?;
+        if let Some(range) = space.range() {
+            color.full_range = range == SignalRange::Full;
+        }
+        if !monochrome {
+            color.matrix_coefficients = 0;
+        }
+        Ok(Self {
+            encoding,
+            monochrome,
+            components,
+            order,
+            color,
+        })
+    }
+
+    fn shifts(&self) -> (usize, usize) {
+        if self.monochrome { (1, 1) } else { (0, 0) }
+    }
+}
+
+fn av1_depth(bits: u8) -> Result<u8, KeyFrameError> {
+    match bits {
+        8 | 10 | 12 => Ok(bits),
+        _ => Err(KeyFrameError::Unsupported(
+            "zenpixels AV1 code depth must be 8, 10 or 12",
+        )),
+    }
+}
+
+#[cfg(feature = "zencodec")]
+pub(crate) fn packed_config(
+    mut frame: KeyFrameConfig,
+    width: u32,
+    height: u32,
+    format: &PixelFormat,
+) -> Result<KeyFrameConfig, KeyFrameError> {
+    let packed = PackedFormat::new(format, frame.color)?;
+    frame.width = width as usize;
+    frame.height = height as usize;
+    frame.bit_depth = packed.encoding.code_bits();
+    frame.monochrome = packed.monochrome;
+    (frame.ss_x, frame.ss_y) = packed.shifts();
+    frame.color = packed.color;
+    Ok(frame)
 }
 
 pub(crate) struct PlanarInput<'a> {
@@ -185,62 +397,26 @@ pub(crate) struct PlanarInput<'a> {
 
 impl<'a> PlanarInput<'a> {
     fn from_packed(
-        view: &PixelView<'a>,
+        view: &'a PixelView<'a>,
         fallback: ColorDescription,
     ) -> Result<Self, KeyFrameError> {
         check_side_data(view.orientation(), view.hdr_ref().is_some())?;
-        let layout = view.format().layout();
-        let (role, components) = match layout.order() {
-            ChannelOrder::Gray => (PlaneRole::Y, [Some(0), None, None]),
-            ChannelOrder::Rgb => (
-                PlaneRole::Packed(PlaneComponents::Three),
-                [Some(1), Some(2), Some(0)],
-            ),
-            ChannelOrder::Bgr => (
-                PlaneRole::Packed(PlaneComponents::Three),
-                [Some(1), Some(0), Some(2)],
-            ),
-            _ => {
-                return Err(KeyFrameError::Unsupported(
-                    "zenpixels packed input must be gray, RGB or BGR",
-                ));
-            }
+        let format = PackedFormat::new(view.format(), fallback)?;
+        let source = ChannelSource::Packed {
+            view,
+            encoding: format.encoding,
+            components: format.components,
         };
-        let format = PlaneFormat::new(role, layout.sample())
-            .try_with_packing(layout.packing())
-            .map_err(|_| KeyFrameError::Unsupported("zenpixels packed sample layout"))?;
-        let plane = PlaneView::new(
-            view.as_strided_bytes(),
-            view.width(),
-            view.height(),
-            view.stride_bytes(),
-            format,
-        )
-        .map_err(|_| KeyFrameError::Unsupported("zenpixels packed plane geometry"))?;
-        let monochrome = role == PlaneRole::Y;
-        let mut color = fallback;
-        let space = view.format().color();
-        apply_color_space(space, &mut color, monochrome)?;
-        if let Some(range) = space.range() {
-            color.full_range = range == SignalRange::Full;
-        }
-        if !monochrome {
-            color.matrix_coefficients = 0;
-        }
-        let bits = Channel {
-            plane,
-            component: 0,
-        }
-        .depth()?;
         Ok(Self {
-            channels: components
-                .map(|component| component.map(|component| Channel { plane, component })),
+            channels: format
+                .order
+                .map(|component| component.map(|component| Channel { source, component })),
             width: view.width() as usize,
             height: view.height() as usize,
-            bits,
-            monochrome,
-            shifts: if monochrome { (1, 1) } else { (0, 0) },
-            color,
+            bits: format.encoding.code_bits(),
+            monochrome: format.monochrome,
+            shifts: format.shifts(),
+            color: format.color,
         })
     }
 
@@ -252,8 +428,10 @@ impl<'a> PlanarInput<'a> {
             "zenpixels plane roles must be Y, Y/Cb/Cr, Y/interleaved chroma or R/G/B",
         );
         let get = |role, component| {
-            view.plane_by_role(role)
-                .map(|plane| Channel { plane, component })
+            view.plane_by_role(role).map(|plane| Channel {
+                source: ChannelSource::Plane(plane),
+                component,
+            })
         };
         let count = view.planes().len();
         let (y, u, v, rgb) = match get(PlaneRole::Y, 0) {
@@ -283,12 +461,16 @@ impl<'a> PlanarInput<'a> {
         };
         let bits = y.depth()?;
         let channels = [Some(y), u, v];
-        if y.plane.format().subsampling_divisors() != (1, 1) {
+        let plane_of = |ch: Channel<'a>| match ch.source {
+            ChannelSource::Plane(plane) => plane,
+            ChannelSource::Packed { .. } => unreachable!("PlanarView yields PlaneView"),
+        };
+        if plane_of(y).format().subsampling_divisors() != (1, 1) {
             return Err(KeyFrameError::Unsupported(
                 "zenpixels luma or green plane must be full resolution",
             ));
         }
-        let subsampling = u.map(|plane| plane.plane.format().subsampling_divisors());
+        let subsampling = u.map(|ch| plane_of(ch).format().subsampling_divisors());
         let shifts = match subsampling {
             None | Some((2, 2)) if !rgb => (1, 1),
             Some((2, 1)) if !rgb => (1, 0),
@@ -300,8 +482,8 @@ impl<'a> PlanarInput<'a> {
             }
         };
         for channel in channels[1..].iter().copied().flatten() {
-            if Some(channel.plane.format().subsampling_divisors()) != subsampling
-                || channel.codes()?.encoding().code_bits() != bits
+            if Some(plane_of(channel).format().subsampling_divisors()) != subsampling
+                || channel.encoding()?.code_bits() != bits
             {
                 return Err(KeyFrameError::Unsupported(
                     "zenpixels channels must have matching chroma geometry and code depth",
@@ -382,12 +564,12 @@ impl<'a> PlanarInput<'a> {
         let mut scratch = 0u64;
         for (i, channel) in self.channels.iter().copied().enumerate() {
             let Some(channel) = channel else { continue };
-            strides[i] = channel.plane.width() as usize;
-            if let Some(samples) = channel.borrow_u16(self.bits, opts)? {
-                strides[i] = channel.plane.stride_bytes() / size_of::<u16>();
+            strides[i] = channel.width();
+            if let Some((samples, stride)) = channel.borrow_u16(self.bits, opts)? {
+                strides[i] = stride;
                 storage[i] = Cow::Borrowed(samples);
             } else {
-                scratch += 2 * u64::from(channel.plane.width()) * u64::from(channel.plane.height());
+                scratch += 2 * channel.width() as u64 * channel.height() as u64;
             }
         }
         opts.check_memory(native_memory.saturating_add(scratch))?;
@@ -396,18 +578,7 @@ impl<'a> PlanarInput<'a> {
             if !storage[i].is_empty() {
                 continue;
             }
-            let codes = channel.codes()?;
-            let width = codes.width();
-            let height = codes.height();
-            let mut samples = reserve_samples(width, height)?;
-            samples.resize(width * height, 0);
-            for (y, row) in samples.chunks_exact_mut(width).enumerate() {
-                opts.check_stop()?;
-                codes
-                    .read_codes(0, y, row)
-                    .map_err(|_| KeyFrameError::InternalInvariant("validated zenpixels row"))?;
-            }
-            storage[i] = Cow::Owned(samples);
+            storage[i] = Cow::Owned(channel.read_u16_plane(opts)?);
         }
         let mut limits = opts.limits;
         limits.max_memory_bytes = limits.max_memory_bytes.map(|max| max - scratch);

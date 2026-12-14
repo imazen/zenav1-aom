@@ -44,7 +44,7 @@
 #[cfg(feature = "__internals")]
 macro_rules! internal_mods { ($($m:ident),* $(,)?) => { $(pub mod $m;)* }; }
 #[cfg(not(feature = "__internals"))]
-macro_rules! internal_mods { ($($m:ident),* $(,)?) => { $(pub(crate) mod $m;)* }; }
+macro_rules! internal_mods { ($($m:ident),* $(,)?) => { $(#[allow(dead_code, unused_imports)] pub(crate) mod $m;)* }; }
 
 pub mod blocksize;
 pub mod cdef;
@@ -75,3 +75,13 @@ mod sse_neon;
 pub mod trace;
 pub mod transform;
 pub mod txb;
+
+/// Adapt an optional [`enough::Stop`] token to [`how_far::Pulse`] on the stack
+/// without heap allocation.
+pub(crate) fn with_stop_pulse<R>(
+    stop: Option<&dyn enough::Stop>,
+    f: impl FnOnce(Option<&dyn how_far::Pulse>) -> R,
+) -> R {
+    let wrapped = stop.map(how_far::StopOnly::borrowed);
+    f(wrapped.as_ref().map(|w| w as &dyn how_far::Pulse))
+}

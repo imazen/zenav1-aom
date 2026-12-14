@@ -6,33 +6,33 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenav1-aom-decode.txt 261 lines (supported surface) | zenav1-aom-decode.features.txt 4 added (features: avx512,experimental-video,trace-env,whereat,zenpixels) | zenav1-aom-decode.internal.txt 51 lines (22 hidden + 61 excluded-feature)
+# files: zenav1-aom-decode.txt 270 lines (supported surface) | zenav1-aom-decode.features.txt 4 added (features: avx512,experimental-video,trace-env,whereat,zenpixels) | zenav1-aom-decode.internal.txt 52 lines (22 hidden + 62 excluded-feature)
 # arch-unique surface: (none — portable on every target)
 
 ## summary
 #
 #   pub modules                                 2
 #   pub types (struct/enum/trait/alias)        15
-#   pub consts/statics                         28
-#   free functions                             20
-#   inherent methods                           15
-#   struct fields                             146
+#   pub consts/statics                         32
+#   free functions                             23
+#   inherent methods                           16
+#   struct fields                             147
 #   enum variants                              16
 #   re-exports                                  1
-#   trait roster entries (type × trait)        57
+#   trait roster entries (type × trait)        58
 #   auto-trait-complete types                  14
 #   auto-trait exceptions                       1
 #
 # per-module pub lines:
-#   (root)                            2
-#   aom_decode                      241
+#   (root)                            6
+#   aom_decode                      246
 
-## items (243 lines)
+## items (252 lines)
 
 pub mod aom_decode
 pub use aom_decode::MvRefCell
 pub mod aom_decode::frame
-pub struct aom_decode::frame::FrameDecode
+#[non_exhaustive] pub struct aom_decode::frame::FrameDecode
 pub aom_decode::frame::FrameDecode::base_qindex: i32
 pub aom_decode::frame::FrameDecode::bit_depth: i32
 pub aom_decode::frame::FrameDecode::cdef_bits: i32
@@ -104,10 +104,12 @@ pub fn aom_decode::ReconPlane::to_u16(&self) -> alloc::vec::Vec<u16>
 #[non_exhaustive] pub struct aom_decode::DecodeConfig<'a>
 pub aom_decode::DecodeConfig::alloc: aom_decode::AllocMode
 pub aom_decode::DecodeConfig::limits: aom_decode::DecodeLimits
+pub aom_decode::DecodeConfig::pulse: core::option::Option<&'a dyn how_far::pulse::Pulse>
 pub aom_decode::DecodeConfig::stop: core::option::Option<&'a dyn enough::Stop>
 pub fn aom_decode::DecodeConfig<'a>::new() -> Self
 pub fn aom_decode::DecodeConfig<'a>::with_alloc(self, aom_decode::AllocMode) -> Self
 pub fn aom_decode::DecodeConfig<'a>::with_limits(self, aom_decode::DecodeLimits) -> Self
+pub fn aom_decode::DecodeConfig<'a>::with_pulse(self, &'a dyn how_far::pulse::Pulse) -> Self
 pub fn aom_decode::DecodeConfig<'a>::with_stop(self, &'a dyn enough::Stop) -> Self
 #[non_exhaustive] pub struct aom_decode::DecodeLimits
 pub aom_decode::DecodeLimits::max_height: core::option::Option<u32>
@@ -116,6 +118,10 @@ pub aom_decode::DecodeLimits::max_pixels: core::option::Option<u64>
 pub aom_decode::DecodeLimits::max_width: core::option::Option<u32>
 pub fn aom_decode::DecodeLimits::effective_max_pixels(&self) -> u64
 pub const fn aom_decode::DecodeLimits::new() -> Self
+pub const fn aom_decode::DecodeLimits::with_max_height(self, u32) -> Self
+pub const fn aom_decode::DecodeLimits::with_max_memory_bytes(self, u64) -> Self
+pub const fn aom_decode::DecodeLimits::with_max_pixels(self, u64) -> Self
+pub const fn aom_decode::DecodeLimits::with_max_width(self, u32) -> Self
 pub struct aom_decode::DecodedBlockKf
 pub aom_decode::DecodedBlockKf::bsize: usize
 pub aom_decode::DecodedBlockKf::info: aom_dsp::entropy::partition::MbModeInfoKf
@@ -260,8 +266,11 @@ pub const aom_decode::UV_CFL_PRED: i32
 pub fn aom_decode::adjusted_tx_size(usize) -> usize
 pub fn aom_decode::calculate_segdata(&aom_dsp::quant::quant_common::Segmentation) -> (bool, i32)
 pub fn aom_decode::decode_frame_tiles_inter(&[aom_decode::TileBytesKf<'_>], &aom_decode::KfTileConfig, &aom_decode::InterFrameCfg<'_>, u16, core::option::Option<&aom_decode::FrameContexts>, i32, core::option::Option<&dyn enough::Stop>) -> aom_decode::KfTileDecode
+pub fn aom_decode::decode_frame_tiles_inter_pulse(&[aom_decode::TileBytesKf<'_>], &aom_decode::KfTileConfig, &aom_decode::InterFrameCfg<'_>, u16, core::option::Option<&aom_decode::FrameContexts>, i32, core::option::Option<&dyn how_far::pulse::Pulse>) -> aom_decode::KfTileDecode
 pub fn aom_decode::decode_frame_tiles_kf(&[aom_decode::TileBytesKf<'_>], &aom_decode::KfTileConfig, u16, core::option::Option<&dyn enough::Stop>) -> aom_decode::KfTileDecode
 pub fn aom_decode::decode_frame_tiles_kf_ctx(&[aom_decode::TileBytesKf<'_>], &aom_decode::KfTileConfig, u16, core::option::Option<&aom_decode::FrameContexts>, i32, core::option::Option<&dyn enough::Stop>) -> aom_decode::KfTileDecode
+pub fn aom_decode::decode_frame_tiles_kf_ctx_pulse(&[aom_decode::TileBytesKf<'_>], &aom_decode::KfTileConfig, u16, core::option::Option<&aom_decode::FrameContexts>, i32, core::option::Option<&dyn how_far::pulse::Pulse>) -> aom_decode::KfTileDecode
+pub fn aom_decode::decode_frame_tiles_kf_pulse(&[aom_decode::TileBytesKf<'_>], &aom_decode::KfTileConfig, u16, core::option::Option<&dyn how_far::pulse::Pulse>) -> aom_decode::KfTileDecode
 pub fn aom_decode::decode_tile_kf(&mut aom_dsp::entropy::dec::OdEcDec<'_>, &aom_decode::KfTileConfig, &mut aom_dsp::entropy::partition::KfFrameContext, u16) -> aom_decode::KfTileDecode
 pub fn aom_decode::inter_ext_tx_cdf(&mut [[[u16; 17]; 4]; 4], usize, bool) -> &mut [u16]
 pub fn aom_decode::intra_ext_tx_cdf<'a>(&'a mut [[[u16; 8]; 13]; 4], &'a mut [[[u16; 6]; 13]; 4], usize, bool, bool, usize, usize) -> &'a mut [u16]
@@ -278,7 +287,7 @@ pub fn aom_decode::uv_tx_type(i32, usize, bool) -> usize
 aom_decode::AllocMode: Clone, Copy, Debug, Default, Eq, PartialEq
 aom_decode::DecodeConfig<'_>: Debug
 aom_decode::DecodeConfig<'a>: Clone, Default
-aom_decode::DecodeError: Clone, Debug, Display, Eq, Error, From<&'static str>, From<alloc::string::String>, From<enough::reason::StopReason>, PartialEq
+aom_decode::DecodeError: Clone, Debug, Display, Eq, Error, From<&'static str>, From<alloc::string::String>, From<enough::reason::StopReason>, PartialEq, enough::reason::AsStopReason
 aom_decode::DecodeLimits: Clone, Copy, Debug, Default, Eq, PartialEq
 aom_decode::DecodedBlockKf: Clone, Debug, Eq, PartialEq
 aom_decode::FrameContexts: Clone, Debug
