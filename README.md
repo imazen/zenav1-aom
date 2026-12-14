@@ -19,7 +19,7 @@ differential harnesses. Every ported kernel is validated against a pinned C liba
 byte-exact bitstream gates — the port is measured against the real exported C
 functions, not a transcription of them.
 
-`#![forbid(unsafe_code)]` · runtime SIMD dispatch via [archmage](https://github.com/imazen/archmage) · `libaom v3.15.3`
+`#![forbid(unsafe_code)]` · MSRV `1.89` · runtime SIMD dispatch via [archmage](https://github.com/imazen/archmage) · `libaom v3.15.3`
 
 ## Crates
 
@@ -44,10 +44,12 @@ which is what keeps the zensim judge out of a default workspace build).
 
 ### Install
 
+First crates.io release (`0.1.0`), MSRV `1.89`:
+
 ```toml
 [dependencies]
 # decoder + encoder (default)
-zenav1-aom = "0.0.1"
+zenav1-aom = "0.1.0"
 ```
 
 The encoder is feature-gated, so a size-sensitive or wasm consumer can build a
@@ -55,12 +57,17 @@ decode-only stack — the encoder crate is then never compiled:
 
 ```toml
 [dependencies]
-zenav1-aom = { version = "0.0.1", default-features = false, features = ["decode"] }
+zenav1-aom = { version = "0.1.0", default-features = false, features = ["decode"] }
 ```
 
 Depending on any published crate pulls in **no C toolchain and no `build.rs`** —
 the C libaom oracle is a dev-dependency of the harnesses only, never a normal
 dependency of the shipping crates.
+
+Both `decode::DecodeConfig` and `encode::key_frame::EncodeConfig` expose
+resource limits (`with_limits`), fallible pre-flight allocation (`with_alloc`),
+and cooperative cancellation/progress (`with_stop` for `enough::Stop` and
+`with_pulse` for `how_far::Pulse`).
 
 ### Pixel interfaces
 
@@ -81,9 +88,10 @@ let pixels = decoded.planar_view()?;
 
 The adapters preserve integer codes, carry AV1 color and chroma siting, and
 reject an input whose declared format disagrees with the configured stream.
-Use `FrameDecode::cicp()` for the raw H.273 codes. The tight-slice interface
-remains available through `KeyFramePlanes::new`, with `with_strides` for
-padded rows.
+Use `FrameDecode::cicp()` for the raw H.273 codes. The slice interface remains
+available through `KeyFramePlanes::new`, with `with_strides` (`strides()` getter)
+for independent row strides; monochrome encodes validate only the active luma
+plane.
 
 ## Feature support at a glance
 
@@ -329,7 +337,7 @@ conventions themselves are in [`CONTRIBUTING.md`](CONTRIBUTING.md); the long-for
 loops in [`docs/ITERATION_PLAYBOOK.md`](docs/ITERATION_PLAYBOOK.md).
 
 ## License & Support
-Dual-licensed: [AGPL-3.0](https://github.com/imazen/zenav1-aom/blob/main/LICENSE-AGPL3) or [commercial](https://github.com/imazen/zenav1-aom/blob/main/LICENSE-COMMERCIAL).
+Dual-licensed (`AGPL-3.0-only OR LicenseRef-Imazen-Commercial`): [AGPL-3.0](https://github.com/imazen/zenav1-aom/blob/main/LICENSE-AGPL3) or [commercial](https://github.com/imazen/zenav1-aom/blob/main/LICENSE-COMMERCIAL).
 
 I've maintained and developed open-source image server software — and the 40+
 library ecosystem it depends on — full-time since 2011. Fifteen years of

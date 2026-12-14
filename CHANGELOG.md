@@ -1,17 +1,43 @@
 # Changelog
 
-## Workspace
+## [Unreleased]
 
-### [Unreleased]
+## [0.1.0] - 2026-12-14
 
-The 2026-09-08 → 2026-09-25 cycle: the encoder became a backend zenavif can select
-by default, and the repository was made publishable. Bit-exactness against libaom
-v3.14.1 holds on every gate throughout; nothing from that cycle changes a byte of any
-default-envelope stream. **On 2026-10-02 the oracle moved to v3.15.1**, and the one stills
-behaviour change that follows from it — the `--cpu-used` 8/9 flat-edge transform cap, under
-*Fixed* — does change bytes on flat content at high quantizer, because v3.15.1 does.
+Initial crates.io release of `zenav1-aom-dsp`, `zenav1-aom-decode`,
+`zenav1-aom-encode`, and `zenav1-aom` (`#![forbid(unsafe_code)]`, MSRV `1.89`,
+dual-licensed `AGPL-3.0-only OR LicenseRef-Imazen-Commercial`).
+
+The 2026-09-08 → 2026-12-14 cycle: the encoder became a backend zenavif can select
+by default, GOOD video encoding and native `zenpixels`/`zencodec`/`how-far`
+integrations landed, the C oracle moved to libaom v3.15.3, and all four
+publishable crates were hardened and versioned at `0.1.0`. Bit-exactness against
+the pinned libaom oracle holds on every gate throughout.
 
 #### Added
+
+- **Strided source planes** (`KeyFramePlanes::with_strides`,
+  `KeyFramePlanes::strides()`): independent per-plane row strides in samples
+  for still and GOOD video encodes, with active-plane-only validation for
+  monochrome inputs.
+- **Cooperative progress and cancellation (`how-far` `Pulse`)**:
+  `DecodeConfig::with_pulse` and `EncodeConfig::with_pulse` alongside
+  `with_stop`, combining both via `how_far::WithStop`, emitting weighted decode
+  and encode stage progress, preserving exact `StopReason`s through
+  `LatchedPulse`, and exposing `*_pulse` siblings on post-filter and tile/pack
+  entries.
+- **`zenpixels` 0.6 and `zencodec` 0.2 integration**: `FrameDecode::planar_view`
+  and `FrameDecode::cicp`, `encode_planar` / `encode_pixels` (single-slab and
+  banded `PlanarView`/`PixelView`), `KeyFrameConfig::from_planar` / `from_pixels`,
+  and `params::StillConfig` (`zencodec::encode::EncoderConfig`) plus native AV1
+  decode complexity profile resolution on `KeyFrameConfig` and `GoodVideoConfig`.
+- **GOOD video encoders (`aom_encode::video`)**: `LowDelayGoodEncoder`,
+  `LookaheadGoodEncoder` (two-frame TPL lookahead, key-frame temporal filtering,
+  and fixed alt-ref GOP), and `GoodVideoConfig` with libaom fast-decode tuning.
+- **MSRV `1.89` and manifest hardening**: `rust-version = "1.89"`, `zenav1-aom`
+  feature forwarding (`decode`, `encode`, `avx512`, `zenpixels`, `zencodec`,
+  `whereat`, `rayon`, `experimental-video`), sealed `LrPixel` SIMD hooks, and
+  tightened `cargo package` exclude lists.
 
 - `border_pad` (`do_border_pad` kernels: `get_visible_dimensions`,
   `set_pixels_to_frame_edge`, `fill_residue_outside_frame`), gated against the real
@@ -75,6 +101,13 @@ behaviour change that follows from it — the `--cpu-used` 8/9 flat-edge transfo
 
 #### Fixed
 
+- Clamped `screen_detect` edge reads under superres and skipped monochrome
+  chroma lookahead (`a814524e`).
+- Fixed Wasm Wiener loop restoration for both low- and high-bit-depth pixel
+  types (`ceda455b`), and vectorized high-bit-depth FP quantization in raster
+  order (`0866b759`).
+- Preserved native AV1 decode profiles across parameter requests (`be683070`) and
+  kept trace sinks/AV1 diagnostics usable after unwind (`ff3546dc`).
 - `--cpu-used` 8/9 on flat content at high quantizer: libaom v3.15 caps `mi->tx_size` to
   TX_16X16 for a flat block (`source_variance == 0`) at `base_qindex > 150` on the top/left
   frame edge (`137bcff61e`, not tagged `STATS_CHANGED` upstream). Flat 64x64 cq48/cq63
@@ -107,7 +140,8 @@ behaviour change that follows from it — the `--cpu-used` 8/9 flat-edge transfo
 - Inter (video) decode is a bounded envelope: single reference, lowbd sub-pel,
   zero-MV above bd8. Wider inter support lands behind the `experimental-video`
   feature (`docs/HANDOFF-EXPERIMENTAL-VIDEO.md`).
-- The encoder is still-image (ALLINTRA KEY frame) only.
+- Video encoding supports low-delay and lookahead GOOD speeds 0–3 with
+  one-pass fixed quality and single-tile output.
 
 ### Previous entries
 

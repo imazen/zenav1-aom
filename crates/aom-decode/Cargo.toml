@@ -33,7 +33,7 @@ name = "aom_decode"
 [dependencies]
 # Consolidated DSP/entropy kernels (was: aom-cdef/entropy/inter/intra/loopfilter/
 # quant/recon/restore/transform/txb — folded into aom-dsp per GitHub #2).
-zenav1-aom-dsp = { path = "../aom-dsp", version = "0.0.1", default-features = false }
+zenav1-aom-dsp = { path = "../aom-dsp", version = "0.1.0", default-features = false }
 # Cooperative cancellation and progress (`how_far::Pulse` is a superset of
 # `enough::Stop`) — threaded through the `*_with` decode entries and polled at
 # SB-row / tile / post-filter / frame boundaries.

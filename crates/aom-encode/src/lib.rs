@@ -1,4 +1,4 @@
-//! The AV1 ENCODER (port of libaom v3.14.1) — mode and partition search, rate
+//! The AV1 ENCODER (port of libaom v3.15.3) — mode and partition search, rate
 //! control, bitstream packing, and the pre/post-processing around them.
 //!
 //! The crate doc used to describe only `av1_xform_quant`, which was this
