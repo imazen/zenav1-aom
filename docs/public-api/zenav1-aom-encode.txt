@@ -6,14 +6,14 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenav1-aom-encode.txt 336 lines (supported surface) | zenav1-aom-encode.features.txt 35 added (features: avx512,census,rayon,trace-env,zencodec,zenpixels) | zenav1-aom-encode.internal.txt 5178 lines (354 hidden + 8145 excluded-feature)
+# files: zenav1-aom-encode.txt 337 lines (supported surface) | zenav1-aom-encode.features.txt 35 added (features: avx512,census,rayon,trace-env,zencodec,zenpixels) | zenav1-aom-encode.internal.txt 5178 lines (354 hidden + 8145 excluded-feature)
 # arch-unique surface: (none — portable on every target)
 
 ## summary
 #
 #   pub modules                                 3
 #   pub types (struct/enum/trait/alias)        31
-#   pub consts/statics                         12
+#   pub consts/statics                         13
 #   free functions                             23
 #   inherent methods                           64
 #   struct fields                             144
@@ -24,10 +24,10 @@
 #   auto-trait exceptions                       1
 #
 # per-module pub lines:
-#   (root)                            8
+#   (root)                            9
 #   aom_encode                      296
 
-## items (304 lines)
+## items (305 lines)
 
 pub mod aom_encode
 pub use aom_encode::reconstruct_txb
@@ -176,6 +176,7 @@ pub aom_encode::key_frame::KeyFramePlanes::u: &'a [u16]
 pub aom_encode::key_frame::KeyFramePlanes::v: &'a [u16]
 pub aom_encode::key_frame::KeyFramePlanes::y: &'a [u16]
 pub const fn aom_encode::key_frame::KeyFramePlanes<'a>::new(&'a [u16], &'a [u16], &'a [u16]) -> Self
+pub const fn aom_encode::key_frame::KeyFramePlanes<'a>::strides(&self) -> core::option::Option<[usize; 3]>
 pub const fn aom_encode::key_frame::KeyFramePlanes<'a>::with_strides(self, [usize; 3]) -> Self
 #[non_exhaustive] pub struct aom_encode::key_frame::QualityTools
 pub aom_encode::key_frame::QualityTools::adaptive_sharpness: bool

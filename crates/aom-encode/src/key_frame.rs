@@ -1226,6 +1226,11 @@ impl<'a> KeyFramePlanes<'a> {
         self
     }
 
+    /// Independent row strides in samples (`[y, u, v]`), if set via [`Self::with_strides`].
+    pub const fn strides(&self) -> Option<[usize; 3]> {
+        self.strides
+    }
+
     pub(crate) const fn has_strides(self) -> bool {
         self.strides.is_some()
     }
@@ -1249,12 +1254,15 @@ impl<'a> KeyFramePlanes<'a> {
         let layout = self.layout(cfg);
         let scratch = layout
             .iter()
+            .take(cfg.num_planes())
             .filter(|(_, w, _, stride)| w != stride)
             .map(|(_, w, h, _)| 2 * *w as u64 * *h as u64)
             .sum::<u64>();
         opts.check_memory(native_memory.saturating_add(scratch))?;
         let mut packed = layout.map(|(data, _, _, _)| std::borrow::Cow::Borrowed(data));
-        for ((data, w, h, stride), plane) in layout.into_iter().zip(&mut packed) {
+        for ((data, w, h, stride), plane) in
+            layout.into_iter().zip(&mut packed).take(cfg.num_planes())
+        {
             if w == 0 || stride == w {
                 continue;
             }
@@ -3353,7 +3361,11 @@ pub(crate) fn validate_planes(
             }
         }
     } else {
-        for (plane, data) in [planes.y, planes.u, planes.v].into_iter().enumerate() {
+        for (plane, data) in [planes.y, planes.u, planes.v]
+            .into_iter()
+            .take(cfg.num_planes())
+            .enumerate()
+        {
             check(plane, data)?;
         }
     }
@@ -3377,10 +3389,14 @@ pub(crate) fn validate_plane_layout(
                 stride,
             });
         }
-        let expected = height
-            .checked_sub(1)
-            .and_then(|last| stride.checked_mul(last))
-            .and_then(|start| start.checked_add(width));
+        let expected = if width == 0 || height == 0 {
+            Some(0)
+        } else {
+            height
+                .checked_sub(1)
+                .and_then(|last| stride.checked_mul(last))
+                .and_then(|start| start.checked_add(width))
+        };
         let valid = expected.is_some_and(|size| {
             if planes.has_strides() {
                 data.len() >= size
@@ -3577,42 +3593,30 @@ fn encode_key_frame_body(
     // downscale — so under superres it is fed the full-width source.
     let speed = cfg.cpu_used;
     let sf_probe = SpeedFeatures::set_allintra(speed, false, bd > 8);
-    let unfiltered_y = unfiltered_luma.map(|original| {
-        let mut buffer = vec![0; stride * buf_h];
-        for (row, src) in original.chunks_exact(w).enumerate() {
-            buffer[row * stride..row * stride + w].copy_from_slice(src);
-        }
-        extend_plane(&mut buffer, w, h);
-        buffer
-    });
+    let (det_src, det_stride) = if let Some(original) = unfiltered_luma {
+        (original, w)
+    } else if superres {
+        (planes.y, w)
+    } else {
+        (src_y.as_slice(), stride)
+    };
+    let det_w = (w + 7) & !7;
+    let det_h = (h + 7) & !7;
     let mut sct = if sf_probe.use_nonrd_pick_mode && sf_probe.hybrid_intra_pickmode == 0 {
         ScreenContentDecision::detection_disabled()
-    } else if !allintra && !superres {
-        crate::screen_detect::estimate_screen_content_standard(
-            unfiltered_y.as_deref().unwrap_or(&src_y),
-            stride,
-            (w + 7) & !7,
-            (h + 7) & !7,
-            bd,
-        )
-    } else if superres {
-        let det_stride = w;
-        crate::screen_detect::estimate_screen_content_antialiasing_aware(
-            planes.y,
-            0,
-            det_stride,
-            (w + 7) & !7,
-            (h + 7) & !7,
-            bd,
-            sf_probe.screen_detection_mode2_fast_detection,
+    } else if !allintra {
+        crate::screen_detect::estimate_screen_content_standard_cropped(
+            det_src, det_stride, w, h, det_w, det_h, bd,
         )
     } else {
-        crate::screen_detect::estimate_screen_content_antialiasing_aware(
-            unfiltered_y.as_deref().unwrap_or(&src_y),
+        crate::screen_detect::estimate_screen_content_antialiasing_aware_cropped(
+            det_src,
             0,
-            stride,
-            (w + 7) & !7,
-            (h + 7) & !7,
+            det_stride,
+            w,
+            h,
+            det_w,
+            det_h,
             bd,
             sf_probe.screen_detection_mode2_fast_detection,
         )
