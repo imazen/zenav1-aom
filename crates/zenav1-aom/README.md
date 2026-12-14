@@ -8,7 +8,8 @@ and encoder ([`zenav1-aom-encode`](https://crates.io/crates/zenav1-aom-encode)) 
 single dependency. `default-features = false, features = ["decode"]` builds a
 decode-only stack.
 
-`#![forbid(unsafe_code)]`, MSRV `1.89`. Depends on no C toolchain and no `build.rs`.
+`#![forbid(unsafe_code)]`, MSRV `1.89`. Pure-Rust crates only — no C toolchain,
+CMake, or C/NASM build scripts.
 
 Supports resource limits, fallible allocation, and cooperative
 cancellation/progress (`DecodeConfig` / `EncodeConfig` with `enough::Stop` and

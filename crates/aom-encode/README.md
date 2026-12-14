@@ -4,10 +4,13 @@ Pure-Rust AV1 encoding tested against
 [libaom v3.15.3](https://aomedia.googlesource.com/aom/+/refs/tags/v3.15.3). The
 encoder implements partition, mode and transform search, quantization, entropy
 coding and bitstream packing on the
-[`zenav1-aom-dsp`](https://crates.io/crates/zenav1-aom-dsp) kernels. The
-all-intra (usage=2) key-frame path byte-matches `aomenc` across `--cpu-used 0..9`.
-The encoder uses `#![forbid(unsafe_code)]`, MSRV `1.89`, and builds without a C
-toolchain.
+[`zenav1-aom-dsp`](https://crates.io/crates/zenav1-aom-dsp) kernels. The all-intra (usage=2) key-frame path byte-matches `aomenc` across
+`--cpu-used 0..9` on synthetic configuration-permutation grids (zero pinned
+divergences) and 30/30 on real conformance-decoded content at speed 0, plus
+58/60 speed 1–4 cells tracked in `encoder_gate_e2e_byte_match.rs` (two
+`--cpu-used 3` cq63 near-ties pinned). The encoder uses `#![forbid(unsafe_code)]`,
+MSRV `1.89`, and builds as pure Rust with no C toolchain, CMake, or C/NASM
+build scripts.
 
 `KeyFramePlanes` accepts tightly packed slices (`new`) or independent per-plane
 row strides (`with_strides`, inspected via `strides()`), validating only active
@@ -17,7 +20,8 @@ cancellation/progress (`with_stop` and `how-far::Pulse` via `with_pulse`).
 
 `video::LowDelayGoodEncoder` and `video::LookaheadGoodEncoder` accept
 fixed-format planar frames in display order and emit AV1 temporal units. They
-support one-pass fixed quality, a single tile, and GOOD speeds 0–3, with
+support one-pass fixed quality and a single tile (`LowDelayGoodEncoder` supports
+GOOD speeds 0–3; `LookaheadGoodEncoder` supports GOOD speeds 1–3), with
 libaom's fast-decode tuning eligibility checks for speed, frame size, and
 sharpness.
 

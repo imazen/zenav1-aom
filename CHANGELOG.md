@@ -12,7 +12,10 @@ The 2026-09-08 → 2026-12-14 cycle: the encoder became a backend zenavif can se
 by default, GOOD video encoding and native `zenpixels`/`zencodec`/`how-far`
 integrations landed, the C oracle moved to libaom v3.15.3, and all four
 publishable crates were hardened and versioned at `0.1.0`. Bit-exactness against
-the pinned libaom oracle holds on every gate throughout.
+the pinned libaom oracle holds across the synthetic `--cpu-used 0..9`
+configuration-permutation grids (zero pinned divergences) and 30/30 real
+conformance-decoded frames at speed 0 (with all remaining non-exception speed 1–4
+cases tracked in `encoder_gate_e2e_byte_match.rs`).
 
 #### Added
 
@@ -140,8 +143,9 @@ the pinned libaom oracle holds on every gate throughout.
 - Inter (video) decode is a bounded envelope: single reference, lowbd sub-pel,
   zero-MV above bd8. Wider inter support lands behind the `experimental-video`
   feature (`docs/HANDOFF-EXPERIMENTAL-VIDEO.md`).
-- Video encoding supports low-delay and lookahead GOOD speeds 0–3 with
-  one-pass fixed quality and single-tile output.
+- Video encoding supports `LowDelayGoodEncoder` at GOOD speeds 0–3 and
+  `LookaheadGoodEncoder` at GOOD speeds 1–3 with one-pass fixed quality and
+  single-tile output.
 
 ### Previous entries
 

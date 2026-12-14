@@ -54,3 +54,8 @@ rayon = ["zenav1-aom-dsp/rayon", "zenav1-aom-encode?/rayon"]
 # The decoder's `experimental-video` inter extensions (docs/
 # HANDOFF-EXPERIMENTAL-VIDEO.md) — implies `decode`; meaningless without it.
 experimental-video = ["decode", "zenav1-aom-decode/experimental-video"]
+
+# docs.rs builds the advertised public surface without `__internals` / `trace-env`.
+[package.metadata.docs.rs]
+all-features = false
+features = ["decode", "encode", "avx512", "zenpixels", "zencodec", "whereat", "rayon"]

@@ -60,9 +60,10 @@ decode-only stack — the encoder crate is then never compiled:
 zenav1-aom = { version = "0.1.0", default-features = false, features = ["decode"] }
 ```
 
-Depending on any published crate pulls in **no C toolchain and no `build.rs`** —
-the C libaom oracle is a dev-dependency of the harnesses only, never a normal
-dependency of the shipping crates.
+Depending on any published crate pulls in **no C toolchain, CMake, or
+C/NASM build scripts** (pure-Rust crates only) — the C libaom oracle is a
+dev-dependency of the harnesses only, never a normal dependency of the shipping
+crates.
 
 Both `decode::DecodeConfig` and `encode::key_frame::EncodeConfig` expose
 resource limits (`with_limits`), fallible pre-flight allocation (`with_alloc`),
@@ -236,15 +237,15 @@ not finished work. What holds today, measured against the C oracle (state verifi
   both SIMD and `AOM_FORCE_SCALAR` dispatch) for speed. Inter-frame decode is
   progressing byte-exact through a single-reference feature ladder and several
   real frames.
-- **Encoder — ALLINTRA byte-matches aomenc at every speed.** The all-intra
-  (usage=2), KEY-frame path byte-matches real `aomenc` across `--cpu-used 0..9` on
-  the synthetic grids, with **zero pinned cells** on the 10-speed × 26-axis
-  configuration-permutation grid (both open-cell lists in
+- **Encoder — ALLINTRA byte-matches `aomenc` across the synthetic grids.** The
+  all-intra (usage=2), KEY-frame path byte-matches real `aomenc` across
+  `--cpu-used 0..9` on the synthetic grids, with **zero pinned cells** on the
+  10-speed × 26-axis configuration-permutation grid (both open-cell lists in
   `crates/aom-bench/tests/config_permutations.rs` have been empty since
-  2026-08-02). On real conformance-decoded content it is 30/30 at speed 0 and
-  **60/60 at speeds 1–4** — including partial-superblock (non-64-aligned) frames
-  (the last two `--cpu-used 3` cq63 cells closed 2026-08-30 with KB-41's
-  search-context CDF shadows).
+  2026-08-02). On real conformance-decoded content it is 30/30 byte-exact at
+  speed 0 and **58/60 across speeds 1–4** — including partial-superblock
+  (non-64-aligned) frames (with two pinned `--cpu-used 3` cq63 near-ties tracked
+  in `encoder_gate_e2e_byte_match.rs`).
   Non-default stills knobs are byte-exact too: QM, CDEF search, loop-restoration
   search, SB128, multi-tile, film grain, lossless (at every speed), 10/12-bit,
   `tune=IQ`/SSIMULACRA2, the deltaq modes and the toggle set ([`PARITY.md`](PARITY.md)

@@ -5,7 +5,8 @@ The consolidated DSP + entropy kernels for the pure-Rust, bit-exact
 transform, quant, txb, cdef, restore, intra, loopfilter, dist, inter, convolve,
 recon, dispatch, and the MSAC range coder — each a module (`aom_dsp::transform`,
 `aom_dsp::entropy`, …). Runtime SIMD dispatch via
-[archmage](https://github.com/imazen/archmage); `#![forbid(unsafe_code)]`; MSRV `1.89`.
+[archmage](https://github.com/imazen/archmage); `#![forbid(unsafe_code)]`; MSRV
+`1.89`; pure-Rust with no C toolchain, CMake, or C/NASM build scripts.
 
 Frame-walk post-filters (`loopfilter`, `cdef`, `restore`) support cooperative
 cancellation and progress reporting via `how-far` `Pulse` / `enough` `Stop`.
