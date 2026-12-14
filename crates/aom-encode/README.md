@@ -5,10 +5,11 @@ Pure-Rust AV1 encoding tested against
 encoder implements partition, mode and transform search, quantization, entropy
 coding and bitstream packing on the
 [`zenav1-aom-dsp`](https://crates.io/crates/zenav1-aom-dsp) kernels. The all-intra (usage=2) key-frame path byte-matches `aomenc` across
-`--cpu-used 0..9` on synthetic configuration-permutation grids (zero pinned
-divergences) and 30/30 on real conformance-decoded content at speed 0, plus
-58/60 speed 1–4 cells tracked in `encoder_gate_e2e_byte_match.rs` (two
-`--cpu-used 3` cq63 near-ties pinned). The encoder uses `#![forbid(unsafe_code)]`,
+`--cpu-used 0..9` on the `self_contained_key_frame` grid and on the 21-axis
+configuration-permutation grid (decoded 64×64 CQ32 pattern across `--cpu-used
+0..9`, skipping unreachable levels per speed, zero pinned divergences), plus
+30/30 on real conformance-decoded content at speed 0 and 58/60 across speeds 1–4
+in `encoder_gate_e2e_byte_match.rs` (two `--cpu-used 3` CQ63 near-ties pinned). The encoder uses `#![forbid(unsafe_code)]`,
 MSRV `1.89`, and builds as pure Rust with no C toolchain, CMake, or C/NASM
 build scripts.
 

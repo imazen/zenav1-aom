@@ -12,10 +12,13 @@ The 2026-09-08 → 2026-12-14 cycle: the encoder became a backend zenavif can se
 by default, GOOD video encoding and native `zenpixels`/`zencodec`/`how-far`
 integrations landed, the C oracle moved to libaom v3.15.3, and all four
 publishable crates were hardened and versioned at `0.1.0`. Bit-exactness against
-the pinned libaom oracle holds across the synthetic `--cpu-used 0..9`
-configuration-permutation grids (zero pinned divergences) and 30/30 real
-conformance-decoded frames at speed 0 (with all remaining non-exception speed 1–4
-cases tracked in `encoder_gate_e2e_byte_match.rs`).
+the pinned libaom oracle holds across the `21`-axis configuration-permutation
+grid (decoded `64×64` CQ32 test pattern across `--cpu-used 0..9`, skipping
+unreachable levels per speed, zero pinned divergences), the
+`self_contained_key_frame` grid across `--cpu-used 0..9`, and real
+conformance-decoded content (`30/30` byte-exact at speed 0 and `58/60` across
+speeds 1–4, with two pinned `--cpu-used 3` CQ63 cases in
+`encoder_gate_e2e_byte_match.rs`).
 
 #### Added
 
