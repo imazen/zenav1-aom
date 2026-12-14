@@ -3593,42 +3593,30 @@ fn encode_key_frame_body(
     // downscale — so under superres it is fed the full-width source.
     let speed = cfg.cpu_used;
     let sf_probe = SpeedFeatures::set_allintra(speed, false, bd > 8);
-    let unfiltered_y = unfiltered_luma.map(|original| {
-        let mut buffer = vec![0; stride * buf_h];
-        for (row, src) in original.chunks_exact(w).enumerate() {
-            buffer[row * stride..row * stride + w].copy_from_slice(src);
-        }
-        extend_plane(&mut buffer, w, h);
-        buffer
-    });
+    let (det_src, det_stride) = if let Some(original) = unfiltered_luma {
+        (original, w)
+    } else if superres {
+        (planes.y, w)
+    } else {
+        (src_y.as_slice(), stride)
+    };
+    let det_w = (w + 7) & !7;
+    let det_h = (h + 7) & !7;
     let mut sct = if sf_probe.use_nonrd_pick_mode && sf_probe.hybrid_intra_pickmode == 0 {
         ScreenContentDecision::detection_disabled()
-    } else if !allintra && !superres {
-        crate::screen_detect::estimate_screen_content_standard(
-            unfiltered_y.as_deref().unwrap_or(&src_y),
-            stride,
-            (w + 7) & !7,
-            (h + 7) & !7,
-            bd,
-        )
-    } else if superres {
-        let det_stride = w;
-        crate::screen_detect::estimate_screen_content_antialiasing_aware(
-            planes.y,
-            0,
-            det_stride,
-            (w + 7) & !7,
-            (h + 7) & !7,
-            bd,
-            sf_probe.screen_detection_mode2_fast_detection,
+    } else if !allintra {
+        crate::screen_detect::estimate_screen_content_standard_cropped(
+            det_src, det_stride, w, h, det_w, det_h, bd,
         )
     } else {
-        crate::screen_detect::estimate_screen_content_antialiasing_aware(
-            unfiltered_y.as_deref().unwrap_or(&src_y),
+        crate::screen_detect::estimate_screen_content_antialiasing_aware_cropped(
+            det_src,
             0,
-            stride,
-            (w + 7) & !7,
-            (h + 7) & !7,
+            det_stride,
+            w,
+            h,
+            det_w,
+            det_h,
             bd,
             sf_probe.screen_detection_mode2_fast_detection,
         )

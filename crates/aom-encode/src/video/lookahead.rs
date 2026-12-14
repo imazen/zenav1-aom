@@ -240,6 +240,8 @@ impl LookaheadGoodEncoder {
                 *plane = crate::key_frame::copy_plane(layout, opts).map_err(|err| at!(err))?;
             }
             owned
+        } else if cfg.monochrome {
+            [planes.y.to_vec(), Vec::new(), Vec::new()]
         } else {
             [planes.y.to_vec(), planes.u.to_vec(), planes.v.to_vec()]
         };
@@ -561,5 +563,58 @@ impl LookaheadGoodEncoder {
             stats: tpl,
             last_recon,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_monochrome_lookahead_skips_chroma_retention() {
+        let (width, height) = (32, 32);
+        let cfg = GoodVideoConfig::new(width, height, 8, 36).with_chroma_sampling(None);
+        let y = (0..width * height)
+            .map(|i| ((i * 7 + 13) & 255) as u16)
+            .collect::<Vec<_>>();
+        let dirty_chroma = vec![0xFFFFu16; 256];
+        let opts = EncodeConfig::new();
+
+        let mut clean = LookaheadGoodEncoder::new(cfg).unwrap();
+        let mut dirty = LookaheadGoodEncoder::new(cfg).unwrap();
+        assert!(
+            clean
+                .encode(KeyFramePlanes::new(&y, &[], &[]), &opts)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            dirty
+                .encode(KeyFramePlanes::new(&y, &dirty_chroma, &dirty_chroma), &opts)
+                .unwrap()
+                .is_none()
+        );
+
+        let pending = dirty.pending.as_ref().expect("queued pending frame");
+        assert!(pending.u.is_empty());
+        assert!(pending.v.is_empty());
+        assert_eq!(pending.u.capacity(), 0);
+        assert_eq!(pending.v.capacity(), 0);
+
+        let mut y2 = y.clone();
+        y2[0] = y2[0].wrapping_add(17) & 255;
+        let out_clean = clean
+            .encode(KeyFramePlanes::new(&y2, &[], &[]), &opts)
+            .unwrap()
+            .unwrap();
+        let out_dirty = dirty
+            .encode(
+                KeyFramePlanes::new(&y2, &dirty_chroma, &dirty_chroma),
+                &opts,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(out_clean, out_dirty);
+        assert_eq!(clean.finish(&opts).unwrap(), dirty.finish(&opts).unwrap());
     }
 }

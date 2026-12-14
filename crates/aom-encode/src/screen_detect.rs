@@ -111,24 +111,51 @@ pub(crate) fn estimate_screen_content_standard(
     height: usize,
     bd: u8,
 ) -> ScreenContentDecision {
+    estimate_screen_content_standard_cropped(src, stride, width, height, width, height, bd)
+}
+
+/// Like [`estimate_screen_content_standard`], clamping edge-overhang reads to
+/// the valid `crop_w x crop_h` region of `src` (reproducing border extension).
+pub(crate) fn estimate_screen_content_standard_cropped(
+    src: &[u16],
+    stride: usize,
+    crop_w: usize,
+    crop_h: usize,
+    width: usize,
+    height: usize,
+    bd: u8,
+) -> ScreenContentDecision {
+    if crop_w == 0 || crop_h == 0 {
+        return ScreenContentDecision::detection_disabled();
+    }
     let area = (width * height) as i64;
     let mut count_palette = 0;
     let mut count_intrabc = 0;
     let mut block = [0; BLOCK * BLOCK];
+    let mut edge = [0u16; BLOCK * BLOCK];
+    let shift = u32::from(bd) - 8;
     for row in (0..height / BLOCK).map(|i| i * BLOCK) {
         for col in (0..width / BLOCK).map(|i| i * BLOCK) {
             let offset = row * stride + col;
-            for (r, samples) in block.chunks_exact_mut(BLOCK).enumerate() {
-                let start = offset + r * stride;
-                for (sample, &source) in samples.iter_mut().zip(&src[start..start + BLOCK]) {
-                    *sample = (source >> (bd - 8)) as u8;
+            let (var_src, var_off, var_stride) = if row + BLOCK <= crop_h && col + BLOCK <= crop_w {
+                for (r, samples) in block.chunks_exact_mut(BLOCK).enumerate() {
+                    let start = offset + r * stride;
+                    for (sample, &source) in samples.iter_mut().zip(&src[start..start + BLOCK]) {
+                        *sample = (source >> shift) as u8;
+                    }
                 }
-            }
+                (src, offset, stride)
+            } else {
+                fill_edge_clamped_block(
+                    src, 0, stride, crop_w, crop_h, row, col, shift, &mut edge, &mut block,
+                );
+                (&edge[..], 0, BLOCK)
+            };
             let (_, count) =
                 count_colors_with_threshold(&block, BLOCK, BLOCK, BLOCK, SIMPLE_COLOR_THRESH);
             if (2..=SIMPLE_COLOR_THRESH).contains(&count) {
                 count_palette += 1;
-                if perpixel_variance_y(src, offset, stride, BLOCK_16X16, bd) > 0 {
+                if perpixel_variance_y(var_src, var_off, var_stride, BLOCK_16X16, bd) > 0 {
                     count_intrabc += 1;
                 }
             }
@@ -145,6 +172,33 @@ pub(crate) fn estimate_screen_content_standard(
         count_palette,
         count_intrabc,
         count_photo: 0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_edge_clamped_block(
+    src: &[u16],
+    off: usize,
+    stride: usize,
+    crop_w: usize,
+    crop_h: usize,
+    row: usize,
+    col: usize,
+    shift: u32,
+    edge_u16: &mut [u16; BLOCK * BLOCK],
+    blk8: &mut [u8; BLOCK * BLOCK],
+) {
+    for br in 0..BLOCK {
+        let sr = (row + br).min(crop_h - 1);
+        let row_off = off + sr * stride;
+        for bc in 0..BLOCK {
+            let sc = (col + bc).min(crop_w - 1);
+            let sample = src[row_off + sc];
+            let v = sample >> shift;
+            debug_assert!(v < 256);
+            edge_u16[br * BLOCK + bc] = sample;
+            blk8[br * BLOCK + bc] = v as u8;
+        }
     }
 }
 
@@ -277,12 +331,44 @@ pub fn estimate_screen_content_antialiasing_aware(
     bd: u8,
     fast_detection: bool,
 ) -> ScreenContentDecision {
+    estimate_screen_content_antialiasing_aware_cropped(
+        src,
+        off,
+        stride,
+        width,
+        height,
+        width,
+        height,
+        bd,
+        fast_detection,
+    )
+}
+
+/// Like [`estimate_screen_content_antialiasing_aware`], clamping edge-overhang
+/// reads to the valid `crop_w x crop_h` region of `src` (reproducing border
+/// extension when callers pass unpadded planes alongside 8-aligned `width`/`height`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn estimate_screen_content_antialiasing_aware_cropped(
+    src: &[u16],
+    off: usize,
+    stride: usize,
+    crop_w: usize,
+    crop_h: usize,
+    width: usize,
+    height: usize,
+    bd: u8,
+    fast_detection: bool,
+) -> ScreenContentDecision {
+    if crop_w == 0 || crop_h == 0 {
+        return ScreenContentDecision::detection_disabled();
+    }
     let area = (width as i64) * (height as i64);
     let multiplier = if fast_detection { 2usize } else { 1 };
     let mut count_palette = 0i64;
     let mut count_intrabc = 0i64;
     let mut count_photo = 0i64;
     let mut blk8 = [0u8; BLOCK * BLOCK];
+    let mut edge = [0u16; BLOCK * BLOCK];
     let mut dilated = [0u8; BLOCK * BLOCK];
     let shift = u32::from(bd) - 8;
     let mut r = 0usize;
@@ -296,14 +382,22 @@ pub fn estimate_screen_content_antialiasing_aware(
         let mut c = initial_col;
         while c + BLOCK <= width {
             let blk_off = off + r * stride + c;
-            // Down-convert to the 8-bit domain (identity at bd 8).
-            for br in 0..BLOCK {
-                for bc in 0..BLOCK {
-                    let v = src[blk_off + br * stride + bc] >> shift;
-                    debug_assert!(v < 256);
-                    blk8[br * BLOCK + bc] = v as u8;
+            let (var_src, var_off, var_stride) = if r + BLOCK <= crop_h && c + BLOCK <= crop_w {
+                // Down-convert to the 8-bit domain (identity at bd 8).
+                for br in 0..BLOCK {
+                    for bc in 0..BLOCK {
+                        let v = src[blk_off + br * stride + bc] >> shift;
+                        debug_assert!(v < 256);
+                        blk8[br * BLOCK + bc] = v as u8;
+                    }
                 }
-            }
+                (src, blk_off, stride)
+            } else {
+                fill_edge_clamped_block(
+                    src, off, stride, crop_w, crop_h, r, c, shift, &mut edge, &mut blk8,
+                );
+                (&edge[..], 0, BLOCK)
+            };
             let (under, n) = count_colors_with_threshold(
                 &blk8,
                 BLOCK,
@@ -316,7 +410,7 @@ pub fn estimate_screen_content_antialiasing_aware(
                     // Simple block: palettizable; IntraBC candidate when textured.
                     count_palette += 1;
                     // Variance always comes from the source with no down-conversion.
-                    let var = perpixel_variance_y(src, blk_off, stride, BLOCK_16X16, bd);
+                    let var = perpixel_variance_y(var_src, var_off, var_stride, BLOCK_16X16, bd);
                     if var > VAR_THRESH {
                         count_intrabc += 1;
                     }
@@ -332,7 +426,8 @@ pub fn estimate_screen_content_antialiasing_aware(
                         COMPLEX_FINAL_COLOR_THRESH,
                     );
                     if under2 {
-                        let var = perpixel_variance_y(src, blk_off, stride, BLOCK_16X16, bd);
+                        let var =
+                            perpixel_variance_y(var_src, var_off, var_stride, BLOCK_16X16, bd);
                         if var > VAR_THRESH {
                             count_palette += 1;
                             count_intrabc += 1;
@@ -439,5 +534,45 @@ mod tests {
         // fast detection: 8 of the 16 blocks visited, each counted twice.
         let f = estimate_screen_content_antialiasing_aware(&src, 0, 64, 64, 64, 8, true);
         assert_eq!((f.count_palette, f.count_intrabc), (16, 16));
+    }
+
+    #[test]
+    fn cropped_edge_clamping_matches_extended_buffer_without_oob() {
+        for (w, h) in [(64usize, 63usize), (63, 64), (63, 63), (17, 17)] {
+            let tight = (0..w * h)
+                .map(|i| {
+                    let r = i / w;
+                    let c = i % w;
+                    if ((r / 2) + (c / 2)) % 2 == 0 {
+                        255u16
+                    } else {
+                        0u16
+                    }
+                })
+                .collect::<Vec<_>>();
+            let det_w = (w + 7) & !7;
+            let det_h = (h + 7) & !7;
+            let mut extended = vec![0u16; det_w * det_h];
+            for r in 0..det_h {
+                let sr = r.min(h - 1);
+                for c in 0..det_w {
+                    let sc = c.min(w - 1);
+                    extended[r * det_w + c] = tight[sr * w + sc];
+                }
+            }
+            for fast in [false, true] {
+                let expected = estimate_screen_content_antialiasing_aware(
+                    &extended, 0, det_w, det_w, det_h, 8, fast,
+                );
+                let actual = estimate_screen_content_antialiasing_aware_cropped(
+                    &tight, 0, w, w, h, det_w, det_h, 8, fast,
+                );
+                assert_eq!(actual, expected, "{w}x{h} fast={fast}");
+            }
+            let expected_std = estimate_screen_content_standard(&extended, det_w, det_w, det_h, 8);
+            let actual_std =
+                estimate_screen_content_standard_cropped(&tight, w, w, h, det_w, det_h, 8);
+            assert_eq!(actual_std, expected_std, "{w}x{h} standard");
+        }
     }
 }
