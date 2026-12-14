@@ -181,6 +181,40 @@ fn strided_superres_odd_sizes_match_tight() {
 }
 
 #[test]
+fn strided_superres_speed0_non_8_aligned_matches_tight_and_decodes() {
+    for (w, h) in [(64usize, 63usize), (63, 63)] {
+        let mut cfg = KeyFrameConfig::allintra_speed0(w, h, 8, false, 1, 1, 35);
+        cfg.superres_denom = 10;
+        cfg.enable_cdef = false;
+        cfg.enable_restoration = false;
+
+        let (cw, ch) = cfg.chroma_dims();
+        let y = make_plane(w, h, 0, 8);
+        let u = make_plane(cw, ch, 1, 8);
+        let v = make_plane(cw, ch, 2, 8);
+
+        let tight = encode_key_frame(KeyFramePlanes::new(&y, &u, &v), &cfg).unwrap();
+        let strides = [w + 7, cw + 3, cw + 5];
+        let py = pad_rows(&y, w, strides[0]);
+        let pu = pad_rows(&u, cw, strides[1]);
+        let pv = pad_rows(&v, cw, strides[2]);
+        let strided = encode_key_frame(
+            KeyFramePlanes::new(&py, &pu, &pv).with_strides(strides),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(tight, strided, "{w}x{h} speed0 superres mismatch");
+
+        let oracle = aom_sys_ref::ref_decode_av1_kf(&tight, w, h);
+        let decoded = aom_decode::frame::decode_frame_obus(&tight).unwrap();
+        assert_eq!(
+            decoded.y, oracle.y,
+            "{w}x{h} speed0 superres decode mismatch"
+        );
+    }
+}
+
+#[test]
 fn monochrome_ignores_chroma_slices_and_strides() {
     let cfg = allintra_fast(33, 27, 8, true, 1, 1);
     let y = make_plane(33, 27, 0, 8);
