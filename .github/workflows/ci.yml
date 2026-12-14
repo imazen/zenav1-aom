@@ -16,12 +16,12 @@ on:
   # is closing and reopening the PR, which loses review state. One line.
   workflow_dispatch:
 
-# Deduplicate push + pull_request runs and cancel superseded PR/topic-branch runs
-# in flight, while NEVER cancelling main runs so every commit on main gets
-# independent per-commit verification.
+# Every push to main gets a unique run_id group and never cancels/skips, while
+# PRs and topic branches deduplicate by repo + branch (isolating fork PRs from
+# main even if a fork branch is named main) and cancel superseded runs.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && format('{0}-main-{1}', github.workflow, github.run_id) || format('{0}-{1}-{2}', github.workflow, github.event.pull_request.head.repo.full_name || github.repository, github.head_ref || github.ref_name) }}
+  cancel-in-progress: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
 
 env:
   # Pinned libaom oracle commit (see reference/BUILD_CONFIG.md). Bump the cache
@@ -318,6 +318,8 @@ jobs:
     runs-on: ubuntu-24.04-arm
     env:
       AOM_FORCE_SCALAR: ${{ matrix.mode == 'forced-scalar pin' && '1' || '0' }}
+      CC: clang
+      CXX: clang++
     steps:
       - uses: actions/checkout@v7
         with:
@@ -333,7 +335,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: upstream/build
-          key: libaom-${{ runner.os }}-${{ runner.arch }}-${{ env.LIBAOM_SHA }}-v4
+          key: libaom-${{ runner.os }}-${{ runner.arch }}-clang-${{ env.LIBAOM_SHA }}-v5
       - name: Build C libaom oracle (cargo-driven)
         run: cargo build -p zenav1-aom-sys-ref
       # The aom-dsp differentials are self-contained (generated vectors + the C
@@ -351,6 +353,31 @@ jobs:
         run: python3 xtask/conformance.py --fetch --scope intra
       - name: Test workspace (C oracle + scalar + every SIMD tier)
         run: cargo nextest run --cargo-profile test-fast --workspace --no-fail-fast --partition hash:${{ matrix.shard }}/4
+
+  # Fast Darwin C-oracle smoke gate: keeps Apple libc++ link coverage (build.rs)
+  # and wedge_init_race.rs tested on real macOS Apple Silicon without burning
+  # macos-latest queue slots on the full workspace differential suite.
+  test-macos-oracle:
+    if: github.repository_owner == 'imazen'
+    name: macos-aarch64 oracle link + wedge init race
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@nextest
+      - name: Cache libaom oracle build
+        uses: actions/cache@v6
+        with:
+          path: upstream/build
+          key: libaom-${{ runner.os }}-${{ runner.arch }}-${{ env.LIBAOM_SHA }}-v5
+      - name: Build C libaom oracle (cargo-driven)
+        run: cargo build -p zenav1-aom-sys-ref
+      - name: Run aom-sys-ref oracle tests (libc++ link + wedge_init_race)
+        run: cargo nextest run --cargo-profile test-fast -p zenav1-aom-sys-ref --test all
 
   # ORG-BAR PLATFORM MATRIX — pure-Rust portability (no C oracle).
   #

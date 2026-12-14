@@ -1839,6 +1839,7 @@ int shim_wiener_convolve(const uint16_t *src, uint16_t *dst, int buf_w,
  * elements past the documented +4 margin) — real libaom relies on the next
  * unit / the plane margin absorbing that, so callers compare only the w x h
  * output block. */
+#if defined(__x86_64__) || defined(_M_X64)
 void av1_highbd_wiener_convolve_add_src_avx2(
     const uint8_t *src8, ptrdiff_t src_stride, uint8_t *dst8,
     ptrdiff_t dst_stride, const int16_t *filter_x, int x_step_q4,
@@ -1859,6 +1860,7 @@ int shim_wiener_convolve_hbd_avx2(const uint16_t *src, uint16_t *dst, int buf_w,
       buf_w, wi.hfilter, 16, wi.vfilter, 16, w, h, &conv_params, bd);
   return 0;
 }
+#endif
 
 /* REAL av1_apply_selfguided_restoration_c over the same buffer convention. */
 int shim_apply_sgr(const uint16_t *src, uint16_t *dst, int buf_w, int buf_h,
