@@ -1226,6 +1226,11 @@ impl<'a> KeyFramePlanes<'a> {
         self
     }
 
+    /// Independent row strides in samples (`[y, u, v]`), if set via [`Self::with_strides`].
+    pub const fn strides(&self) -> Option<[usize; 3]> {
+        self.strides
+    }
+
     pub(crate) const fn has_strides(self) -> bool {
         self.strides.is_some()
     }
@@ -1249,12 +1254,15 @@ impl<'a> KeyFramePlanes<'a> {
         let layout = self.layout(cfg);
         let scratch = layout
             .iter()
+            .take(cfg.num_planes())
             .filter(|(_, w, _, stride)| w != stride)
             .map(|(_, w, h, _)| 2 * *w as u64 * *h as u64)
             .sum::<u64>();
         opts.check_memory(native_memory.saturating_add(scratch))?;
         let mut packed = layout.map(|(data, _, _, _)| std::borrow::Cow::Borrowed(data));
-        for ((data, w, h, stride), plane) in layout.into_iter().zip(&mut packed) {
+        for ((data, w, h, stride), plane) in
+            layout.into_iter().zip(&mut packed).take(cfg.num_planes())
+        {
             if w == 0 || stride == w {
                 continue;
             }
@@ -3353,7 +3361,11 @@ pub(crate) fn validate_planes(
             }
         }
     } else {
-        for (plane, data) in [planes.y, planes.u, planes.v].into_iter().enumerate() {
+        for (plane, data) in [planes.y, planes.u, planes.v]
+            .into_iter()
+            .take(cfg.num_planes())
+            .enumerate()
+        {
             check(plane, data)?;
         }
     }
@@ -3377,10 +3389,14 @@ pub(crate) fn validate_plane_layout(
                 stride,
             });
         }
-        let expected = height
-            .checked_sub(1)
-            .and_then(|last| stride.checked_mul(last))
-            .and_then(|start| start.checked_add(width));
+        let expected = if width == 0 || height == 0 {
+            Some(0)
+        } else {
+            height
+                .checked_sub(1)
+                .and_then(|last| stride.checked_mul(last))
+                .and_then(|start| start.checked_add(width))
+        };
         let valid = expected.is_some_and(|size| {
             if planes.has_strides() {
                 data.len() >= size
