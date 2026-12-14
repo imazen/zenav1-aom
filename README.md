@@ -19,7 +19,7 @@ differential harnesses. Every ported kernel is validated against a pinned C liba
 byte-exact bitstream gates — the port is measured against the real exported C
 functions, not a transcription of them.
 
-`#![forbid(unsafe_code)]` · runtime SIMD dispatch via [archmage](https://github.com/imazen/archmage) · `libaom v3.15.3`
+`#![forbid(unsafe_code)]` · MSRV `1.89` · runtime SIMD dispatch via [archmage](https://github.com/imazen/archmage) · `libaom v3.15.3`
 
 ## Crates
 
@@ -44,10 +44,12 @@ which is what keeps the zensim judge out of a default workspace build).
 
 ### Install
 
+First crates.io release (`0.1.0`), MSRV `1.89`:
+
 ```toml
 [dependencies]
 # decoder + encoder (default)
-zenav1-aom = "0.0.1"
+zenav1-aom = "0.1.0"
 ```
 
 The encoder is feature-gated, so a size-sensitive or wasm consumer can build a
@@ -55,12 +57,18 @@ decode-only stack — the encoder crate is then never compiled:
 
 ```toml
 [dependencies]
-zenav1-aom = { version = "0.0.1", default-features = false, features = ["decode"] }
+zenav1-aom = { version = "0.1.0", default-features = false, features = ["decode"] }
 ```
 
-Depending on any published crate pulls in **no C toolchain and no `build.rs`** —
-the C libaom oracle is a dev-dependency of the harnesses only, never a normal
-dependency of the shipping crates.
+Depending on any published crate pulls in **no C toolchain, CMake, or
+C/NASM build scripts** (pure-Rust crates only) — the C libaom oracle is a
+dev-dependency of the harnesses only, never a normal dependency of the shipping
+crates.
+
+Both `decode::DecodeConfig` and `encode::key_frame::EncodeConfig` expose
+resource limits (`with_limits`), fallible pre-flight allocation (`with_alloc`),
+and cooperative cancellation/progress (`with_stop` for `enough::Stop` and
+`with_pulse` for `how_far::Pulse`).
 
 ### Pixel interfaces
 
@@ -81,9 +89,10 @@ let pixels = decoded.planar_view()?;
 
 The adapters preserve integer codes, carry AV1 color and chroma siting, and
 reject an input whose declared format disagrees with the configured stream.
-Use `FrameDecode::cicp()` for the raw H.273 codes. The tight-slice interface
-remains available through `KeyFramePlanes::new`, with `with_strides` for
-padded rows.
+Use `FrameDecode::cicp()` for the raw H.273 codes. The slice interface remains
+available through `KeyFramePlanes::new`, with `with_strides` (`strides()` getter)
+for independent row strides; monochrome encodes validate only the active luma
+plane.
 
 ## Feature support at a glance
 
@@ -109,11 +118,11 @@ against C, but the shipping API exposes no knob for them yet.
 | Superblock 64 **and** 128 | ✅ | ✅ | same |
 | Single tile + multi-tile (mandatory and requested) | ✅ | ✅ | same |
 | Loop-restoration search (Wiener / SGR) | ✅ default on | ✅ | `lr_restoration_gate` (8/8) |
-| CDEF search | ✅ opt-in | ✅ speeds 0–3 · ⚠️ 4–9 | `encoder_gate_cdef_*` (14/14); speeds 4–9 diverge in the header's `cdef_strengths` only, pinned |
+| CDEF search | ✅ opt-in | ✅ speeds 0–9 | `encoder_gate_cdef_*` (14/14 at speed 0) + `self_contained_key_frame` (CDEF on across speeds 0–9; `open_divergences_are_pinned` empty) |
 | **Palette** (screen content) | ✅ default on | ✅ | `screen_content_tools_byte_match_real_aomenc` (54/54, matched oracle) |
 | **IntraBC** (screen content) | ✅ default on | ✅ | same · ⚠️ declined at coded-lossless (documented divergence, pixels unaffected) |
 | Quantization matrices (`--enable-qm`) | ✅ `quality.qm` | ✅ | `self_contained_tools` (every range byte-exact) + `qm_encode_witness` |
-| `tune=IQ` / `tune=SSIMULACRA2` bundle | ✅ `apply_tune` | ⚠️ pieces yes, bundle 0/84 | `self_contained_tools` — QM, sharpness, adaptive sharpness, PSNR chroma-deltaq, VarianceBoost/PerceptualAI delta-q byte-exact ALONE; the tune chroma-delta-q ramps and adaptive-CDEF halving diverge in the payload and are pinned (KB-53). Streams are conformant. |
+| `tune=IQ` / `tune=SSIMULACRA2` bundle | ✅ `apply_tune` | ✅ | `self_contained_tools` (`tune_bundles_byte_match_real_aomenc` 84/84 at speeds 0/3; `tune_bundles_at_fast_presets_decode_and_are_pinned` 8/8 at speeds 6/8; `quality_knobs_byte_match_real_aomenc` 75/75) + `encoder_gate_tune_composite_full_e2e` (54/54, CDEF off) |
 | Superres, fixed denominator | ✅ `superres_denom` (CDEF/LR off) | ✅ | `self_contained_tools` (18/18) + `encoder_gate_superres_*` |
 | `--deltaq-mode` 2 / 3 / 6, `--delta-lf-mode` | ✅ `quality.deltaq_mode` / `delta_lf` | ⚠️ 3 and 6 at speeds 0–3 yes; mode 2 and the nonrd speeds diverge (pinned, KB-53) | `self_contained_tools` + `deltaq_mode*_e2e` |
 | Film-grain table inject | ✅ `film_grain` | ✅ | `self_contained_tools` (10/10) + `film_grain_gate` |
@@ -228,15 +237,18 @@ not finished work. What holds today, measured against the C oracle (state verifi
   both SIMD and `AOM_FORCE_SCALAR` dispatch) for speed. Inter-frame decode is
   progressing byte-exact through a single-reference feature ladder and several
   real frames.
-- **Encoder — ALLINTRA byte-matches aomenc at every speed.** The all-intra
-  (usage=2), KEY-frame path byte-matches real `aomenc` across `--cpu-used 0..9` on
-  the synthetic grids, with **zero pinned cells** on the 10-speed × 26-axis
-  configuration-permutation grid (both open-cell lists in
-  `crates/aom-bench/tests/config_permutations.rs` have been empty since
-  2026-08-02). On real conformance-decoded content it is 30/30 at speed 0 and
-  **60/60 at speeds 1–4** — including partial-superblock (non-64-aligned) frames
-  (the last two `--cpu-used 3` cq63 cells closed 2026-08-30 with KB-41's
-  search-context CDF shadows).
+- **Encoder — ALLINTRA byte-matches `aomenc` on the config and key-frame grids.**
+  The all-intra (usage=2), KEY-frame path byte-matches real `aomenc` across
+  `--cpu-used 0..9` on the `self_contained_key_frame` grid
+  (`open_divergences_are_pinned` empty) and on the **21-axis**
+  configuration-permutation grid (`crates/aom-bench/tests/all/config_permutations.rs`:
+  16 derived + 5 bootstrap-header axes; `--cpu-used 0..9` sweep on a decoded
+  `64×64` conformance pattern at CQ32, skipping unreachable levels per speed,
+  with both open-cell lists empty since 2026-08-02). On real
+  conformance-decoded content it is `30/30` byte-exact at speed 0 and **58/60
+  across speeds 1–4** — including partial-superblock (non-64-aligned) frames
+  (with two pinned `--cpu-used 3` CQ63 near-ties tracked in
+  `encoder_gate_e2e_byte_match.rs`).
   Non-default stills knobs are byte-exact too: QM, CDEF search, loop-restoration
   search, SB128, multi-tile, film grain, lossless (at every speed), 10/12-bit,
   `tune=IQ`/SSIMULACRA2, the deltaq modes and the toggle set ([`PARITY.md`](PARITY.md)
@@ -329,7 +341,7 @@ conventions themselves are in [`CONTRIBUTING.md`](CONTRIBUTING.md); the long-for
 loops in [`docs/ITERATION_PLAYBOOK.md`](docs/ITERATION_PLAYBOOK.md).
 
 ## License & Support
-Dual-licensed: [AGPL-3.0](https://github.com/imazen/zenav1-aom/blob/main/LICENSE-AGPL3) or [commercial](https://github.com/imazen/zenav1-aom/blob/main/LICENSE-COMMERCIAL).
+Dual-licensed (`AGPL-3.0-only OR LicenseRef-Imazen-Commercial`): [AGPL-3.0](https://github.com/imazen/zenav1-aom/blob/main/LICENSE-AGPL3) or [commercial](https://github.com/imazen/zenav1-aom/blob/main/LICENSE-COMMERCIAL).
 
 I've maintained and developed open-source image server software — and the 40+
 library ecosystem it depends on — full-time since 2011. Fifteen years of

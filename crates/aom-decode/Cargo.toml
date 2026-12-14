@@ -33,7 +33,7 @@ name = "aom_decode"
 [dependencies]
 # Consolidated DSP/entropy kernels (was: aom-cdef/entropy/inter/intra/loopfilter/
 # quant/recon/restore/transform/txb — folded into aom-dsp per GitHub #2).
-zenav1-aom-dsp = { path = "../aom-dsp", version = "0.0.1", default-features = false }
+zenav1-aom-dsp = { path = "../aom-dsp", version = "0.1.0", default-features = false }
 # Cooperative cancellation and progress (`how_far::Pulse` is a superset of
 # `enough::Stop`) — threaded through the `*_with` decode entries and polled at
 # SB-row / tile / post-filter / frame boundaries.
@@ -96,7 +96,9 @@ name = "all"
 path = "tests/all/main.rs"
 required-features = ["__internals"]
 
-# docs.rs builds the default surface; the implementation modules stay behind the
-# default-off `__internals` feature (see docs/public-api/) and are not rendered.
+# docs.rs builds the advertised public surface; the implementation modules stay
+# behind the default-off `__internals` feature (see docs/public-api/) and are
+# not rendered.
 [package.metadata.docs.rs]
 all-features = false
+features = ["avx512", "zenpixels", "whereat"]

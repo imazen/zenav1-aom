@@ -18,9 +18,9 @@
 //!
 //! ```toml
 //! # decoder + encoder (default)
-//! zenav1-aom = "0.0.1"
+//! zenav1-aom = "0.1.0"
 //! # decoder only (wasm / size-sensitive)
-//! zenav1-aom = { version = "0.0.1", default-features = false, features = ["decode"] }
+//! zenav1-aom = { version = "0.1.0", default-features = false, features = ["decode"] }
 //! ```
 #![forbid(unsafe_code)]
 

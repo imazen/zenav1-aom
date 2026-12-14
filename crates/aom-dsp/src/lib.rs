@@ -1,5 +1,5 @@
 //! aom-dsp — consolidated DSP + entropy kernels for the pure-Rust, bit-exact
-//! libaom v3.14.1 port.
+//! libaom v3.15.3 port.
 //!
 //! Each former per-kernel crate is a module here: [`transform`], [`quant`],
 //! [`txb`], [`cdef`], [`restore`], [`intra`], [`loopfilter`], [`dist`],

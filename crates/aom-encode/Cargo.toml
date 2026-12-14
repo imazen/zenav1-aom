@@ -46,7 +46,7 @@ smallvec = "1"
 # reuse notes that lived here (subpel filter tables for aom_upsampled_pred;
 # loop_filter_frame as the LF-search trial primitive; the CDEF-search kernels)
 # still apply — those kernels are now aom_dsp::{convolve,loopfilter,cdef}.
-zenav1-aom-dsp = { path = "../aom-dsp", version = "0.0.1", default-features = false }
+zenav1-aom-dsp = { path = "../aom-dsp", version = "0.1.0", default-features = false }
 # Cooperative cancellation and progress (`how_far::Pulse` is a superset of
 # `enough::Stop`) — same versions as `aom-dsp` and `aom-decode` so `dyn Pulse`
 # / `dyn Stop` vtables match across the crate boundary.
@@ -137,7 +137,9 @@ required-features = ["zenpixels"]
 name = "zencodec_params"
 required-features = ["zencodec"]
 
-# docs.rs builds the default surface; the implementation modules stay behind the
-# default-off `__internals` feature (see docs/public-api/) and are not rendered.
+# docs.rs builds the advertised public surface; the implementation modules stay
+# behind the default-off `__internals` feature (see docs/public-api/) and are
+# not rendered.
 [package.metadata.docs.rs]
 all-features = false
+features = ["avx512", "zenpixels", "zencodec", "rayon"]
