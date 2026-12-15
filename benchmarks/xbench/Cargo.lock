@@ -1849,7 +1849,7 @@ dependencies = [
 
 [[package]]
 name = "zenav1-aom-decode"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "enough",
  "how-far",
@@ -1858,7 +1858,7 @@ dependencies = [
 
 [[package]]
 name = "zenav1-aom-dsp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "archmage",
  "enough",
@@ -1868,7 +1868,7 @@ dependencies = [
 
 [[package]]
 name = "zenav1-aom-encode"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "enough",
  "how-far",
@@ -1879,7 +1879,7 @@ dependencies = [
 
 [[package]]
 name = "zenav1-aom-sys-ref"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "zenav1-svt-dsp"

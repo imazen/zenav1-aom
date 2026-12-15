@@ -673,7 +673,10 @@ pub struct KeyFrameConfig {
     /// frame header (decode-side synthesis; the coded pixels are unchanged).
     /// The context fields (`monochrome`, `subsampling_*`, `is_inter_frame`) are
     /// overwritten from this configuration, as libaom derives them.
+    #[cfg(feature = "__internals")]
     pub film_grain: Option<FilmGrainParams>,
+    #[cfg(not(feature = "__internals"))]
+    pub(crate) film_grain: Option<FilmGrainParams>,
     /// `--superres-mode=fixed --superres-denominator=N`: 0 = off, 9..=16 =
     /// code the frame at `width * 8 / N` luma columns and signal the upscale.
     /// Gated with CDEF and loop restoration OFF only (the post-filters run on
@@ -1123,7 +1126,14 @@ impl KeyFrameConfig {
     /// Shared by [`Self::validate_configuration`] (which discards the value)
     /// and [`encode_key_frame`] (which uses it), so the support query and the
     /// encoder cannot disagree about which grids are accepted.
+    #[cfg(feature = "__internals")]
     pub fn derive_tiles(&self) -> Result<TileInfoHeader, KeyFrameError> {
+        self.derive_tiles_at(self.coded_width())
+    }
+
+    #[cfg(not(feature = "__internals"))]
+    #[allow(dead_code)]
+    pub(crate) fn derive_tiles(&self) -> Result<TileInfoHeader, KeyFrameError> {
         self.derive_tiles_at(self.coded_width())
     }
 
@@ -1619,7 +1629,41 @@ fn mi_dim(px: i32) -> i32 {
 /// `_ROWS` values (0 by default); `av1_set_tile_info` takes
 /// `AOMMAX(cfg, min_log2_*)`, so a frame whose limits force a split still gets
 /// the right grid.
+#[cfg(feature = "__internals")]
 pub fn derive_tile_info(
+    mi_cols: i32,
+    mi_rows: i32,
+    mib_size_log2: u32,
+    tile_cols_log2_cfg: i32,
+    tile_rows_log2_cfg: i32,
+) -> TileInfoHeader {
+    derive_tile_info_impl(
+        mi_cols,
+        mi_rows,
+        mib_size_log2,
+        tile_cols_log2_cfg,
+        tile_rows_log2_cfg,
+    )
+}
+
+#[cfg(not(feature = "__internals"))]
+pub(crate) fn derive_tile_info(
+    mi_cols: i32,
+    mi_rows: i32,
+    mib_size_log2: u32,
+    tile_cols_log2_cfg: i32,
+    tile_rows_log2_cfg: i32,
+) -> TileInfoHeader {
+    derive_tile_info_impl(
+        mi_cols,
+        mi_rows,
+        mib_size_log2,
+        tile_cols_log2_cfg,
+        tile_rows_log2_cfg,
+    )
+}
+
+fn derive_tile_info_impl(
     mi_cols: i32,
     mi_rows: i32,
     mib_size_log2: u32,
@@ -1710,7 +1754,17 @@ pub fn derive_tile_info(
 /// the inter tool-enable bits, order-hint config) is set to the value C's init
 /// leaves in `seq_params` anyway, so the struct is honest even where the bits
 /// are absent.
+#[cfg(feature = "__internals")]
 pub fn derive_sequence_header(cfg: &KeyFrameConfig) -> SequenceHeaderObu {
+    derive_sequence_header_impl(cfg)
+}
+
+#[cfg(not(feature = "__internals"))]
+pub(crate) fn derive_sequence_header(cfg: &KeyFrameConfig) -> SequenceHeaderObu {
+    derive_sequence_header_impl(cfg)
+}
+
+fn derive_sequence_header_impl(cfg: &KeyFrameConfig) -> SequenceHeaderObu {
     let w = cfg.width as i32;
     let h = cfg.height as i32;
     // `still_picture = !force_video_mode && limit == 1`; `reduced_still_picture_hdr
@@ -2899,7 +2953,17 @@ pub fn temporal_delimiter_obu() -> Vec<u8> {
 }
 
 /// The sequence-header OBU (header byte + leb128 size + the written payload).
+#[cfg(feature = "__internals")]
 pub fn sequence_header_obu(seq: &SequenceHeaderObu) -> Vec<u8> {
+    sequence_header_obu_impl(seq)
+}
+
+#[cfg(not(feature = "__internals"))]
+pub(crate) fn sequence_header_obu(seq: &SequenceHeaderObu) -> Vec<u8> {
+    sequence_header_obu_impl(seq)
+}
+
+fn sequence_header_obu_impl(seq: &SequenceHeaderObu) -> Vec<u8> {
     let mut wb = WriteBitBuffer::new();
     write_sequence_header_obu(&mut wb, seq);
     wrap_obu(OBU_SEQUENCE_HEADER, wb.bytes())

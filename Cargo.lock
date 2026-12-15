@@ -1118,10 +1118,9 @@ dependencies = [
 
 [[package]]
 name = "zenav1-aom"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "zenav1-aom-decode",
- "zenav1-aom-dsp",
  "zenav1-aom-encode",
 ]
 
@@ -1141,7 +1140,7 @@ dependencies = [
 
 [[package]]
 name = "zenav1-aom-decode"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "enough",
  "how-far",
@@ -1154,7 +1153,7 @@ dependencies = [
 
 [[package]]
 name = "zenav1-aom-dsp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "archmage",
  "enough",
@@ -1166,7 +1165,7 @@ dependencies = [
 
 [[package]]
 name = "zenav1-aom-dsp-bench"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "archmage",
  "zenav1-aom-dsp",
@@ -1175,7 +1174,7 @@ dependencies = [
 
 [[package]]
 name = "zenav1-aom-encode"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "archmage",
  "bytemuck",
@@ -1195,11 +1194,11 @@ dependencies = [
 
 [[package]]
 name = "zenav1-aom-sys-ref"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "zenav1-aom-target"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "png",
  "zensim 0.3.0",

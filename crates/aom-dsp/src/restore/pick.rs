@@ -74,24 +74,9 @@ const WIENER_TAP_SCALE_FACTOR: i64 = 1 << 16;
 const NUM_WIENER_ITERS: i32 = 5;
 
 pub(crate) mod sealed {
-    /// Crate-private SIMD load hooks for [`super::LrPixel`]. Kept sealed so
-    /// architecture-specific `archmage` tokens and `core::arch` vector types
-    /// never leak into `zenav1-aom-dsp`'s public API.
-    pub trait LrPixelSimd: Copy {
-        /// Widen 16 pixels to the `i16x16` lanes both carriers produce (u8
-        /// through `cvtepu8`, u16 as the direct load).
-        #[cfg(target_arch = "x86_64")]
-        const LD16: fn(archmage::X64V3Token, &[Self; 16]) -> archmage::intrinsics::x86_64::__m256i;
-        /// Widen 8 pixels to the `i32x8` lanes both carriers produce.
-        #[cfg(target_arch = "x86_64")]
-        const LD8: fn(archmage::X64V3Token, &[Self; 8]) -> archmage::intrinsics::x86_64::__m256i;
-        /// Widen 8 pixels to the `s16x8` lanes both carriers produce.
-        #[cfg(target_arch = "aarch64")]
-        const LD8_S16: fn(
-            archmage::NeonToken,
-            &[Self; 8],
-        ) -> archmage::intrinsics::aarch64::int16x8_t;
-    }
+    /// Crate-private seal for [`super::LrPixel`]. Methodless so no internal
+    /// helper or SIMD type is reachable through `T: LrPixel`.
+    pub trait Sealed: 'static {}
 }
 
 /// Pixel carrier for the lowbd restoration-statistics kernels — `u8` at
@@ -102,7 +87,7 @@ pub(crate) mod sealed {
 ///
 /// Sealed to `u8` and `u16`.
 #[allow(private_bounds)]
-pub trait LrPixel: sealed::LrPixelSimd + Copy {
+pub trait LrPixel: sealed::Sealed + Copy {
     const ZERO: Self;
     fn to_i16(self) -> i16;
     fn to_i32(self) -> i32;
@@ -150,17 +135,55 @@ fn lr_ld8_s16_u16(
     vreinterpretq_s16_u16(vld1q_u16(c))
 }
 
-impl sealed::LrPixelSimd for u8 {
-    #[cfg(target_arch = "x86_64")]
-    const LD16: fn(archmage::X64V3Token, &[u8; 16]) -> archmage::intrinsics::x86_64::__m256i =
-        lr_ld16_u8;
-    #[cfg(target_arch = "x86_64")]
-    const LD8: fn(archmage::X64V3Token, &[u8; 8]) -> archmage::intrinsics::x86_64::__m256i =
-        lr_ld8_u8;
-    #[cfg(target_arch = "aarch64")]
-    const LD8_S16: fn(archmage::NeonToken, &[u8; 8]) -> archmage::intrinsics::aarch64::int16x8_t =
-        lr_ld8_s16_u8;
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn lr_ld16<P: LrPixel>(
+    t: archmage::X64V3Token,
+    c: &[P; 16],
+) -> archmage::intrinsics::x86_64::__m256i {
+    let any: &dyn core::any::Any = c;
+    if let Some(a) = any.downcast_ref::<[u8; 16]>() {
+        lr_ld16_u8(t, a)
+    } else if let Some(a) = any.downcast_ref::<[u16; 16]>() {
+        lr_ld16_u16(t, a)
+    } else {
+        unreachable!("LrPixel is sealed to u8 and u16")
+    }
 }
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn lr_ld8<P: LrPixel>(
+    t: archmage::X64V3Token,
+    c: &[P; 8],
+) -> archmage::intrinsics::x86_64::__m256i {
+    let any: &dyn core::any::Any = c;
+    if let Some(a) = any.downcast_ref::<[u8; 8]>() {
+        lr_ld8_u8(t, a)
+    } else if let Some(a) = any.downcast_ref::<[u16; 8]>() {
+        lr_ld8_u16(t, a)
+    } else {
+        unreachable!("LrPixel is sealed to u8 and u16")
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(crate) fn lr_ld8_s16<P: LrPixel>(
+    t: archmage::NeonToken,
+    c: &[P; 8],
+) -> archmage::intrinsics::aarch64::int16x8_t {
+    let any: &dyn core::any::Any = c;
+    if let Some(a) = any.downcast_ref::<[u8; 8]>() {
+        lr_ld8_s16_u8(t, a)
+    } else if let Some(a) = any.downcast_ref::<[u16; 8]>() {
+        lr_ld8_s16_u16(t, a)
+    } else {
+        unreachable!("LrPixel is sealed to u8 and u16")
+    }
+}
+
+impl sealed::Sealed for u8 {}
 
 impl LrPixel for u8 {
     const ZERO: Self = 0;
@@ -182,17 +205,7 @@ impl LrPixel for u8 {
     }
 }
 
-impl sealed::LrPixelSimd for u16 {
-    #[cfg(target_arch = "x86_64")]
-    const LD16: fn(archmage::X64V3Token, &[u16; 16]) -> archmage::intrinsics::x86_64::__m256i =
-        lr_ld16_u16;
-    #[cfg(target_arch = "x86_64")]
-    const LD8: fn(archmage::X64V3Token, &[u16; 8]) -> archmage::intrinsics::x86_64::__m256i =
-        lr_ld8_u16;
-    #[cfg(target_arch = "aarch64")]
-    const LD8_S16: fn(archmage::NeonToken, &[u16; 8]) -> archmage::intrinsics::aarch64::int16x8_t =
-        lr_ld8_s16_u16;
-}
+impl sealed::Sealed for u16 {}
 
 impl LrPixel for u16 {
     const ZERO: Self = 0;
@@ -1834,8 +1847,8 @@ fn pixel_proj_error_impl_v3<P: LrPixel>(
                 let (d16, s16, f016, f116) = rows16!(dr, sr, f0r, f1r);
                 for k in 0..d16.len() {
                     let (dc, sc, f0c, f1c) = (&d16[k], &s16[k], &f016[k], &f116[k]);
-                    let s0 = P::LD16(_t, sc);
-                    let d0 = P::LD16(_t, dc);
+                    let s0 = lr_ld16::<P>(_t, sc);
+                    let d0 = lr_ld16::<P>(_t, dc);
                     let u0 = _mm256_slli_epi16::<{ SGRPROJ_RST_BITS }>(d0);
                     let u0l = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(u0));
                     let u0h = _mm256_cvtepu16_epi32(_mm256_extracti128_si256::<1>(u0));
@@ -1886,8 +1899,8 @@ fn pixel_proj_error_impl_v3<P: LrPixel>(
                     // px 0..7, v1 = px 8..15), so `packs(vr0,vr1)` lands back
                     // in packs order — exactly what `d0p`/`s0p` hold. The
                     // final madd sum is lane-order-invariant anyway.
-                    let d0 = P::LD16(_t, dc);
-                    let s0 = P::LD16(_t, sc);
+                    let d0 = lr_ld16::<P>(_t, dc);
+                    let s0 = lr_ld16::<P>(_t, sc);
                     let d0p = _mm256_permute4x64_epi64::<0xd8>(d0);
                     let s0p = _mm256_permute4x64_epi64::<0xd8>(s0);
                     let u0p = _mm256_slli_epi16::<{ SGRPROJ_RST_BITS }>(d0p);
@@ -1922,8 +1935,8 @@ fn pixel_proj_error_impl_v3<P: LrPixel>(
                 let (d16, s16, f16) = rows16_1f!(flt, dr, sr, fr);
                 for k in 0..d16.len() {
                     let (dc, sc, fc) = (&d16[k], &s16[k], &f16[k]);
-                    let s0 = P::LD16(_t, sc);
-                    let d0 = P::LD16(_t, dc);
+                    let s0 = lr_ld16::<P>(_t, sc);
+                    let d0 = lr_ld16::<P>(_t, dc);
                     let d0l = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(d0));
                     let d0h = _mm256_cvtepu16_epi32(_mm256_extracti128_si256::<1>(d0));
                     let vl = _mm256_add_epi32(
@@ -1968,8 +1981,8 @@ fn pixel_proj_error_impl_v3<P: LrPixel>(
                     // unpacklo/hi restore i32-lane pixel order, and the final
                     // `packs(vr0,vr1)` lands back in packs order to match
                     // d0p/s0p — the madd accumulation is order-invariant.
-                    let d0 = P::LD16(_t, dc);
-                    let s0 = P::LD16(_t, sc);
+                    let d0 = lr_ld16::<P>(_t, dc);
+                    let s0 = lr_ld16::<P>(_t, sc);
                     let d0p = _mm256_permute4x64_epi64::<0xd8>(d0);
                     let s0p = _mm256_permute4x64_epi64::<0xd8>(s0);
                     let flt_16b = tpack!(half8!(fc, lo), half8!(fc, hi));
@@ -1997,8 +2010,8 @@ fn pixel_proj_error_impl_v3<P: LrPixel>(
                 src[sr..sr + width].as_chunks::<16>().0,
             );
             for k in 0..d16.len() {
-                let d0 = P::LD16(_t, &d16[k]);
-                let s0 = P::LD16(_t, &s16[k]);
+                let d0 = lr_ld16::<P>(_t, &d16[k]);
+                let s0 = lr_ld16::<P>(_t, &s16[k]);
                 let diff = _mm256_sub_epi16(d0, s0);
                 sum32 = _mm256_add_epi32(sum32, _mm256_madd_epi16(diff, diff));
             }
@@ -2260,8 +2273,11 @@ fn calc_proj_params_impl_v3<P: LrPixel>(
             // inside the caller's row slices, so the length checks cannot fail.
             let dw: &[P; 8] = dat[dr + j..dr + j + 8].try_into().unwrap();
             let sw: &[P; 8] = src[sr + j..sr + j + 8].try_into().unwrap();
-            let d = _mm256_slli_epi32::<{ SGRPROJ_RST_BITS }>(P::LD8(_t, dw));
-            let s = _mm256_sub_epi32(_mm256_slli_epi32::<{ SGRPROJ_RST_BITS }>(P::LD8(_t, sw)), d);
+            let d = _mm256_slli_epi32::<{ SGRPROJ_RST_BITS }>(lr_ld8::<P>(_t, dw));
+            let s = _mm256_sub_epi32(
+                _mm256_slli_epi32::<{ SGRPROJ_RST_BITS }>(lr_ld8::<P>(_t, sw)),
+                d,
+            );
             // Signed low-i32 x low-i32 -> i64 per 64-bit lane, even lanes plus
             // the odd lanes shifted down — the scalar `f1 as i64 * f2 as i64`,
             // exactly.

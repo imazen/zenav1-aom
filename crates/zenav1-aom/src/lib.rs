@@ -1,9 +1,8 @@
 //! `zenav1-aom` — a pure-Rust AV1 codec tested against libaom v3.15.3.
 //!
-//! This is a thin facade that re-exports the workspace's published crates as a
-//! single dependency:
+//! This is a thin facade that re-exports the workspace's decoder and encoder as
+//! a single dependency:
 //!
-//! - [`dsp`] — the DSP / transform / quant / entropy kernels (always present).
 //! - [`decode`] — the AV1 decoder (feature `decode`, enabled by default).
 //! - [`encode`] — the AV1 encoder (feature `encode`, enabled by default).
 //!   Its self-contained still-image entry point is
@@ -18,13 +17,11 @@
 //!
 //! ```toml
 //! # decoder + encoder (default)
-//! zenav1-aom = "0.1.0"
+//! zenav1-aom = "0.2.0"
 //! # decoder only (wasm / size-sensitive)
-//! zenav1-aom = { version = "0.1.0", default-features = false, features = ["decode"] }
+//! zenav1-aom = { version = "0.2.0", default-features = false, features = ["decode"] }
 //! ```
 #![forbid(unsafe_code)]
-
-pub use aom_dsp as dsp;
 
 #[cfg(feature = "decode")]
 pub use aom_decode as decode;

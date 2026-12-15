@@ -6,20 +6,19 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenav1-aom.txt 4 lines (supported surface) | zenav1-aom.features.txt 0 added (features: avx512,decode,encode,experimental-video,rayon,whereat,zencodec,zenpixels) | zenav1-aom.internal.txt 0 lines (0 hidden + 0 excluded-feature)
+# files: zenav1-aom.txt 3 lines (supported surface) | zenav1-aom.features.txt 0 added (features: avx512,decode,encode,experimental-video,rayon,whereat,zencodec,zenpixels) | zenav1-aom.internal.txt 0 lines (0 hidden + 0 excluded-feature)
 # arch-unique surface: (none — portable on every target)
 
 ## summary
 #
 #   pub modules                                 1
-#   re-exports                                  3
+#   re-exports                                  2
 #
 # per-module pub lines:
-#   (root)                            4
+#   (root)                            3
 
-## items (4 lines)
+## items (3 lines)
 
 pub mod zenav1_aom
 pub use decode
-pub use dsp
 pub use encode
