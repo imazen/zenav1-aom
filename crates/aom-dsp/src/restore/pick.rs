@@ -74,26 +74,9 @@ const WIENER_TAP_SCALE_FACTOR: i64 = 1 << 16;
 const NUM_WIENER_ITERS: i32 = 5;
 
 pub(crate) mod sealed {
-    #[allow(dead_code)]
-    pub enum PixelArray16<'a> {
-        U8(&'a [u8; 16]),
-        U16(&'a [u16; 16]),
-    }
-
-    #[allow(dead_code)]
-    pub enum PixelArray8<'a> {
-        U8(&'a [u8; 8]),
-        U16(&'a [u16; 8]),
-    }
-
-    /// Crate-private seal for [`super::LrPixel`]. Dispatch goes through this
-    /// pure-Rust enum view so zero `archmage` or `core::arch` types are
-    /// reachable from the public `LrPixel` trait.
-    #[allow(dead_code)]
-    pub trait Sealed: Copy {
-        fn as_array16(a: &[Self; 16]) -> PixelArray16<'_>;
-        fn as_array8(a: &[Self; 8]) -> PixelArray8<'_>;
-    }
+    /// Crate-private seal for [`super::LrPixel`]. Methodless so no internal
+    /// helper or SIMD type is reachable through `T: LrPixel`.
+    pub trait Sealed: 'static {}
 }
 
 /// Pixel carrier for the lowbd restoration-statistics kernels — `u8` at
@@ -158,9 +141,13 @@ pub(crate) fn lr_ld16<P: LrPixel>(
     t: archmage::X64V3Token,
     c: &[P; 16],
 ) -> archmage::intrinsics::x86_64::__m256i {
-    match P::as_array16(c) {
-        sealed::PixelArray16::U8(a) => lr_ld16_u8(t, a),
-        sealed::PixelArray16::U16(a) => lr_ld16_u16(t, a),
+    let any: &dyn core::any::Any = c;
+    if let Some(a) = any.downcast_ref::<[u8; 16]>() {
+        lr_ld16_u8(t, a)
+    } else if let Some(a) = any.downcast_ref::<[u16; 16]>() {
+        lr_ld16_u16(t, a)
+    } else {
+        unreachable!("LrPixel is sealed to u8 and u16")
     }
 }
 
@@ -170,9 +157,13 @@ pub(crate) fn lr_ld8<P: LrPixel>(
     t: archmage::X64V3Token,
     c: &[P; 8],
 ) -> archmage::intrinsics::x86_64::__m256i {
-    match P::as_array8(c) {
-        sealed::PixelArray8::U8(a) => lr_ld8_u8(t, a),
-        sealed::PixelArray8::U16(a) => lr_ld8_u16(t, a),
+    let any: &dyn core::any::Any = c;
+    if let Some(a) = any.downcast_ref::<[u8; 8]>() {
+        lr_ld8_u8(t, a)
+    } else if let Some(a) = any.downcast_ref::<[u16; 8]>() {
+        lr_ld8_u16(t, a)
+    } else {
+        unreachable!("LrPixel is sealed to u8 and u16")
     }
 }
 
@@ -182,22 +173,17 @@ pub(crate) fn lr_ld8_s16<P: LrPixel>(
     t: archmage::NeonToken,
     c: &[P; 8],
 ) -> archmage::intrinsics::aarch64::int16x8_t {
-    match P::as_array8(c) {
-        sealed::PixelArray8::U8(a) => lr_ld8_s16_u8(t, a),
-        sealed::PixelArray8::U16(a) => lr_ld8_s16_u16(t, a),
+    let any: &dyn core::any::Any = c;
+    if let Some(a) = any.downcast_ref::<[u8; 8]>() {
+        lr_ld8_s16_u8(t, a)
+    } else if let Some(a) = any.downcast_ref::<[u16; 8]>() {
+        lr_ld8_s16_u16(t, a)
+    } else {
+        unreachable!("LrPixel is sealed to u8 and u16")
     }
 }
 
-impl sealed::Sealed for u8 {
-    #[inline(always)]
-    fn as_array16(a: &[u8; 16]) -> sealed::PixelArray16<'_> {
-        sealed::PixelArray16::U8(a)
-    }
-    #[inline(always)]
-    fn as_array8(a: &[u8; 8]) -> sealed::PixelArray8<'_> {
-        sealed::PixelArray8::U8(a)
-    }
-}
+impl sealed::Sealed for u8 {}
 
 impl LrPixel for u8 {
     const ZERO: Self = 0;
@@ -219,16 +205,7 @@ impl LrPixel for u8 {
     }
 }
 
-impl sealed::Sealed for u16 {
-    #[inline(always)]
-    fn as_array16(a: &[u16; 16]) -> sealed::PixelArray16<'_> {
-        sealed::PixelArray16::U16(a)
-    }
-    #[inline(always)]
-    fn as_array8(a: &[u16; 8]) -> sealed::PixelArray8<'_> {
-        sealed::PixelArray8::U16(a)
-    }
-}
+impl sealed::Sealed for u16 {}
 
 impl LrPixel for u16 {
     const ZERO: Self = 0;
