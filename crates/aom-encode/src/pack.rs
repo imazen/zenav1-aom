@@ -2969,6 +2969,9 @@ pub fn pack_tile_from_trees_lr_pulse(
     mut inter_cdfs: Option<&mut crate::inter_costs::InterFrameCdfs>,
     stop: Option<&dyn how_far::Pulse>,
 ) -> Result<(), enough::StopReason> {
+    // This pass starts a fresh writer. Match the signaled frame CDF
+    // policy just as the analysis pass does before writing tile symbols.
+    enc.allow_update_cdf = pack_cfg.allow_update_cdf;
     let mut lr_refs = LrRefState::default();
     // `part_sf.partition_search_type == VAR_BASED_PARTITION` — allintra
     // speed >= 7 (speed_features.c:571; same expression pack_tile derives at

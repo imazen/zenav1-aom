@@ -1002,11 +1002,10 @@ worker; slack 1.34x (1024 s0) .. 3.21x (1x1).
   because it BOOTSTRAPPED the header from C and compared tile payloads on 64x64 cells at cq
   the ramps do not fire; this gate authors the header and sweeps wider). Localize with
   playbook §10 decode-both on `Iq 420 64x64 cq20 s0 lr0` (1949 vs 1926 B).
-- **ONE CORRUPT-STREAM KNOB, REFUSED BY NAME.** `tools.cdf_update_mode = 0`
-  (`disable_cdf_update = 1`) produced a stream the real libaom decoder REJECTS while
-  aomenc's own `--cdf-update-mode=0` stream decodes — the pack still adapts CDFs the header
-  said it would not. Refused with `Unsupported` (KB-53 named) until fixed; a knob that emits a
-  non-conformant stream is worse than a divergence and cannot ship as a divergence.
+- **Frozen CDF stills fixed 2026-12-17.** The final tile writer now repeats
+  the header's CDF update policy when creating its entropy writer. With
+  `tools.cdf_update_mode = 0`, all nine 8/10/12-bit and speed 0/6/9
+  cases match libaom byte-for-byte. Both decoders agree on the coded planes.
 - **An oracle-decoder oddity, recorded so it is not chased:** `ref_decode_av1_kf` rejects
   libaom's OWN `tv15` (chroma-scaling-from-luma) grain stream on a MONOCHROME frame; the
   port's stream is byte-identical to it. The grain gate runs the decode leg only where the
