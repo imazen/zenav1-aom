@@ -126,7 +126,7 @@ against C, but the shipping API exposes no knob for them yet.
 | Superres, fixed denominator | ✅ `superres_denom` (CDEF/LR off) | ✅ | `self_contained_tools` (18/18) + `encoder_gate_superres_*` |
 | `--deltaq-mode` 2 / 3 / 6, `--delta-lf-mode` | ✅ `quality.deltaq_mode` / `delta_lf` | ⚠️ 3 and 6 at speeds 0–3 yes; mode 2 and the nonrd speeds diverge (pinned, KB-53) | `self_contained_tools` + `deltaq_mode*_e2e` |
 | Film-grain table inject | ⚠️ `KeyFrameConfig::film_grain` requires `__internals` (internal/harness feature; default-off) | ✅ | `self_contained_tools` (10/10) + `film_grain_gate` |
-| Partition / intra-tool / tx-control disable knobs (C8–C11) | ✅ `tools` | ✅ 46/48 (`--intra-dct-only` at speed 0 pinned) · `cdf_update_mode=0` REFUSED (KB-53) | `self_contained_tools` + `toggles_rd_close` |
+| Partition / intra-tool / tx-control disable knobs (C8–C11) | ✅ `tools` | ✅ 48/48 coding-tool cells and 9/9 frozen-CDF still cells | `self_contained_tools` + `toggles_rd_close` |
 | Screen-tools **trial encode** (`av1_determine_sc_tools_with_encoding`) | ❌ | ❌ unported | scoped in [`PARITY.md`](PARITY.md) C3 |
 | Inter / video encode | Low-delay GOOD | — | see the video table |
 

@@ -912,16 +912,6 @@ impl KeyFrameConfig {
                 "tools.cdf_update_mode: must be 0, 1 or 2",
             ));
         }
-        // MEASURED 2026-09-11 (`self_contained_tools`): with `disable_cdf_update = 1`
-        // this path emits a stream the REAL libaom decoder REJECTS, while aomenc's
-        // own `--cdf-update-mode=0` stream decodes — a pack-side conformance bug
-        // (KB-53), not a divergence. A refusal by name is the honest contract
-        // until the pack stops adapting CDFs the header said it would not.
-        if cfg.tools.cdf_update_mode == 0 {
-            return Err(KeyFrameError::Unsupported(
-                "tools.cdf_update_mode = 0 (disable_cdf_update): the pack still adapts CDFs and                  the real libaom decoder rejects the stream (KB-53) — use 1 or 2",
-            ));
-        }
         // Film grain: the writer codes each field at a fixed width, so a value
         // outside its field would be silently truncated into a different stream.
         if let Some(g) = &cfg.film_grain {

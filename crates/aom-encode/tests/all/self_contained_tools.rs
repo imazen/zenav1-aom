@@ -673,9 +673,27 @@ fn coding_tools_byte_match_real_aomenc() {
     // chroma tx type via `av1_get_tx_type` — the UV-MODE-DERIVED type, not
     // the DCT the search mask pinned — so directional chroma modes evaluated
     // with a hugely inflated pixel-domain distortion and were pruned. The
-    // port applied the searched type. `--cdf-update-mode=0` is REFUSED by
-    // name (KB-53) and is exercised in `new_knob_refusals_are_named` instead.
+    // port applied the searched type. Frozen CDF decoding has a separate gate.
     report("coding tools", &out, &[]);
+}
+
+/// Frozen CDFs must decode on both implementations, including the final
+/// tile re-pack path. Keep this separate from the coding-tool byte grid.
+#[test]
+fn frozen_cdf_stills_decode_in_both_implementations() {
+    let mut outcomes = Vec::new();
+    for depth in [8, 10, 12] {
+        for speed in [0, 6, 9] {
+            let mut cfg = base(129, 67, depth, false, (1, 1), 32, speed);
+            cfg.tools.cdf_update_mode = 0;
+            outcomes.push(run(
+                &format!("frozen CDF {depth}-bit speed {speed}"),
+                &cfg,
+                None,
+            ));
+        }
+    }
+    report("frozen CDF", &outcomes, &[]);
 }
 
 /// `--film-grain-table`: the port signals the parsed table entry in its own
@@ -808,9 +826,6 @@ fn new_knob_refusals_are_named() {
         let mut c7 = base(64, 64, 8, false, (1, 1), 32, 0);
         c7.tools.cdf_update_mode = 3;
         v.push(("cdf update mode 3", c7));
-        let mut c8 = base(64, 64, 8, false, (1, 1), 32, 0);
-        c8.tools.cdf_update_mode = 0;
-        v.push(("cdf update mode 0 (KB-53)", c8));
         v
     };
     for (name, cfg) in cases {
