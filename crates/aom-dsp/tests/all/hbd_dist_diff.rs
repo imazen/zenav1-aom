@@ -70,6 +70,9 @@ fn hbd_sad_variance_byte_identical() {
                 let got = highbd_sad(&a, a_stride, &b, b_stride, w, h);
                 let want = c::ref_hbd_sad(idx, &a, a_stride, &b, b_stride);
                 assert_eq!(got, want, "hbd_sad {w}x{h} bd={bd}");
+                let dispatched =
+                    aom_dsp::dist::simd::sad_u16_simd(&a, a_stride, &b, b_stride, w, h);
+                assert_eq!(dispatched, want, "dispatched hbd_sad {w}x{h} bd={bd}");
 
                 // highbd avg SAD (compound); 17 non-4-side sizes only
                 if !matches!((w, h), (4, 4) | (4, 8) | (4, 16) | (8, 4) | (16, 4)) {

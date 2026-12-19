@@ -544,7 +544,7 @@ fn acc_stat_line_recipe<P: LrPixel>(
 /// Still not done, and named rather than implied: libaom folds pixels in
 /// **16-bit** lanes on top of the fold, which is a further 2x on the multiply
 /// side and needs either a magetypes bump to >= 0.9.29 (for `madd_adjacent`) or
-/// an equivalent widening-multiply-add. `compute_stats_highbd` is untouched.
+/// an equivalent widening-multiply-add.
 ///
 /// 2026-09-15: the x86-64 v3 tier moved out of this body into
 /// [`acc_stat_line_v3_x86`], the same four-pixel fold monomorphized on the
@@ -1053,20 +1053,6 @@ pub fn compute_stats<P: LrPixel>(
     }
 }
 
-/// `find_average_highbd` (pickrst.h).
-fn find_average_highbd(
-    dgd: &[u16],
-    dgd_origin: usize,
-    h_start: i32,
-    h_end: i32,
-    v_start: i32,
-    v_end: i32,
-    stride: i32,
-) -> u16 {
-    // Identical to the lowbd form on u16 planes.
-    find_average(dgd, dgd_origin, h_start, h_end, v_start, v_end, stride)
-}
-
 /// `av1_compute_stats_highbd_c` (pickrst.c): i64 accumulation with the
 /// `bit_depth_divider` normalization (1 / 4 / 16 for bd 8 / 10 / 12).
 #[allow(clippy::too_many_arguments)]
@@ -1087,7 +1073,7 @@ pub fn compute_stats_highbd(
 ) {
     let wiener_win2 = wiener_win * wiener_win;
     let wiener_halfwin = (wiener_win >> 1) as i32;
-    let avg = find_average_highbd(dgd, dgd_origin, h_start, h_end, v_start, v_end, dgd_stride);
+    let avg = find_average(dgd, dgd_origin, h_start, h_end, v_start, v_end, dgd_stride);
     let bit_depth_divider: i64 = match bit_depth {
         12 => 16,
         10 => 4,
@@ -1096,23 +1082,38 @@ pub fn compute_stats_highbd(
 
     m[..wiener_win2].fill(0);
     h[..wiener_win2 * wiener_win2].fill(0);
-    let mut y = [0i32; WIENER_WIN2];
+    let mut m_row = [0i32; WIENER_H_STRIDE];
+    let mut h_row = [0i32; WIENER_H_ROW_LEN];
+    let hstride = wiener_win2.div_ceil(8) * 8;
+    // Reuse the SIMD row accumulator with bounded i32 partial sums. The
+    // largest possible product is 4095² at 12 bits or 1023² at 10 bits, so
+    // each chunk fits in i32. Widen before adding it to the unit totals.
+    let max_cols = if bit_depth == 12 { 128 } else { 2048 };
     for i in v_start..v_end {
-        for j in h_start..h_end {
-            let x = src[(i * src_stride + j) as usize] as i32 - avg as i32;
-            let mut idx = 0usize;
-            for k in -wiener_halfwin..=wiener_halfwin {
-                for l in -wiener_halfwin..=wiener_halfwin {
-                    let off = dgd_origin as isize + ((i + l) * dgd_stride + (j + k)) as isize;
-                    y[idx] = dgd[off as usize] as i32 - avg as i32;
-                    idx += 1;
-                }
-            }
-            debug_assert_eq!(idx, wiener_win2);
+        let src_row = &src[(i * src_stride) as usize..];
+        for start in (h_start..h_end).step_by(max_cols as usize) {
+            let end = start.saturating_add(max_cols).min(h_end);
+            m_row[..hstride].fill(0);
+            h_row[..wiener_win2 * hstride].fill(0);
+            acc_stat_one_line(
+                dgd,
+                dgd_origin,
+                src_row,
+                dgd_stride,
+                start,
+                end,
+                avg,
+                wiener_halfwin,
+                wiener_win2,
+                &mut m_row,
+                &mut h_row,
+                hstride,
+                i,
+            );
             for k in 0..wiener_win2 {
-                m[k] += y[k] as i64 * x as i64;
+                m[k] += i64::from(m_row[k]);
                 for l in k..wiener_win2 {
-                    h[k * wiener_win2 + l] += y[k] as i64 * y[l] as i64;
+                    h[k * wiener_win2 + l] += i64::from(h_row[k * hstride + l]);
                 }
             }
         }
