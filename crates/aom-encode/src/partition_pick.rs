@@ -1832,6 +1832,7 @@ fn leaf_pick_sb_modes(
                 use_transform_domain_distortion: cfg.pol.use_transform_domain_distortion,
                 tx_domain_dist_threshold: cfg.pol.tx_domain_dist_threshold,
                 predict_dc_level: cfg.pol.predict_dc_level,
+                coeff_opt_satd_threshold: cfg.pol.coeff_opt_satd_threshold,
                 prune_2d_txfm_mode: cfg.pol.prune_2d_txfm_mode,
                 skip_tx_search: cfg.pol.skip_tx_search,
                 prune_tx_type_using_stats: cfg.pol.prune_tx_type_using_stats,

@@ -24,7 +24,7 @@ use crate::tx_search::{
 };
 use crate::{
     BlockContext, OptimizeInputs, QuantKind, QuantParams, XformQuantOptResult,
-    dist_block_tx_domain_qm, dist_qmatrix, xform_quant, xform_quant_optimize,
+    dist_block_tx_domain_qm, dist_qmatrix, xform_quant, xform_quant_optimize_split,
 };
 use aom_dsp::txb::{
     CoeffCostTables, TxTypeCosts, cost_coeffs_txb, ext_tx_set_type, get_tx_type_cost, get_txb_ctx,
@@ -243,6 +243,8 @@ pub struct InterLeafInputs<'a> {
     /// `txfm_params->predict_dc_level` at DEFAULT_EVAL
     /// (`predict_dc_levels[dc_blk_pred_level][0]`: 1 at allintra speed >= 6).
     pub predict_dc_level: u32,
+    /// SATD limit for per-transform trellis selection. MAX disables this check.
+    pub coeff_opt_satd_threshold: u32,
     /// DEFAULT_EVAL `prune_2d_txfm_mode` / `skip_tx_search` /
     /// `prune_tx_type_using_stats` (see `IntrabcVarTxKnobs`).
     pub prune_2d_txfm_mode: i32,
@@ -568,16 +570,24 @@ pub fn search_tx_type_inter(
         <= (coeff_opt_dist_threshold as u64) * (qstep as u64) * (qstep as u64);
     let skip_trellis = !perform_block_coeff_opt;
 
-    // av1_setup_quant: FP with trellis, B without (USE_B_QUANT_NO_TRELLIS=1).
-    let kind = if skip_trellis {
-        QuantKind::B
-    } else {
-        QuantKind::Fp
+    // IntraBC uses DEFAULT_EVAL. When the SATD check runs, setup_quant
+    // clears the candidate matrix even if it keeps FP. The trellis still
+    // uses the frame matrix, as in the intra transform search.
+    let limit = inp.coeff_opt_satd_threshold;
+    let check_satd = crate::tx_search::satd_trellis_skip_arm_runs(limit, skip_trellis);
+    let mut coeff = Vec::new();
+    let mut fwd = aom_dsp::transform::txfm2d::FwdTxfmScratch::default();
+    let build_qp = |kind, level| {
+        let mut qp = QuantParams::from_plane_rows(inp.rows, kind, inp.bd, inp.lossless);
+        if let Some(level) = level {
+            qp = qp.with_qm(level, inp.bctx.plane);
+        }
+        qp
     };
-    let mut qp = QuantParams::from_plane_rows(inp.rows, kind, inp.bd, inp.lossless);
-    if let Some(level) = inp.qm_level {
-        qp = qp.with_qm(level, 0);
-    }
+    let qm = crate::tx_search::qparam_qm_level_in_search(limit, skip_trellis, inp.qm_level);
+    let qp_fp = build_qp(QuantKind::Fp, qm);
+    let qp_b = build_qp(QuantKind::B, qm);
+    let qp_trellis = build_qp(QuantKind::Fp, inp.qm_level);
     let trellis_rdmult = if inp.bctx.plane > 0 {
         trellis_rdmult_inter_uv(
             inp.rdmult,
@@ -622,11 +632,29 @@ pub fn search_tx_type_inter(
             inp.residual
         };
 
-        // Forward transform + quantize (+ trellis + rate). At speed 0
-        // `coeff_opt_satd_threshold == UINT_MAX` so the SATD trellis-skip is a
-        // no-op (skip_trellis is decided by the MSE gate above).
-        let (res, rate_cost): (XformQuantOptResult, i32) = if !skip_trellis {
-            let r = xform_quant_optimize(residual, tx_size, tx_type, kind, &qp, inp.bctx, &opt);
+        // A single block can mix B and FP candidates. A previous type's
+        // decision must not disable the check for the next type.
+        let skip_candidate = skip_trellis
+            || (check_satd
+                && crate::tx_search::skip_trellis_opt_based_on_satd(
+                    residual, tx_size, tx_type, inp.bd, qstep, limit, &mut coeff, &mut fwd,
+                ));
+        let (kind, qp) = if skip_candidate {
+            (QuantKind::B, &qp_b)
+        } else {
+            (QuantKind::Fp, &qp_fp)
+        };
+        let (res, rate_cost): (XformQuantOptResult, i32) = if !skip_candidate {
+            let r = xform_quant_optimize_split(
+                residual,
+                tx_size,
+                tx_type,
+                kind,
+                qp,
+                &qp_trellis,
+                inp.bctx,
+                &opt,
+            );
             let ttc = if r.eob > 0 {
                 get_tx_type_cost(
                     inp.tx_type_costs,
@@ -646,7 +674,7 @@ pub fn search_tx_type_inter(
             let rate = r.rate + ttc;
             (r, rate)
         } else {
-            let xq = xform_quant(residual, tx_size, tx_type, kind, &qp, false);
+            let xq = xform_quant(residual, tx_size, tx_type, kind, qp, false);
             let (txb_skip_ctx, dc_sign_ctx) = get_txb_ctx(
                 inp.bctx.plane_bsize,
                 tx_size,
@@ -700,7 +728,7 @@ pub fn search_tx_type_inter(
         // block → pixel domain; `use_txd` → transform domain; otherwise the
         // pixel-domain / high-energy-tx-domain hybrid (for tx64 / high-energy
         // the tx-domain fallback).
-        let dqm = dist_qmatrix(&qp, tx_size, tx_type);
+        let dqm = dist_qmatrix(qp, tx_size, tx_type);
         let dscan = scan(tx_size, tx_type);
         let (dist, sse): (i64, i64) = if res.eob == 0 {
             (block_sse, block_sse)
@@ -1044,6 +1072,8 @@ pub struct VarTxEnv<'a> {
     pub use_transform_domain_distortion: u8,
     pub tx_domain_dist_threshold: u32,
     pub predict_dc_level: u32,
+    /// SATD limit for per-transform trellis selection. MAX disables this check.
+    pub coeff_opt_satd_threshold: u32,
     /// DEFAULT_EVAL `prune_2d_txfm_mode` / `skip_tx_search` /
     /// `prune_tx_type_using_stats` (see `IntrabcVarTxKnobs`).
     pub prune_2d_txfm_mode: i32,
@@ -1209,6 +1239,7 @@ fn try_tx_block_no_split(
         use_transform_domain_distortion: env.use_transform_domain_distortion,
         tx_domain_dist_threshold: env.tx_domain_dist_threshold,
         predict_dc_level: env.predict_dc_level,
+        coeff_opt_satd_threshold: env.coeff_opt_satd_threshold,
         prune_2d_txfm_mode: env.prune_2d_txfm_mode,
         skip_tx_search: env.skip_tx_search,
         prune_tx_type_using_stats: env.prune_tx_type_using_stats,
@@ -2056,6 +2087,7 @@ pub(crate) fn search_uniform_inter_tx(
                 use_transform_domain_distortion: env.use_transform_domain_distortion,
                 tx_domain_dist_threshold: env.tx_domain_dist_threshold,
                 predict_dc_level: env.predict_dc_level,
+                coeff_opt_satd_threshold: env.coeff_opt_satd_threshold,
                 prune_2d_txfm_mode: env.prune_2d_txfm_mode,
                 skip_tx_search: env.skip_tx_search,
                 prune_tx_type_using_stats: env.prune_tx_type_using_stats,
@@ -2256,6 +2288,8 @@ pub struct InterUvEnv<'a> {
     pub use_transform_domain_distortion: u8,
     pub tx_domain_dist_threshold: u32,
     pub predict_dc_level: u32,
+    /// SATD limit for per-transform trellis selection. MAX disables this check.
+    pub coeff_opt_satd_threshold: u32,
     /// DEFAULT_EVAL `prune_2d_txfm_mode` / `skip_tx_search` /
     /// `prune_tx_type_using_stats` (see `IntrabcVarTxKnobs`).
     pub prune_2d_txfm_mode: i32,
@@ -2416,6 +2450,7 @@ pub fn txfm_uvrd_inter(env: &InterUvEnv, ref_best_rd: i64) -> Option<InterUvResu
                     use_transform_domain_distortion: env.use_transform_domain_distortion,
                     tx_domain_dist_threshold: env.tx_domain_dist_threshold,
                     predict_dc_level: env.predict_dc_level,
+                    coeff_opt_satd_threshold: env.coeff_opt_satd_threshold,
                     prune_2d_txfm_mode: env.prune_2d_txfm_mode,
                     skip_tx_search: env.skip_tx_search,
                     prune_tx_type_using_stats: env.prune_tx_type_using_stats,

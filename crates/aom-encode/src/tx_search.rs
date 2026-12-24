@@ -836,7 +836,7 @@ pub fn qparam_qm_level_in_search(
 /// this block). The `skip_trellis || threshold == UINT_MAX` early return
 /// (tx_search.c:1986) is applied by the caller before this runs.
 #[allow(clippy::too_many_arguments)]
-fn skip_trellis_opt_based_on_satd(
+pub(crate) fn skip_trellis_opt_based_on_satd(
     residual: &[i16],
     tx_size: usize,
     tx_type: usize,
