@@ -161,3 +161,58 @@ fn intra_tx_depth_nn_matches_real_c_inference() {
         "the random sweep must exercise all three verdicts: {counts:?}"
     );
 }
+
+/// Synthetic residuals on opposite sides of the split and largest cutoffs.
+/// The native and scalar scores differ by one 1/512 step at each boundary.
+#[test]
+fn intra_depth_uses_encoder_inference_order_at_both_cutoffs() {
+    c::ref_init();
+    let weights = [&w::W0[..], &w::W1[..]].concat();
+    let biases = [&w::B0[..], &w::B1[..]].concat();
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    let avx2 = false;
+    for (diff, variance, qindex) in [
+        (
+            [
+                40, 46, 32, 41, 27, 24, 23, 25, 30, 30, 10, 28, 27, 26, 25, 27, 44, 47, 29, 44, 27,
+                28, 24, 25, 35, 21, 22, 18, 26, 29, 23, 28, 42, 11, 37, 34, 29, 28, 30, 27, 7, 42,
+                23, 47, 28, 27, 28, 26, 34, 7, 27, 19, 29, 30, 25, 30, 32, 24, 30, 16, 29, 24, 27,
+                30,
+            ],
+            1049,
+            126,
+        ),
+        (
+            [
+                -7, 28, 70, 70, -75, -90, 52, -57, 10, 74, 35, 75, 74, 57, 122, 138, 45, 47, 34,
+                48, 118, 153, -85, -41, 48, 24, 42, 53, 30, 3, 11, -36, 42, 76, 12, 27, -14, 68,
+                153, 53, 61, 16, 54, 24, 102, -76, 10, 85, 31, 48, 67, 48, 29, -16, -39, 121, 6,
+                36, 19, 34, 111, 132, 65, -38,
+            ],
+            11215,
+            83,
+        ),
+    ] {
+        let features = c_features(&diff, variance, qindex);
+        let predict = if avx2 {
+            c::ref_nn_predict_dispatched
+        } else {
+            c::ref_nn_predict
+        };
+        let score = predict(&features, 14, 1, &[16], &weights, &biases, true)[0];
+        let expected = if score <= w::PRUNE_THRESH[0] {
+            TxPruneType::Split
+        } else if score > w::PRUNE_THRESH[1] {
+            TxPruneType::Largest
+        } else {
+            TxPruneType::None
+        };
+        assert_eq!(
+            ml_predict_intra_tx_depth_prune(&diff, 8, variance, qindex, 8),
+            expected,
+            "qindex={qindex}, score={score}"
+        );
+    }
+}

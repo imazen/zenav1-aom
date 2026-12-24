@@ -108,3 +108,22 @@ fn prune_tx_2d_matches_c() {
         "cases where the prune shrank the mask: {nontrivial}"
     );
 }
+
+/// Synthetic 4x4 residual. At prune level 3 the dispatched reference
+/// keeps V_ADST (bit 12) on AVX2. The scalar reference drops it.
+#[test]
+fn intrabc_transform_mask_uses_encoder_inference_order() {
+    c::ref_init();
+    let diff = [
+        9, 111, -59, -124, 95, -34, 5, 81, 30, -95, -3, -42, 5, -79, -57, 107,
+    ];
+    let (scalar, _) = c::ref_prune_tx_2d(&diff, 4, 0, 5, 3, u16::MAX);
+    assert_eq!(scalar, 0xe300);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    let avx2 = false;
+    let result =
+        aom_encode::prune_tx_2d::prune_tx_2d_dispatched(&diff, 4, 0, 5, 3, u16::MAX).unwrap();
+    assert_eq!(result.allowed_tx_mask, if avx2 { 0xf300 } else { scalar });
+}

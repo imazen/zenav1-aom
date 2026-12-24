@@ -12,7 +12,7 @@
 #   pub modules                                83
 #   pub types (struct/enum/trait/alias)       319
 #   pub consts/statics                        641
-#   free functions                            671
+#   free functions                            672
 #   inherent methods                         1064
 #   struct fields                            2106
 #   enum variants                             182
@@ -23,11 +23,11 @@
 #
 # per-module pub lines:
 #   (root)                           22
-#   aom_encode                     5038
+#   aom_encode                     5039
 #   u16                               4
 #   u8                                4
 
-## items (5032 lines)
+## items (5033 lines)
 
 #[non_exhaustive] pub enum aom_encode::low_complexity_decode::SplitPartitionPenalty
 #[non_exhaustive] pub enum aom_encode::partition_pick::PartitionModeCache
@@ -3886,6 +3886,7 @@ pub fn aom_encode::pickcdef::av1_pick_cdef_from_qp(i32, i32, u8, i32, bool, bool
 pub fn aom_encode::pickcdef::get_cdef_filter_strengths(i32, i32) -> (i32, i32)
 pub fn aom_encode::pixel_distortion(&[i32], usize, usize, &[u16], &[u16], i32) -> i64
 pub fn aom_encode::prune_tx_2d::prune_tx_2d(&[i16], usize, usize, usize, usize, u16) -> core::option::Option<aom_encode::prune_tx_2d::PruneTx2dResult>
+pub fn aom_encode::prune_tx_2d::prune_tx_2d_dispatched(&[i16], usize, usize, usize, usize, u16) -> core::option::Option<aom_encode::prune_tx_2d::PruneTx2dResult>
 pub fn aom_encode::rate_model::bpmb_enumerator(bool, bool) -> i32
 pub fn aom_encode::rate_model::compute_qdelta(f64, f64, u8, i32, i32) -> i32
 pub fn aom_encode::rate_model::convert_qindex_to_q(i32, u8) -> f64

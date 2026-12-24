@@ -5,10 +5,8 @@
 //! product + fast-softmax + adaptive threshold keep/prune the tx-type mask and
 //! reorder the search `txk_map`.
 //!
-//! Scope: `prune_2d_txfm_mode == TX_TYPE_PRUNE_1` (the witness config); the
-//! `>= TX_TYPE_PRUNE_4` extra cumulative-probability pruning is not reached.
-//! All arithmetic transcribed bit-exactly from the C (f32 NN eval + f64 `+0.5`
-//! prec-reduce + i64 correlation accumulators + the `av1_sort_fi32_*` networks).
+//! Covers prune levels 1 through 3. Levels 4 and above also use cumulative
+//! probability pruning. The inference order follows the partition predictor.
 
 use crate::prune_tx_2d_nn_weights::{PRUNE_TX_2D_HOR, PRUNE_TX_2D_VER, PruneTx2dNn};
 
@@ -30,14 +28,6 @@ const TX_TYPE_TABLE_2D: [usize; 16] = [
 
 /// `TX_TYPE_INVALID` (255).
 pub const TX_TYPE_INVALID: usize = 255;
-
-/// `av1_nn_output_prec_reduce` (ml.c:19, reduce_prec=1): `((int)(x*512 + 0.5))/512`,
-/// the `+0.5` a f64 literal (`x*512` f32, promoted for the add), trunc-to-zero.
-#[inline]
-fn prec_reduce(x: f32) -> f32 {
-    let scaled = x * 512.0f32;
-    ((f64::from(scaled) + 0.5) as i32) as f32 / 512.0f32
-}
 
 /// `approx_exp` (mathutils.h:129) — the reinterpret-cast fast exp used by
 /// `av1_nn_fast_softmax_16`. `A = (1<<23)/ln2` in f32, `(int32)(y*A)` truncates,
@@ -74,26 +64,25 @@ fn nn_fast_softmax_16(input: &[f32; 16], output: &mut [f32; 16]) {
     }
 }
 
-/// `av1_nn_predict_c` (ml.c:31) for a hor/ver tx-type NN: `num_inputs ->
-/// num_hidden (ReLU) -> 4`, then `av1_nn_output_prec_reduce` (reduce_prec=1).
-/// Node-major weights `w0[node*num_inputs + i]`, `w1[node*num_hidden + i]`.
-fn nn_predict_4(features: &[f32], nn: &PruneTx2dNn, out: &mut [f32; 4]) {
-    let (ni, nh) = (nn.num_inputs, nn.num_hidden);
-    let mut hidden = [0f32; 16]; // max num_hidden = 16
-    for node in 0..nh {
-        let mut val = nn.b0[node];
-        for i in 0..ni {
-            val += nn.w0[node * ni + i] * features[i];
-        }
-        hidden[node] = if val > 0.0 { val } else { 0.0 };
-    }
-    for (node, o) in out.iter_mut().enumerate() {
-        let mut val = nn.b1[node];
-        for i in 0..nh {
-            val += nn.w1[node * nh + i] * hidden[i];
-        }
-        *o = prec_reduce(val);
-    }
+/// Match the encoder's inference order before thresholding transform types.
+/// Even one step after precision reduction can add or remove a candidate.
+fn nn_predict_4<const DISPATCH: bool>(features: &[f32], nn: &PruneTx2dNn, out: &mut [f32; 4]) {
+    debug_assert_eq!(features.len(), nn.num_inputs);
+    use crate::cnn_partition::nn::{nn_predict, nn_predict_dispatched};
+    let predict = if DISPATCH {
+        nn_predict_dispatched
+    } else {
+        nn_predict
+    };
+    predict(
+        features,
+        &[nn.num_hidden],
+        &[nn.w0, nn.w1],
+        &[nn.b0, nn.b1],
+        4,
+        true,
+        out,
+    );
 }
 
 /// `get_energy_distribution_finer` (tx_search.c:1465): fills `hordist[0..hf-1]`
@@ -345,18 +334,55 @@ fn sort_fi32_16(k: &mut [f32], v: &mut [i32]) {
     }
 }
 
-/// The result of [`prune_tx_2d`]: the pruned mask + the reordered search order
+/// The result of [`prune_tx_2d_dispatched`]: the pruned mask + the reordered search order
 /// (`txk_map`, with `TX_TYPE_INVALID` padding after the allowed types).
 pub struct PruneTx2dResult {
     pub allowed_tx_mask: u16,
     pub txk_map: [usize; 16],
 }
 
-/// `prune_tx_2D` (tx_search.c:1541) at `TX_TYPE_PRUNE_1`. `diff` is the txb's
-/// residual (`bw x bh`, stride `stride`). Returns the pruned mask + reordered
-/// txk_map, or `None` when the prune does not apply (set type or NULL nnconfig)
-/// — the caller then keeps its mask + the identity order.
+/// Scalar differential entry point for the reference shim, which calls
+/// the scalar predictors explicitly even on SIMD hosts.
+#[cfg(feature = "__internals")]
 pub fn prune_tx_2d(
+    diff: &[i16],
+    stride: usize,
+    tx_size: usize,
+    tx_set_type: usize,
+    prune_mode: usize,
+    allowed_tx_mask: u16,
+) -> Option<PruneTx2dResult> {
+    prune_impl::<false>(
+        diff,
+        stride,
+        tx_size,
+        tx_set_type,
+        prune_mode,
+        allowed_tx_mask,
+    )
+}
+
+/// Encoder entry point. Keep the original mask and order when pruning
+/// does not apply to this transform set or size.
+pub fn prune_tx_2d_dispatched(
+    diff: &[i16],
+    stride: usize,
+    tx_size: usize,
+    tx_set_type: usize,
+    prune_mode: usize,
+    allowed_tx_mask: u16,
+) -> Option<PruneTx2dResult> {
+    prune_impl::<true>(
+        diff,
+        stride,
+        tx_size,
+        tx_set_type,
+        prune_mode,
+        allowed_tx_mask,
+    )
+}
+
+fn prune_impl<const DISPATCH: bool>(
     diff: &[i16],
     stride: usize,
     tx_size: usize,
@@ -383,8 +409,8 @@ pub fn prune_tx_2d(
 
     let mut hscores = [0f32; 4];
     let mut vscores = [0f32; 4];
-    nn_predict_4(&hfeatures[..hfeatures_num], nn_hor, &mut hscores);
-    nn_predict_4(&vfeatures[..vfeatures_num], nn_ver, &mut vscores);
+    nn_predict_4::<DISPATCH>(&hfeatures[..hfeatures_num], nn_hor, &mut hscores);
+    nn_predict_4::<DISPATCH>(&vfeatures[..vfeatures_num], nn_ver, &mut vscores);
 
     let mut scores_2d_raw = [0f32; 16];
     for i in 0..4 {
