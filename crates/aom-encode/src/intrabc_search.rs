@@ -2536,6 +2536,8 @@ pub struct IntrabcVarTxKnobs {
     pub skip_txfm_level: u32,
     /// DEFAULT_EVAL `txfm_params->predict_dc_level` (1 at allintra speed >= 6).
     pub predict_dc_level: u32,
+    /// SATD limit for per-transform trellis selection. MAX disables this check.
+    pub coeff_opt_satd_threshold: u32,
     /// `txfm_params->prune_2d_txfm_mode` at DEFAULT_EVAL (the raw sf: PRUNE_1
     /// default, PRUNE_2 at allintra speed >= 1, PRUNE_3 at speed >= 4) — the
     /// `prune_tx_2D` aggressiveness row + `allowed_tx_count` (tx_search.c:1931).
@@ -3062,6 +3064,7 @@ pub fn rd_pick_intrabc_mode_sb(
                     use_transform_domain_distortion: a.vartx.use_transform_domain_distortion,
                     tx_domain_dist_threshold: a.vartx.tx_domain_dist_threshold,
                     predict_dc_level: a.vartx.predict_dc_level,
+                    coeff_opt_satd_threshold: a.vartx.coeff_opt_satd_threshold,
                     prune_2d_txfm_mode: a.vartx.prune_2d_txfm_mode,
                     skip_tx_search: a.vartx.skip_tx_search,
                     prune_tx_type_using_stats: a.vartx.prune_tx_type_using_stats,
@@ -3222,6 +3225,7 @@ pub fn rd_pick_intrabc_mode_sb(
                 use_transform_domain_distortion: a.vartx.use_transform_domain_distortion,
                 tx_domain_dist_threshold: a.vartx.tx_domain_dist_threshold,
                 predict_dc_level: a.vartx.predict_dc_level,
+                coeff_opt_satd_threshold: a.vartx.coeff_opt_satd_threshold,
                 prune_2d_txfm_mode: a.vartx.prune_2d_txfm_mode,
                 skip_tx_search: a.vartx.skip_tx_search,
                 prune_tx_type_using_stats: a.vartx.prune_tx_type_using_stats,

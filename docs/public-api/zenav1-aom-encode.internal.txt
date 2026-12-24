@@ -14,7 +14,7 @@
 #   pub consts/statics                        641
 #   free functions                            672
 #   inherent methods                         1064
-#   struct fields                            2106
+#   struct fields                            2110
 #   enum variants                             182
 #   re-exports                                  2
 #   trait roster entries (type × trait)      1245
@@ -23,11 +23,11 @@
 #
 # per-module pub lines:
 #   (root)                           22
-#   aom_encode                     5039
+#   aom_encode                     5043
 #   u16                               4
 #   u8                                4
 
-## items (5033 lines)
+## items (5037 lines)
 
 #[non_exhaustive] pub enum aom_encode::low_complexity_decode::SplitPartitionPenalty
 #[non_exhaustive] pub enum aom_encode::partition_pick::PartitionModeCache
@@ -977,6 +977,7 @@ pub aom_encode::intrabc_search::IntrabcLeafArgs::use_chroma_trellis_rd_mult: boo
 pub aom_encode::intrabc_search::IntrabcLeafArgs::vartx: aom_encode::intrabc_search::IntrabcVarTxKnobs
 pub aom_encode::intrabc_search::IntrabcVarTxKnobs::adaptive_txb_search_level: i32
 pub aom_encode::intrabc_search::IntrabcVarTxKnobs::coeff_opt_dist_threshold: u32
+pub aom_encode::intrabc_search::IntrabcVarTxKnobs::coeff_opt_satd_threshold: u32
 pub aom_encode::intrabc_search::IntrabcVarTxKnobs::enable_flip_idtx: bool
 pub aom_encode::intrabc_search::IntrabcVarTxKnobs::init_depth: i32
 pub aom_encode::intrabc_search::IntrabcVarTxKnobs::iq_tuning: bool
@@ -2177,6 +2178,7 @@ pub aom_encode::var_part::ZeromvSkip::force_zeromv_skip_for_sb: i32
 pub aom_encode::var_tx::InterLeafInputs::bctx: &'a aom_encode::BlockContext<'a>
 pub aom_encode::var_tx::InterLeafInputs::bd: u8
 pub aom_encode::var_tx::InterLeafInputs::coeff_costs: &'a aom_dsp::txb::cost::CoeffCostTables<'a>
+pub aom_encode::var_tx::InterLeafInputs::coeff_opt_satd_threshold: u32
 pub aom_encode::var_tx::InterLeafInputs::do_border_pad: bool
 pub aom_encode::var_tx::InterLeafInputs::enable_flip_idtx: bool
 pub aom_encode::var_tx::InterLeafInputs::forced_uv_tx_type: core::option::Option<usize>
@@ -2224,6 +2226,7 @@ pub aom_encode::var_tx::InterUvEnv::adaptive_txb_search_level: i32
 pub aom_encode::var_tx::InterUvEnv::bd: u8
 pub aom_encode::var_tx::InterUvEnv::coeff_costs: &'a aom_dsp::txb::fill::CoeffCostSet
 pub aom_encode::var_tx::InterUvEnv::coeff_opt_dist_threshold: u32
+pub aom_encode::var_tx::InterUvEnv::coeff_opt_satd_threshold: u32
 pub aom_encode::var_tx::InterUvEnv::enable_flip_idtx: bool
 pub aom_encode::var_tx::InterUvEnv::iq_tuning: bool
 pub aom_encode::var_tx::InterUvEnv::left_ctx: [&'a [i8]; 2]
@@ -2278,6 +2281,7 @@ pub aom_encode::var_tx::VarTxEnv::bd: u8
 pub aom_encode::var_tx::VarTxEnv::bsize: usize
 pub aom_encode::var_tx::VarTxEnv::coeff_costs: &'a aom_dsp::txb::fill::CoeffCostSet
 pub aom_encode::var_tx::VarTxEnv::coeff_opt_dist_threshold: u32
+pub aom_encode::var_tx::VarTxEnv::coeff_opt_satd_threshold: u32
 pub aom_encode::var_tx::VarTxEnv::enable_flip_idtx: bool
 pub aom_encode::var_tx::VarTxEnv::init_depth: i32
 pub aom_encode::var_tx::VarTxEnv::iq_tuning: bool

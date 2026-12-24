@@ -106,6 +106,16 @@ fn inter_mask(tx_size: usize, lossless: bool, reduced: bool) -> u16 {
 
 #[test]
 fn search_tx_type_inter_matches_c_chain() {
+    check_inter_chain(3200, u32::MAX);
+}
+
+#[test]
+fn intrabc_speed4_satd_quantizer_matches_c_chain() {
+    check_inter_chain(864, 97);
+}
+
+fn check_inter_chain(mse_limit: u32, satd_limit: u32) {
+    let mut satd_winners = 0;
     c::ref_init();
     let mut rng = Rng(0x1173_a5c2_2026_0713);
     const STRIDE: usize = 160;
@@ -225,6 +235,7 @@ fn search_tx_type_inter_matches_c_chain() {
                 use_transform_domain_distortion: 0,
                 tx_domain_dist_threshold: u32::MAX,
                 predict_dc_level: 0,
+                coeff_opt_satd_threshold: satd_limit,
                 predict_skip_zero_blk_rate: 0,
                 prune_2d_txfm_mode: 1,
                 skip_tx_search: false,
@@ -253,7 +264,7 @@ fn search_tx_type_inter_matches_c_chain() {
                 qm_level: None,
                 prune_2d: false,
             };
-            let got = search_tx_type_inter(&inp, 0, false, 3200, 1, ref_best_rd);
+            let got = search_tx_type_inter(&inp, 0, false, mse_limit, 1, ref_best_rd);
 
             // ---- C chain (inter, loop control transcribed from tx_search.c) ----
             let mask_c = inter_mask(tx_size, lossless, reduced);
@@ -268,8 +279,8 @@ fn search_tx_type_inter_matches_c_chain() {
             bsse_c *= 16;
             let dequant_shift = if bd > 8 { bd as i32 - 5 } else { 3 };
             let qstep_c = (i32::from(plane_rows_c[6 * 8 + 1]) >> dequant_shift) as u64;
-            let skip_trellis_c = !((mse_c as u64) <= 3200u64 * qstep_c * qstep_c);
-            let kind_c = if skip_trellis_c { 1 } else { 0 }; // B : FP
+            let skip_mse = u64::from(mse_c) > u64::from(mse_limit) * qstep_c * qstep_c;
+            let mut skip_trellis_c = skip_mse;
             // Inter luma trellis mult = 16 (plane_rd_mult[is_inter=1][luma]).
             let trellis_rdmult = rpo2((rdmult as i64) * 8 * ((16i64) << (2 * (bd as i32 - 8))), 5);
             let (txb_skip_ctx_c, dc_sign_ctx_c) =
@@ -293,6 +304,16 @@ fn search_tx_type_inter_matches_c_chain() {
                 }
                 let coeff = c::ref_fwd_txfm2d(tx_size, &residual, w, tx_type);
                 let tcoeff = coeff[..n_coeffs].to_vec();
+                // Compare with the reference transform and SATD before quantization.
+                let sum = i64::from(c::ref_satd(&tcoeff));
+                let scaled = ((sum << aom_encode::tx_scale(tx_size)) >> 1) >> (bd - 8);
+                let sqrt_pixels = [
+                    4u64, 8, 16, 32, 32, 6, 6, 12, 12, 23, 23, 32, 32, 8, 8, 16, 16, 23, 23,
+                ];
+                let skip_candidate = skip_mse
+                    || (satd_limit != u32::MAX
+                        && scaled as u64 > u64::from(satd_limit) * qstep_c * sqrt_pixels[tx_size]);
+                let kind_c = i32::from(skip_candidate);
                 let mut qc = vec![0i32; n_coeffs];
                 let mut dqc = vec![0i32; n_coeffs];
                 let eob = c::ref_quant_plane_rows(
@@ -325,7 +346,7 @@ fn search_tx_type_inter_matches_c_chain() {
                         0
                     }
                 };
-                let (eob, rate_c, entropy_ctx_c) = if !skip_trellis_c {
+                let (eob, rate_c, entropy_ctx_c) = if !skip_candidate {
                     if eob == 0 {
                         (0usize, txb_skip[txb_skip_ctx_c as usize * 2 + 1], 0u8)
                     } else {
@@ -415,6 +436,7 @@ fn search_tx_type_inter_matches_c_chain() {
                 let rd = c::ref_rdcost(rdmult, rate_c, dist_c);
                 if rd < best_rd_c {
                     best_rd_c = rd;
+                    skip_trellis_c = skip_candidate;
                     best_c = Some((
                         tx_type,
                         eob as u16,
@@ -449,6 +471,7 @@ fn search_tx_type_inter_matches_c_chain() {
                     assert_eq!(g.dqcoeff, cb.7, "dqcoeff {m}");
                     if skip_trellis_c {
                         b_quant_blocks += 1;
+                        satd_winners += usize::from(!skip_mse);
                     } else {
                         trellis_blocks += 1;
                     }
@@ -470,6 +493,12 @@ fn search_tx_type_inter_matches_c_chain() {
         }
     }
 
+    if satd_limit != u32::MAX {
+        assert!(
+            satd_winners > 0,
+            "SATD must switch a winner to B quantization"
+        );
+    }
     assert!(trellis_blocks > 30, "trellis arm: {trellis_blocks}");
     assert!(b_quant_blocks > 30, "B-quant arm: {b_quant_blocks}");
     assert!(eob0_winners > 5, "eob0 winners: {eob0_winners}");
