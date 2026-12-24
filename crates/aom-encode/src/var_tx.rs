@@ -520,7 +520,7 @@ pub fn search_tx_type_inter(
         && allowed_tx_mask.count_ones() > allowed_tx_count as u32
     {
         let set = ext_tx_set_type(tx_size, true, inp.reduced_tx_set_used);
-        if let Some(r) = crate::prune_tx_2d::prune_tx_2d(
+        if let Some(r) = crate::prune_tx_2d::prune_tx_2d_dispatched(
             padded.as_deref().unwrap_or(inp.residual),
             w,
             tx_size,

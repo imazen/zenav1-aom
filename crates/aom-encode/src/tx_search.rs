@@ -3401,24 +3401,19 @@ pub fn ml_predict_intra_tx_depth_prune(
         features[i] = (features[i] - w::MEAN[i]) / w::STD[i];
     }
 
-    // av1_nn_predict_c (ml.c): one ReLU hidden layer, linear 1-wide output,
-    // then av1_nn_output_prec_reduce (the call site passes reduce_prec = 1).
-    let mut hidden = [0f32; w::NUM_HIDDEN];
-    for (node, h) in hidden.iter_mut().enumerate() {
-        let mut val = w::B0[node];
-        for i in 0..w::NUM_FEATURES {
-            val += w::W0[node * w::NUM_FEATURES + i] * features[i];
-        }
-        *h = val.max(0.0); // ReLU
-    }
-    let mut score = w::B1[0];
-    for (i, &hv) in hidden.iter().enumerate() {
-        score += w::W1[i] * hv;
-    }
-    // av1_nn_output_prec_reduce (ml.c:19): C's `+ 0.5` is a DOUBLE literal.
-    const PREC: f32 = (1 << 9) as f32;
-    const INV_PREC: f32 = 1.0 / PREC;
-    score = ((f64::from(score * PREC) + 0.5) as i32) as f32 * INV_PREC;
+    // A one-step difference after precision reduction can cross either
+    // pruning threshold. Match the accumulation order of the active kernel.
+    let mut output = [0.0];
+    crate::cnn_partition::nn::nn_predict_dispatched(
+        &features,
+        &[w::NUM_HIDDEN],
+        &[&w::W0, &w::W1],
+        &[&w::B0, &w::B1],
+        1,
+        true,
+        &mut output,
+    );
+    let score = output[0];
 
     if score <= w::PRUNE_THRESH[0] {
         TxPruneType::Split
