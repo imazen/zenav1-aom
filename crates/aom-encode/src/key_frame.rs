@@ -2857,6 +2857,7 @@ fn scm_trial_determine(inp: &ScmTrialInputs<'_>, sct: &mut ScreenContentDecision
             sb_mi: inp.sb_mi,
             delta_lf_present: quality.delta_lf,
             nonrd: false,
+            custom_sb_qindex: None,
         }
     });
     let mut palette_pixel_num = 0u64;
@@ -3330,6 +3331,76 @@ pub fn encode_lowdelay_good_key_frame(
     .map(|frame| frame.unit)
 }
 
+/// Internal perceptual-RDO override hooks threaded into `encode_key_frame_body`.
+/// Strictly `None` on every default / C-parity entry point (zero overhead,
+/// 100% bit-identical to libaom).
+#[cfg(feature = "zenpsy")]
+pub(crate) struct KeyFramePsyOverride<'a> {
+    pub(crate) base_qindex: Option<i32>,
+    /// Per-16x16 `rdmult` multiplier grid `(factors, num_cols, num_rows)` folded
+    /// at every partition node and leaf via `SsimRdmult`.
+    pub(crate) rdmult_factors_16x16: Option<(&'a [f64], i32, i32)>,
+    /// Optional per-SB qindex override `(grid, delta_q_res)`.
+    pub(crate) sb_qindex: Option<(&'a [i32], i32)>,
+    /// Optional Tier-3 CDEF refiner invoked right after `av1_cdef_search` and
+    /// before `p.cdef` header stamping / `cdef_frame_pulse`.
+    #[allow(clippy::type_complexity)]
+    pub(crate) cdef_refiner: Option<
+        &'a mut dyn FnMut(
+            &[&[u16]; 3],
+            &[&[u16]; 3],
+            &[bool],
+            usize,
+            i32,
+            i32,
+            &mut crate::pickcdef::CdefSearchResult,
+            i32,
+        ) -> Result<usize, KeyFrameError>,
+    >,
+    /// Optional Tier-3 loop-restoration refiner invoked right after
+    /// `pick_filter_restoration_pulse` and before `p.restoration` stamping /
+    /// bitstream packing.
+    #[allow(clippy::type_complexity)]
+    pub(crate) lr_refiner: Option<
+        &'a mut dyn FnMut(
+            &[&[u16]; 3],
+            &[&[u16]; 3],
+            &[&[u16]; 3],
+            usize,
+            &mut aom_dsp::restore::pick::LrSearchOutcome,
+            i32,
+        ) -> Result<usize, KeyFrameError>,
+    >,
+    pub(crate) cdef_blocks_changed: usize,
+    pub(crate) lr_units_changed: usize,
+}
+
+#[cfg(feature = "zenpsy")]
+pub(crate) fn encode_key_frame_with_psy_override(
+    planes: KeyFramePlanes<'_>,
+    cfg: &KeyFrameConfig,
+    opts: &EncodeConfig<'_>,
+    keep_reference: bool,
+    psy: Option<&mut KeyFramePsyOverride<'_>>,
+) -> Result<EncodedKeyFrame, KeyFrameError> {
+    cfg.validate_configuration()?;
+    let seq = derive_sequence_header(cfg);
+    opts.with_resolved_pulse(|resolved_pulse| {
+        encode_key_frame_body(
+            planes,
+            cfg,
+            opts,
+            seq,
+            None,
+            keep_reference,
+            None,
+            None,
+            resolved_pulse,
+            psy,
+        )
+    })
+}
+
 pub(crate) struct EncodedKeyFrame {
     pub(crate) unit: Vec<u8>,
     pub(crate) reference: Option<(FrameHeaderObu, crate::inter_frame::RefFrame)>,
@@ -3496,6 +3567,8 @@ fn encode_key_frame_impl(
             tpl,
             unfiltered_luma,
             resolved_pulse,
+            #[cfg(feature = "zenpsy")]
+            None,
         )
     })
 }
@@ -3511,6 +3584,7 @@ fn encode_key_frame_body(
     tpl: Option<(&crate::tpl_model::TplParams, i32, i32)>,
     unfiltered_luma: Option<&[u16]>,
     pulse: Option<&dyn how_far::Pulse>,
+    #[cfg(feature = "zenpsy")] mut psy: Option<&mut KeyFramePsyOverride<'_>>,
 ) -> Result<EncodedKeyFrame, KeyFrameError> {
     cfg.check_limits(&opts.limits)?;
     opts.check_alloc_budget(cfg.estimate().peak_memory_bytes)?;
@@ -3730,9 +3804,27 @@ fn encode_key_frame_body(
         (n_sb_x * n_sb_y) as usize,
         "the tile grid must partition every superblock exactly once"
     );
-    let ssim_scales = (quality.tune != Tune::Psnr).then(|| {
+    #[cfg_attr(not(feature = "zenpsy"), allow(unused_mut))]
+    let mut ssim_scales = (quality.tune != Tune::Psnr).then(|| {
         crate::allintra_vis::ssim_rdmult_scaling_factors(&src_y, stride, mi_cols, mi_rows, bd)
     });
+    #[cfg(feature = "zenpsy")]
+    if let Some((ov_factors, ov_cols, ov_rows)) =
+        psy.as_deref().and_then(|o| o.rdmult_factors_16x16)
+    {
+        match &mut ssim_scales {
+            Some((base, cols, rows))
+                if *cols == ov_cols && *rows == ov_rows && base.len() == ov_factors.len() =>
+            {
+                for (b, &f) in base.iter_mut().zip(ov_factors.iter()) {
+                    *b *= f;
+                }
+            }
+            _ => {
+                ssim_scales = Some((ov_factors.to_vec(), ov_cols, ov_rows));
+            }
+        }
+    }
 
     // ---- zenaom: the SCM trial encode ------------------------------------
     // `av1_determine_sc_tools_with_encoding` (encoder_utils.c:1220): two
@@ -3799,8 +3891,14 @@ fn encode_key_frame_body(
             scm_trial_determine(&inp, &mut sct, crate::rc::base_qindex_from_cq(cfg.cq_level));
         }
     }
-    let mut p =
-        derive_frame_header_with_quantizer(cfg, &seq, &sct, tile_info, tpl.map(|(_, _, q)| q));
+    #[cfg(feature = "zenpsy")]
+    let base_q_override = psy
+        .as_deref()
+        .and_then(|o| o.base_qindex)
+        .or_else(|| tpl.map(|(_, _, q)| q));
+    #[cfg(not(feature = "zenpsy"))]
+    let base_q_override = tpl.map(|(_, _, q)| q);
+    let mut p = derive_frame_header_with_quantizer(cfg, &seq, &sct, tile_info, base_q_override);
     let qindex = p.quant.base_qindex;
     let coded_lossless = p.coded_lossless;
     // `av1_allow_palette` (blockd.h:1503) is `allow_screen_content_tools &&
@@ -3915,7 +4013,25 @@ fn encode_key_frame_body(
             !tools.enable_intra_edge_filter,
         )
     });
-    let (sb_qindex, delta_q_present, delta_q_res) = if let Some(model) = &objective_deltaq {
+    #[cfg(feature = "zenpsy")]
+    let psy_sb_qindex = psy.as_deref().and_then(|o| o.sb_qindex);
+    #[cfg(not(feature = "zenpsy"))]
+    let psy_sb_qindex: Option<(&[i32], i32)> = None;
+    let (sb_qindex, delta_q_present, delta_q_res) = if let Some((grid, res)) = psy_sb_qindex {
+        if qindex > 0 {
+            let (per_sb, used) =
+                replay_sb_qindex_tile_order(&tile_grid, n_sb_x, sb_mi, qindex, |row, col, prev| {
+                    let sb_r = row / sb_mi;
+                    let sb_c = col / sb_mi;
+                    let idx = (sb_r * n_sb_x + sb_c) as usize;
+                    let raw = grid.get(idx).copied().unwrap_or(qindex);
+                    crate::allintra_vis::av1_adjust_q_from_delta_q_res(res, prev, raw)
+                });
+            (per_sb, used, res)
+        } else {
+            (Vec::new(), false, 0)
+        }
+    } else if let Some(model) = &objective_deltaq {
         let (per_sb, used) =
             replay_sb_qindex_tile_order(&tile_grid, n_sb_x, sb_mi, qindex, |row, col, previous| {
                 model.sb_qindex(row, col, previous)
@@ -4115,6 +4231,7 @@ fn encode_key_frame_body(
                 sb_mi,
                 delta_lf_present,
                 nonrd: nonrd_delta_q,
+                custom_sb_qindex: psy_sb_qindex.map(|(grid, _)| (grid, n_sb_x)),
             },
         ),
     };
@@ -4895,7 +5012,8 @@ fn encode_key_frame_body(
                         zero_low_strengths: (allintra || quality.tune != Tune::Psnr)
                             && qindex <= 140,
                     });
-                let cdef_res = crate::pickcdef::av1_cdef_search_with_decode_adaptation_stop(
+                #[cfg_attr(not(feature = "zenpsy"), allow(unused_mut))]
+                let mut cdef_res = crate::pickcdef::av1_cdef_search_with_decode_adaptation_stop(
                     &CdefSearchFrame {
                         recon_y: &deblocked_y,
                         recon_u: &deblocked_u,
@@ -4922,6 +5040,27 @@ fn encode_key_frame_body(
                     stop,
                 )
                 .map_err(KeyFrameError::Cancelled)?;
+                #[cfg(feature = "zenpsy")]
+                if let Some(psy_ov) = psy.as_deref_mut()
+                    && let Some(refiner) = psy_ov.cdef_refiner.as_deref_mut()
+                {
+                    let skip: Vec<bool> = mi_grid.iter().map(|m| m.skip_txfm).collect();
+                    let changed = refiner(
+                        &[src_y.as_slice(), src_u.as_slice(), src_v.as_slice()],
+                        &[
+                            deblocked_y.as_slice(),
+                            deblocked_u.as_slice(),
+                            deblocked_v.as_slice(),
+                        ],
+                        &skip,
+                        stride,
+                        mi_rows,
+                        mi_cols,
+                        &mut cdef_res,
+                        rdmult,
+                    )?;
+                    psy_ov.cdef_blocks_changed = changed;
+                }
                 p.cdef.cdef_damping = cdef_res.cdef_damping;
                 p.cdef.cdef_bits = cdef_res.cdef_bits;
                 p.cdef.nb_cdef_strengths = cdef_res.nb_cdef_strengths;
@@ -5034,7 +5173,8 @@ fn encode_key_frame_body(
                         },
                     ]
                 };
-                let outcome = pick_filter_restoration_pulse(
+                #[cfg_attr(not(feature = "zenpsy"), allow(unused_mut))]
+                let mut outcome = pick_filter_restoration_pulse(
                     &LrSearchInput {
                         planes,
                         crop_width: enc_w as i32,
@@ -5086,6 +5226,28 @@ fn encode_key_frame_body(
                     stop,
                 )
                 .map_err(KeyFrameError::Cancelled)?;
+                #[cfg(feature = "zenpsy")]
+                if let Some(psy_ov) = psy
+                    && let Some(refiner) = psy_ov.lr_refiner.as_deref_mut()
+                {
+                    let changed = refiner(
+                        &[src_y.as_slice(), src_u.as_slice(), src_v.as_slice()],
+                        &[
+                            deblocked_y.as_slice(),
+                            deblocked_u.as_slice(),
+                            deblocked_v.as_slice(),
+                        ],
+                        &[
+                            lr_cur_y.as_slice(),
+                            lr_cur_u.as_slice(),
+                            lr_cur_v.as_slice(),
+                        ],
+                        stride,
+                        &mut outcome,
+                        rdmult,
+                    )?;
+                    psy_ov.lr_units_changed = changed;
+                }
                 p.restoration.frame_restoration_type = outcome.frame_restoration_type;
                 p.restoration.restoration_unit_size = [outcome.unit_size; 3];
                 Some(outcome)

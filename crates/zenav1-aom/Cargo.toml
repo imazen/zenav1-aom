@@ -47,6 +47,7 @@ decode = ["dep:zenav1-aom-decode"]
 encode = ["dep:zenav1-aom-encode"]
 zenpixels = ["zenav1-aom-encode?/zenpixels", "zenav1-aom-decode?/zenpixels"]
 zencodec = ["encode", "zenpixels", "zenav1-aom-encode/zencodec"]
+zenpsy = ["encode", "zenpixels", "zenav1-aom-encode/zenpsy"]
 whereat = ["zenav1-aom-decode?/whereat"]
 rayon = ["zenav1-aom-encode?/rayon"]
 # The decoder's `experimental-video` inter extensions (docs/

@@ -818,6 +818,10 @@ pub struct DeltaQFrameCtx<'a> {
     /// VARIANCE_BOOST); the flag is harmless under them since the pre-pass
     /// already collapses the frame to `delta_q_present = false`.
     pub nonrd: bool,
+    /// Optional per-superblock target qindex grid (`n_sb_y * n_sb_x`, raster
+    /// order) plus `n_sb_x` stride supplied by perceptual RDO. Strictly `None`
+    /// on all default/C-parity paths (byte-identical).
+    pub custom_sb_qindex: Option<(&'a [i32], i32)>,
 }
 
 /// The `av1_set_ssim_rdmult` inputs for one superblock's subtree
@@ -880,6 +884,17 @@ impl DeltaQFrameCtx<'_> {
             return crate::allintra_vis::av1_adjust_q_from_delta_q_res(
                 self.delta_q_res,
                 self.base_qindex,
+                raw,
+            );
+        }
+        if let Some((grid, n_sb_x)) = self.custom_sb_qindex {
+            let sb_r = mi_row / self.sb_mi;
+            let sb_c = mi_col / self.sb_mi;
+            let idx = (sb_r * n_sb_x + sb_c) as usize;
+            let raw = grid.get(idx).copied().unwrap_or(self.base_qindex);
+            return crate::allintra_vis::av1_adjust_q_from_delta_q_res(
+                self.delta_q_res,
+                running,
                 raw,
             );
         }

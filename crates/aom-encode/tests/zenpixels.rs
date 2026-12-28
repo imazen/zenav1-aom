@@ -264,3 +264,411 @@ fn good_encoders_accept_padded_planar_frames() {
         lookahead_zp.finish(&opts).unwrap()
     );
 }
+
+#[cfg(feature = "zenpsy")]
+mod psy_rdo_tests {
+    use super::*;
+    use aom_encode::psy_rdo::{
+        NoMetric, PsyRdoConfig, PsyRdoError, PsyRdoRequest, PsyReconFormat,
+        encode_key_frame_with_psy,
+    };
+    use zenpsy_api::{
+        Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameView, MapView, Metric,
+        MetricError, MetricId, MetricResult, PatchSession, PreparePatchSession, PrepareReference,
+        Score, ScoreScale, ScoreSpec, WarmReference, fail, implementation, zenpixels::PixelRect,
+    };
+
+    static SCORE_SPEC: ScoreSpec = ScoreSpec::new("syn_mse", Direction::Lower)
+        .with_perfect(0.0)
+        .with_scale(ScoreScale::LinearEnergy);
+    static MAP_SPEC: ScoreSpec = ScoreSpec::new("diffmap", Direction::Lower)
+        .with_perfect(0.0)
+        .with_scale(ScoreScale::LinearEnergy);
+
+    struct SyntheticOut {
+        score: f64,
+        map: Option<(Vec<f32>, u32, u32)>,
+    }
+
+    impl Evaluation for SyntheticOut {
+        fn scores(&self) -> impl Iterator<Item = Score<'_>> {
+            core::iter::once(Score::new(&SCORE_SPEC, self.score))
+        }
+        fn maps(&self) -> impl Iterator<Item = MapView<'_>> {
+            self.map
+                .as_ref()
+                .map(|(v, w, h)| MapView::from_f32(&MAP_SPEC, v, *w, *h).unwrap())
+                .into_iter()
+        }
+    }
+
+    struct SyntheticMseMetric;
+
+    struct SyntheticPrepared {
+        w: usize,
+        h: usize,
+        ref_r: Vec<f32>,
+        ref_g: Vec<f32>,
+        ref_b: Vec<f32>,
+    }
+
+    struct SyntheticSession<'a> {
+        parent: &'a SyntheticPrepared,
+        cur_r: Vec<f32>,
+        cur_g: Vec<f32>,
+        cur_b: Vec<f32>,
+    }
+
+    fn extract_rgb(frame: &FrameView<'_>) -> (usize, usize, Vec<f32>, Vec<f32>, Vec<f32>) {
+        match frame {
+            FrameView::Planar(pv) => {
+                let w = pv.width() as usize;
+                let h = pv.height() as usize;
+                let planes = pv.planes();
+                let mut out = [
+                    vec![0.0f32; w * h],
+                    vec![0.0f32; w * h],
+                    vec![0.0f32; w * h],
+                ];
+                for (c, p) in planes.iter().take(3).enumerate() {
+                    for y in 0..h {
+                        let row: &[f32] = bytemuck::cast_slice(&p.row(y as u32)[..w * 4]);
+                        out[c][y * w..(y + 1) * w].copy_from_slice(row);
+                    }
+                }
+                let [r, g, b] = out;
+                (w, h, r, g, b)
+            }
+            FrameView::Packed(px) => {
+                let w = px.width() as usize;
+                let h = px.height() as usize;
+                let mut r = vec![0.0f32; w * h];
+                let mut g = vec![0.0f32; w * h];
+                let mut b = vec![0.0f32; w * h];
+                for y in 0..h {
+                    let row = px.row(y as u32);
+                    for x in 0..w {
+                        r[y * w + x] = f32::from(row[x * 3]) / 255.0;
+                        g[y * w + x] = f32::from(row[x * 3 + 1]) / 255.0;
+                        b[y * w + x] = f32::from(row[x * 3 + 2]) / 255.0;
+                    }
+                }
+                (w, h, r, g, b)
+            }
+            _ => panic!("unexpected FrameView variant"),
+        }
+    }
+
+    impl Metric for SyntheticMseMetric {
+        type Output = SyntheticOut;
+        fn id(&self) -> MetricId {
+            MetricId::new("synthetic-mse", implementation!(1))
+        }
+        fn primary_map_key(&self) -> Option<&str> {
+            Some("diffmap")
+        }
+        fn evaluate(
+            &mut self,
+            reference: &FrameView<'_>,
+            distorted: &FrameView<'_>,
+            opts: EvalOpts<'_>,
+        ) -> MetricResult<Self::Output> {
+            self.warm_reference(reference, opts)?
+                .evaluate(distorted, opts)
+        }
+    }
+
+    impl PrepareReference for SyntheticMseMetric {
+        type Prepared = SyntheticPrepared;
+        fn warm_reference(
+            &self,
+            reference: &FrameView<'_>,
+            opts: EvalOpts<'_>,
+        ) -> MetricResult<Self::Prepared> {
+            opts.checkpoint()?;
+            let (w, h, ref_r, ref_g, ref_b) = extract_rgb(reference);
+            Ok(SyntheticPrepared {
+                w,
+                h,
+                ref_r,
+                ref_g,
+                ref_b,
+            })
+        }
+    }
+
+    impl WarmReference for SyntheticPrepared {
+        type Output = SyntheticOut;
+        fn evaluate(
+            &mut self,
+            distorted: &FrameView<'_>,
+            opts: EvalOpts<'_>,
+        ) -> MetricResult<Self::Output> {
+            opts.checkpoint()?;
+            let (w, h, dr, dg, db) = extract_rgb(distorted);
+            if (w, h) != (self.w, self.h) {
+                return fail(MetricError::new(ErrorKind::DimensionMismatch));
+            }
+            let n = w * h;
+            let mut map = vec![0.0f32; n];
+            let mut sum = 0.0f64;
+            for i in 0..n {
+                let er = f64::from(self.ref_r[i] - dr[i]);
+                let eg = f64::from(self.ref_g[i] - dg[i]);
+                let eb = f64::from(self.ref_b[i] - db[i]);
+                let w_loc = if (i / w) < h / 2 { 4.0 } else { 1.0 };
+                let e = w_loc * (er * er + eg * eg + eb * eb) / 3.0;
+                map[i] = e as f32;
+                sum += e;
+            }
+            Ok(SyntheticOut {
+                score: sum / n.max(1) as f64,
+                map: Some((map, w as u32, h as u32)),
+            })
+        }
+    }
+
+    impl PreparePatchSession for SyntheticPrepared {
+        type Session<'a>
+            = SyntheticSession<'a>
+        where
+            Self: 'a;
+        fn warm_patch_session<'a>(
+            &'a self,
+            baseline: &FrameView<'_>,
+            opts: EvalOpts<'_>,
+        ) -> MetricResult<Self::Session<'a>> {
+            opts.checkpoint()?;
+            let (w, h, cur_r, cur_g, cur_b) = extract_rgb(baseline);
+            if (w, h) != (self.w, self.h) {
+                return fail(MetricError::new(ErrorKind::DimensionMismatch));
+            }
+            Ok(SyntheticSession {
+                parent: self,
+                cur_r,
+                cur_g,
+                cur_b,
+            })
+        }
+    }
+
+    impl SyntheticSession<'_> {
+        fn eval_with(&self, rect: Option<(PixelRect, &[f32], &[f32], &[f32])>) -> SyntheticOut {
+            let w = self.parent.w;
+            let h = self.parent.h;
+            let mut sum = 0.0f64;
+            for y in 0..h {
+                for x in 0..w {
+                    let idx = y * w + x;
+                    let (r, g, b) = if let Some((rc, pr, pg, pb)) = rect
+                        && x >= rc.x as usize
+                        && x < (rc.x + rc.width) as usize
+                        && y >= rc.y as usize
+                        && y < (rc.y + rc.height) as usize
+                    {
+                        let pi = (y - rc.y as usize) * rc.width as usize + (x - rc.x as usize);
+                        (pr[pi], pg[pi], pb[pi])
+                    } else {
+                        (self.cur_r[idx], self.cur_g[idx], self.cur_b[idx])
+                    };
+                    let er = f64::from(self.parent.ref_r[idx] - r);
+                    let eg = f64::from(self.parent.ref_g[idx] - g);
+                    let eb = f64::from(self.parent.ref_b[idx] - b);
+                    sum += (er * er + eg * eg + eb * eb) / 3.0;
+                }
+            }
+            SyntheticOut {
+                score: sum / (w * h).max(1) as f64,
+                map: None,
+            }
+        }
+    }
+
+    impl PatchSession for SyntheticSession<'_> {
+        type Output = SyntheticOut;
+
+        fn with_current(
+            &self,
+            consumer: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
+        ) -> MetricResult<()> {
+            let out = self.eval_with(None);
+            consumer(&EvaluationRef::new(&out))
+        }
+
+        fn reset_candidate(
+            &mut self,
+            candidate: &FrameView<'_>,
+            opts: EvalOpts<'_>,
+        ) -> MetricResult<Self::Output> {
+            opts.checkpoint()?;
+            let (w, h, r, g, b) = extract_rgb(candidate);
+            if (w, h) != (self.parent.w, self.parent.h) {
+                return fail(MetricError::new(ErrorKind::DimensionMismatch));
+            }
+            self.cur_r = r;
+            self.cur_g = g;
+            self.cur_b = b;
+            Ok(self.eval_with(None))
+        }
+
+        fn probe_patch(
+            &mut self,
+            rect: PixelRect,
+            patch: &FrameView<'_>,
+            opts: EvalOpts<'_>,
+        ) -> MetricResult<Self::Output> {
+            opts.checkpoint()?;
+            let (pw, ph, pr, pg, pb) = extract_rgb(patch);
+            if pw != rect.width as usize || ph != rect.height as usize {
+                return fail(MetricError::new(ErrorKind::DimensionMismatch));
+            }
+            Ok(self.eval_with(Some((rect, &pr, &pg, &pb))))
+        }
+
+        fn apply_patch(
+            &mut self,
+            rect: PixelRect,
+            patch: &FrameView<'_>,
+            opts: EvalOpts<'_>,
+        ) -> MetricResult<Self::Output> {
+            opts.checkpoint()?;
+            let (pw, ph, pr, pg, pb) = extract_rgb(patch);
+            if pw != rect.width as usize || ph != rect.height as usize {
+                return fail(MetricError::new(ErrorKind::DimensionMismatch));
+            }
+            for py in 0..ph {
+                for px in 0..pw {
+                    let dst = (rect.y as usize + py) * self.parent.w + (rect.x as usize + px);
+                    let src = py * pw + px;
+                    self.cur_r[dst] = pr[src];
+                    self.cur_g[dst] = pg[src];
+                    self.cur_b[dst] = pb[src];
+                }
+            }
+            Ok(self.eval_with(None))
+        }
+    }
+
+    fn make_textured_frame(w: usize, h: usize, bd: u8) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
+        let cw = w.div_ceil(2);
+        let ch = h.div_ceil(2);
+        let shift = bd - 8;
+        let mut y = vec![0u16; w * h];
+        let mut u = vec![0u16; cw * ch];
+        let mut v = vec![0u16; cw * ch];
+        for r in 0..h {
+            for c in 0..w {
+                let pat = if r < h / 2 {
+                    // High-frequency edge/checkerboard in top half.
+                    let edge = ((c / 3) ^ (r / 3)) & 1;
+                    32 + edge * 180 + ((c * 7 + r * 5) % 29)
+                } else {
+                    // Smooth gradient in bottom half.
+                    100 + (c * 60 / w.max(1)) + (r * 40 / h.max(1))
+                };
+                y[r * w + c] = ((pat.min(235)) as u16) << shift;
+            }
+        }
+        for r in 0..ch {
+            for c in 0..cw {
+                u[r * cw + c] = (110 + ((c * 3 + r * 5) % 36) as u16) << shift;
+                v[r * cw + c] = (115 + ((c * 5 + r * 2) % 30) as u16) << shift;
+            }
+        }
+        (y, u, v)
+    }
+
+    #[test]
+    fn no_metric_preserves_bit_exact_stock_parity() {
+        let (w, h) = (134, 130);
+        let (y, u, v) = make_textured_frame(w, h, 8);
+        let planes = KeyFramePlanes::new(&y, &u, &v);
+        let mut cfg = KeyFrameConfig::allintra_speed0(w, h, 8, false, 1, 1, 36);
+        cfg.cpu_used = 6;
+        cfg.enable_cdef = true;
+        let opts = EncodeConfig::new();
+        let stock = encode_key_frame(planes, &cfg).unwrap();
+        let psy_cfg = PsyRdoConfig::default();
+        let req: PsyRdoRequest<'_, NoMetric, NoMetric> = PsyRdoRequest::new(&psy_cfg);
+        let res = encode_key_frame_with_psy(planes, &cfg, &opts, req).unwrap();
+        assert_eq!(
+            res.data(),
+            stock.as_slice(),
+            "disabled PsyRdo must be bit-identical to stock"
+        );
+        assert_eq!(res.stats().iterations_run, 0);
+        assert_eq!(res.stats().final_bytes, stock.len());
+    }
+
+    #[test]
+    fn tier2_and_tier3_roundtrip_8bit_and_10bit_non_aligned() {
+        for &bd in &[8u8, 10u8] {
+            let (w, h) = (134, 130);
+            let (y, u, v) = make_textured_frame(w, h, bd);
+            let planes = KeyFramePlanes::new(&y, &u, &v);
+            let mut cfg = KeyFrameConfig::allintra_speed0(w, h, bd, false, 1, 1, 40);
+            cfg.cpu_used = 4;
+            cfg.enable_cdef = true;
+            cfg.enable_restoration = true;
+            cfg.sb_size_128 = false; // 64x64 SBs so 134x130 has 3x3 SBs for delta_q!
+            let opts = EncodeConfig::new();
+
+            let psy_cfg = PsyRdoConfig::new()
+                .with_iterations(2)
+                .with_sb_q_strength(0.25)
+                .with_patch_cdef_rdo(true)
+                .with_patch_lr_rdo(true)
+                .with_recon_format(if bd == 8 {
+                    PsyReconFormat::LinearRgbF32Planar
+                } else {
+                    PsyReconFormat::SrgbU8Packed
+                });
+
+            let metric = SyntheticMseMetric;
+            let req = PsyRdoRequest::new(&psy_cfg)
+                .with_primary(&metric)
+                .with_patch_metric(&metric);
+            let res = encode_key_frame_with_psy(planes, &cfg, &opts, req).unwrap();
+            assert!(res.stats().iterations_run >= 1);
+            assert!(res.stats().baseline_loss.is_some_and(f64::is_finite));
+            assert!(res.stats().final_loss.is_some_and(f64::is_finite));
+
+            // Normative decode check with independent aom-decode.
+            let decoded = decode_frame_obus(res.data()).expect("aom-decode must decode psy OBU");
+            assert_eq!(decoded.width as usize, w);
+            assert_eq!(decoded.height as usize, h);
+            assert_eq!(decoded.bit_depth, i32::from(bd));
+        }
+    }
+
+    #[test]
+    fn psy_rdo_honors_cancellation_and_config_validation() {
+        let (w, h) = (64, 64);
+        let (y, u, v) = make_textured_frame(w, h, 8);
+        let planes = KeyFramePlanes::new(&y, &u, &v);
+        let mut cfg = KeyFrameConfig::allintra_speed0(w, h, 8, false, 1, 1, 36);
+        cfg.cpu_used = 6;
+        let opts = EncodeConfig::new();
+        let bad = PsyRdoConfig::new().with_lambda_strength(-1.0);
+        let err =
+            encode_key_frame_with_psy(planes, &cfg, &opts, PsyRdoRequest::new(&bad)).unwrap_err();
+        assert!(matches!(err.error(), PsyRdoError::InvalidConfig(_)));
+
+        struct AlwaysStop;
+        impl enough::Stop for AlwaysStop {
+            fn check(&self) -> Result<(), enough::StopReason> {
+                Err(enough::StopReason::Cancelled)
+            }
+        }
+        let stop = AlwaysStop;
+        let stop_opts = EncodeConfig::new().with_stop(&stop);
+        let psy_cfg = PsyRdoConfig::default();
+        let metric = SyntheticMseMetric;
+        let req = PsyRdoRequest::new(&psy_cfg).with_primary(&metric);
+        let err = encode_key_frame_with_psy(planes, &cfg, &stop_opts, req).unwrap_err();
+        assert!(matches!(
+            err.error(),
+            PsyRdoError::Encode(KeyFrameError::Cancelled(_))
+        ));
+    }
+}

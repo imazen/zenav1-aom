@@ -264,6 +264,8 @@ mod mv_precision;
 pub mod params;
 #[cfg(feature = "zenpixels")]
 pub mod pixels;
+#[cfg(feature = "zenpsy")]
+pub mod psy_rdo;
 mod tx_type_probs;
 pub mod video;
 
