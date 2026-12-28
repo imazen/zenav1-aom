@@ -47,7 +47,7 @@ use steering::{
 
 use crate::key_frame::{
     EncodeConfig, KeyFrameConfig, KeyFrameError, KeyFramePlanes, KeyFramePsyOverride,
-    encode_key_frame_with_psy_override, psy_validate_preflight,
+    PostFilterCheckpoint, encode_key_frame_with_psy_override, psy_validate_preflight,
 };
 use crate::pickcdef::CdefSearchResult;
 use crate::rc::base_qindex_from_cq;
@@ -295,6 +295,8 @@ fn run_tier3_pass<P: PreparePatchSession>(
     rdmult_factors: Option<(&[f64], i32, i32)>,
     sb_qindex: Option<(&[i32], i32)>,
     keep_reference: bool,
+    resume_checkpoint: Option<PostFilterCheckpoint>,
+    skip_pack_if_unchanged: bool,
 ) -> Result<Tier3PassResult, whereat::At<PsyRdoError>> {
     let mut refiner = PatchPostFilterRefiner::new(
         prepared,
@@ -313,6 +315,10 @@ fn run_tier3_pass<P: PreparePatchSession>(
             filter_refiner: Some(&mut refiner),
             cdef_blocks_changed: 0,
             lr_units_changed: 0,
+            save_checkpoint: false,
+            checkpoint_out: None,
+            resume_checkpoint,
+            skip_pack_if_unchanged,
         };
         encode_key_frame_with_psy_override(planes, cfg, opts, keep_reference, Some(&mut ov)).map(
             |enc| {
@@ -348,16 +354,29 @@ fn run_tier3_pass<P: PreparePatchSession>(
     }
 }
 
-fn extra_psy_memory_bytes(w: usize, h: usize, has_primary: bool, has_patch: bool) -> u64 {
+fn extra_psy_memory_bytes(cfg: &KeyFrameConfig, has_primary: bool, has_patch: bool) -> u64 {
     // Full-frame linear RGB f32 buffers (~24 B/px for src + cand/session base)
-    // plus u16 reference/scratch planes (~12 B/px). Does not include the
-    // caller-supplied metric's own internal working set.
-    let px = (w as u64).saturating_mul(h as u64);
-    if has_primary || has_patch {
-        px.saturating_mul(36)
-    } else {
-        0
+    // plus u16 reference/scratch planes (~12 B/px). When Tier 2 and Tier 3 both
+    // run, add the overlapping PostFilterCheckpoint footprint: 6 padded u16
+    // planes in the retained winning checkpoint + 3 padded u16 recon clones
+    // during Phase-2 repack (= 18 B per padded luma sample) plus two copies of
+    // per-SB partition trees. Does not include the metric's own working set.
+    let px = (cfg.width as u64).saturating_mul(cfg.height as u64);
+    if !has_primary && !has_patch {
+        return 0;
     }
+    let mut bytes = px.saturating_mul(36);
+    if has_primary && has_patch {
+        let (pad_w, pad_h) = cfg.padded_plane_geometry();
+        let padded_px = (pad_w as u64).saturating_mul(pad_h as u64);
+        let sb_px = if cfg.sb_size_128 { 128 } else { 64 };
+        let sb_count =
+            (cfg.width.div_ceil(sb_px) as u64).saturating_mul(cfg.height.div_ceil(sb_px) as u64);
+        bytes = bytes
+            .saturating_add(padded_px.saturating_mul(18))
+            .saturating_add(sb_count.saturating_mul(8192));
+    }
+    bytes
 }
 
 /// Encode a single AV1 key frame with perceptual RDO (Tier-2 closed-loop
@@ -368,13 +387,29 @@ fn extra_psy_memory_bytes(w: usize, h: usize, has_primary: bool, has_patch: bool
 /// altered; perceptual overrides are strictly local to this entry point.
 ///
 /// Resource-limit and allocation-budget checks include encoder planes and
-/// perceptual RGB conversion scratch (~36 bytes/px), but do not include the
-/// injected metric's own internal working set.
+/// perceptual RGB conversion scratch (~36 bytes/px, or ~54 bytes/px when both
+/// Tier 2 and Tier 3 fuse via a saved post-filter checkpoint), but do not
+/// include the injected metric's own internal working set.
 pub fn encode_key_frame_with_psy<M, P>(
     planes: KeyFramePlanes<'_>,
     cfg: &KeyFrameConfig,
     opts: &EncodeConfig<'_>,
     req: PsyRdoRequest<'_, M, P>,
+) -> Result<EncodedKeyFrameWithPsy, whereat::At<PsyRdoError>>
+where
+    M: PrepareReference,
+    P: PrepareReference,
+    P::Prepared: PreparePatchSession,
+{
+    encode_key_frame_with_psy_impl(planes, cfg, opts, req, true)
+}
+
+fn encode_key_frame_with_psy_impl<M, P>(
+    planes: KeyFramePlanes<'_>,
+    cfg: &KeyFrameConfig,
+    opts: &EncodeConfig<'_>,
+    req: PsyRdoRequest<'_, M, P>,
+    fuse_tier23_checkpoint: bool,
 ) -> Result<EncodedKeyFrameWithPsy, whereat::At<PsyRdoError>>
 where
     M: PrepareReference,
@@ -391,7 +426,7 @@ where
     }
     let has_patch = has_patch_slot;
 
-    let extra_mem = extra_psy_memory_bytes(cfg.width, cfg.height, has_primary, has_patch);
+    let extra_mem = extra_psy_memory_bytes(cfg, has_primary, has_patch);
     if has_primary || has_patch {
         psy_validate_preflight(planes, cfg, opts, extra_mem)
             .map_err(|e| whereat::at!(PsyRdoError::Encode(e)))?;
@@ -582,6 +617,8 @@ where
             None,
             None,
             true,
+            None,
+            false,
         )?;
         let bytes = pass.unit.len();
         let final_loss = if let Some(fl) = pass.final_loss {
@@ -681,8 +718,24 @@ where
     let mut cand_rgb = RgbMetricBuf::new(w, h, cfg.color, p_fmt);
 
     // ---- Pass 0: stock baseline encode (with reference reconstruction) ----
-    let base_enc = encode_key_frame_with_psy_override(planes, cfg, opts, true, None)
+    // When Tier 3 is also attached, snapshot the post-loopfilter checkpoint so
+    // Tier 3 fuses onto whichever Tier-2 pass wins without re-running Phase 1.
+    let save_ckpt = fuse_tier23_checkpoint && prepared_patch.is_some();
+    let mut base_ov = save_ckpt.then_some(KeyFramePsyOverride {
+        base_qindex: None,
+        rdmult_factors_16x16: None,
+        sb_qindex: None,
+        filter_refiner: None,
+        cdef_blocks_changed: 0,
+        lr_units_changed: 0,
+        save_checkpoint: true,
+        checkpoint_out: None,
+        resume_checkpoint: None,
+        skip_pack_if_unchanged: false,
+    });
+    let base_enc = encode_key_frame_with_psy_override(planes, cfg, opts, true, base_ov.as_mut())
         .map_err(|e| whereat::at!(PsyRdoError::Encode(e)))?;
+    let mut best_checkpoint = base_ov.and_then(|mut ov| ov.checkpoint_out.take());
     let baseline_bytes = base_enc.unit.len();
     let (_, base_ref) = base_enc.reference.expect("keep_reference = true");
 
@@ -804,9 +857,14 @@ where
             filter_refiner: None,
             cdef_blocks_changed: 0,
             lr_units_changed: 0,
+            save_checkpoint: save_ckpt,
+            checkpoint_out: None,
+            resume_checkpoint: None,
+            skip_pack_if_unchanged: false,
         };
         let enc = encode_key_frame_with_psy_override(planes, cfg, opts, true, Some(&mut psy_ov))
             .map_err(|e| whereat::at!(PsyRdoError::Encode(e)))?;
+        let iter_checkpoint = psy_ov.checkpoint_out.take();
         iterations_run += 1;
         let iter_bytes = enc.unit.len();
         let (_, iter_ref) = enc.reference.expect("keep_reference = true");
@@ -891,6 +949,7 @@ where
             best_base_q = cur_base_q;
             best_has_rdmult = use_lambda;
             best_has_sb_q = use_sb_q;
+            best_checkpoint = iter_checkpoint;
         } else if iter >= 1 && byte_ratio.abs() > 0.0 && (log_br.abs() < 0.03) {
             early_stopped = true;
             cur_loss = iter_loss;
@@ -918,6 +977,8 @@ where
             best_has_rdmult.then_some((best_rdmult.as_slice(), b16_cols as i32, b16_rows as i32));
         let sb_arg = best_has_sb_q.then_some((best_sb_q.as_slice(), req.config.delta_q_res));
         let bq_arg = (best_base_q != base_q_nominal).then_some(best_base_q);
+        let ckpt = best_checkpoint.take();
+        let skip_pack = ckpt.is_some();
         let pass = run_tier3_pass(
             prep_p,
             planes,
@@ -931,6 +992,8 @@ where
             rd_arg,
             sb_arg,
             true,
+            ckpt,
+            skip_pack,
         )?;
         cdef_blocks_changed = pass.cdef_blocks_changed;
         lr_units_changed = pass.lr_units_changed;
@@ -995,4 +1058,759 @@ where
             lr_final_loss,
         },
     })
+}
+
+#[cfg(test)]
+mod fusion_tests {
+    use super::*;
+    use zenpixels::PixelRect;
+    use zenpsy_api::{
+        Direction, Evaluation, EvaluationRef, FrameView, InputFormatPreference, MapView, Metric,
+        MetricError, MetricId, PatchSession, PreparePatchSession, PrepareReference, Score,
+        ScoreSpec, StageDecision, StagedPatchSession, WarmReference, implementation,
+    };
+
+    struct LinearMse {
+        contrast_bias: f64,
+    }
+    struct LinearMsePrep {
+        r: Vec<f32>,
+        g: Vec<f32>,
+        b: Vec<f32>,
+        w: usize,
+        h: usize,
+        contrast_bias: f64,
+    }
+    struct LinearMseEval {
+        mse: f64,
+        map: Option<Vec<f32>>,
+        w: u32,
+        h: u32,
+    }
+    struct LinearMseSess<'a> {
+        prep: &'a LinearMsePrep,
+        cr: Vec<f32>,
+        cg: Vec<f32>,
+        cb: Vec<f32>,
+        sr: Vec<f32>,
+        sg: Vec<f32>,
+        sb: Vec<f32>,
+        staged: bool,
+        cur_mse: f64,
+    }
+
+    static MSE_SPEC: ScoreSpec = ScoreSpec::new("mse", Direction::Lower).with_perfect(0.0);
+
+    fn grab_planar(f: &FrameView<'_>) -> (Vec<f32>, Vec<f32>, Vec<f32>, usize, usize) {
+        let FrameView::Planar(pv) = f else {
+            panic!("expected planar f32");
+        };
+        let (w, h) = (pv.width() as usize, pv.height() as usize);
+        let mut out = [
+            Vec::with_capacity(w * h),
+            Vec::with_capacity(w * h),
+            Vec::with_capacity(w * h),
+        ];
+        for (pi, dst) in out.iter_mut().enumerate() {
+            let p = &pv.planes()[pi];
+            for row in 0..pv.height() {
+                for &ch in p.row(row).as_chunks::<4>().0 {
+                    dst.push(f32::from_ne_bytes(ch));
+                }
+            }
+        }
+        let [r, g, b] = out;
+        (r, g, b, w, h)
+    }
+
+    fn weighted_mse_planes(
+        ar: &[f32],
+        ag: &[f32],
+        ab: &[f32],
+        br: &[f32],
+        bg: &[f32],
+        bb: &[f32],
+        w: usize,
+        h: usize,
+        contrast_bias: f64,
+    ) -> f64 {
+        let mut s = 0.0f64;
+        for i in 0..ar.len() {
+            let dr = f64::from(ar[i] - br[i]);
+            let dg = f64::from(ag[i] - bg[i]);
+            let db = f64::from(ab[i] - bb[i]);
+            s += dr * dr + dg * dg + db * db;
+        }
+        let mut loss = s / (ar.len().max(1) as f64);
+        if contrast_bias != 0.0 && w > 1 && h > 1 {
+            // Penalize local-gradient loss (blurring) so Tier-3 genuinely
+            // diverges from stock luma SSE on CDEF and loop restoration.
+            let mut grad = 0.0f64;
+            for r in 0..h {
+                for c in 0..w - 1 {
+                    let i = r * w + c;
+                    let gr = f64::from(br[i + 1] - br[i]);
+                    let gg = f64::from(bg[i + 1] - bg[i]);
+                    let gb = f64::from(bb[i + 1] - bb[i]);
+                    grad += gr * gr + gg * gg + gb * gb;
+                }
+            }
+            let grad_mean = grad / ((w * h) as f64);
+            if contrast_bias < 0.0 {
+                loss = (grad_mean + 0.01 * loss).max(1e-6);
+            } else {
+                // Strong sharpness preference without artificial offset dilution.
+                loss = (1.0 / (0.005 + contrast_bias * grad_mean)).max(1e-6);
+            }
+        }
+        loss
+    }
+
+    impl Evaluation for LinearMseEval {
+        fn scores(&self) -> impl Iterator<Item = Score<'_>> {
+            core::iter::once(Score::new(&MSE_SPEC, self.mse))
+        }
+        fn maps(&self) -> impl Iterator<Item = MapView<'_>> {
+            self.map
+                .as_ref()
+                .into_iter()
+                .map(|m| MapView::from_f32(&MSE_SPEC, m, self.w, self.h).unwrap())
+        }
+    }
+
+    impl Metric for LinearMse {
+        type Output = LinearMseEval;
+        fn id(&self) -> MetricId {
+            MetricId::new("test.fusion_mse", implementation!(1))
+        }
+        fn preferred_input_format(&self) -> InputFormatPreference {
+            InputFormatPreference::LinearRgbF32Planar
+        }
+        fn evaluate(
+            &mut self,
+            r: &FrameView<'_>,
+            d: &FrameView<'_>,
+            o: EvalOpts<'_>,
+        ) -> Result<LinearMseEval, whereat::At<MetricError>> {
+            self.warm_reference(r, o)?.evaluate(d, o)
+        }
+    }
+
+    impl PrepareReference for LinearMse {
+        type Prepared = LinearMsePrep;
+        fn warm_reference(
+            &self,
+            r: &FrameView<'_>,
+            _: EvalOpts<'_>,
+        ) -> Result<LinearMsePrep, whereat::At<MetricError>> {
+            let (rr, rg, rb, w, h) = grab_planar(r);
+            Ok(LinearMsePrep {
+                r: rr,
+                g: rg,
+                b: rb,
+                w,
+                h,
+                contrast_bias: self.contrast_bias,
+            })
+        }
+    }
+
+    impl WarmReference for LinearMsePrep {
+        type Output = LinearMseEval;
+        fn evaluate(
+            &mut self,
+            d: &FrameView<'_>,
+            _: EvalOpts<'_>,
+        ) -> Result<LinearMseEval, whereat::At<MetricError>> {
+            let (cr, cg, cb, w, h) = grab_planar(d);
+            let mse = weighted_mse_planes(
+                &self.r,
+                &self.g,
+                &self.b,
+                &cr,
+                &cg,
+                &cb,
+                w,
+                h,
+                self.contrast_bias,
+            );
+            let mut map = Vec::with_capacity(w * h);
+            for i in 0..w * h {
+                let dr = self.r[i] - cr[i];
+                let dg = self.g[i] - cg[i];
+                let db = self.b[i] - cb[i];
+                map.push(dr * dr + dg * dg + db * db);
+            }
+            Ok(LinearMseEval {
+                mse,
+                map: Some(map),
+                w: w as u32,
+                h: h as u32,
+            })
+        }
+    }
+
+    impl PreparePatchSession for LinearMsePrep {
+        type Session<'s>
+            = LinearMseSess<'s>
+        where
+            Self: 's;
+        fn supports_patch_session(&self) -> bool {
+            true
+        }
+        fn warm_patch_session<'s>(
+            &'s self,
+            c: &FrameView<'_>,
+            _: EvalOpts<'_>,
+        ) -> Result<LinearMseSess<'s>, whereat::At<MetricError>> {
+            let (cr, cg, cb, _, _) = grab_planar(c);
+            let cur_mse = weighted_mse_planes(
+                &self.r,
+                &self.g,
+                &self.b,
+                &cr,
+                &cg,
+                &cb,
+                self.w,
+                self.h,
+                self.contrast_bias,
+            );
+            Ok(LinearMseSess {
+                prep: self,
+                cr,
+                cg,
+                cb,
+                sr: Vec::new(),
+                sg: Vec::new(),
+                sb: Vec::new(),
+                staged: false,
+                cur_mse,
+            })
+        }
+    }
+
+    impl LinearMseSess<'_> {
+        fn patch_eval(
+            &self,
+            rect: PixelRect,
+            patch: &FrameView<'_>,
+        ) -> (f64, Vec<f32>, Vec<f32>, Vec<f32>) {
+            let (pr, pg, pb, pw, ph) = grab_planar(patch);
+            let mut tr = self.cr.clone();
+            let mut tg = self.cg.clone();
+            let mut tb = self.cb.clone();
+            let (x0, y0) = (rect.x as usize, rect.y as usize);
+            for r in 0..ph {
+                for c in 0..pw {
+                    let di = (y0 + r) * self.prep.w + (x0 + c);
+                    let si = r * pw + c;
+                    tr[di] = pr[si];
+                    tg[di] = pg[si];
+                    tb[di] = pb[si];
+                }
+            }
+            let mse = weighted_mse_planes(
+                &self.prep.r,
+                &self.prep.g,
+                &self.prep.b,
+                &tr,
+                &tg,
+                &tb,
+                self.prep.w,
+                self.prep.h,
+                self.prep.contrast_bias,
+            );
+            (mse, tr, tg, tb)
+        }
+    }
+
+    impl PatchSession for LinearMseSess<'_> {
+        type Output = LinearMseEval;
+        fn with_current(
+            &self,
+            f: &mut dyn FnMut(&EvaluationRef<'_>) -> Result<(), whereat::At<MetricError>>,
+        ) -> Result<(), whereat::At<MetricError>> {
+            let ev = LinearMseEval {
+                mse: self.cur_mse,
+                map: None,
+                w: self.prep.w as u32,
+                h: self.prep.h as u32,
+            };
+            let er = EvaluationRef::new(&ev);
+            f(&er)
+        }
+        fn probe_patch(
+            &mut self,
+            r: PixelRect,
+            p: &FrameView<'_>,
+            _: EvalOpts<'_>,
+        ) -> Result<LinearMseEval, whereat::At<MetricError>> {
+            let (mse, _, _, _) = self.patch_eval(r, p);
+            Ok(LinearMseEval {
+                mse,
+                map: None,
+                w: self.prep.w as u32,
+                h: self.prep.h as u32,
+            })
+        }
+        fn apply_patch(
+            &mut self,
+            r: PixelRect,
+            p: &FrameView<'_>,
+            _: EvalOpts<'_>,
+        ) -> Result<LinearMseEval, whereat::At<MetricError>> {
+            let (mse, tr, tg, tb) = self.patch_eval(r, p);
+            self.cr = tr;
+            self.cg = tg;
+            self.cb = tb;
+            self.cur_mse = mse;
+            Ok(LinearMseEval {
+                mse,
+                map: None,
+                w: self.prep.w as u32,
+                h: self.prep.h as u32,
+            })
+        }
+        fn reset_candidate(
+            &mut self,
+            c: &FrameView<'_>,
+            _: EvalOpts<'_>,
+        ) -> Result<LinearMseEval, whereat::At<MetricError>> {
+            let (cr, cg, cb, _, _) = grab_planar(c);
+            self.cr = cr;
+            self.cg = cg;
+            self.cb = cb;
+            self.cur_mse = weighted_mse_planes(
+                &self.prep.r,
+                &self.prep.g,
+                &self.prep.b,
+                &self.cr,
+                &self.cg,
+                &self.cb,
+                self.prep.w,
+                self.prep.h,
+                self.prep.contrast_bias,
+            );
+            Ok(LinearMseEval {
+                mse: self.cur_mse,
+                map: None,
+                w: self.prep.w as u32,
+                h: self.prep.h as u32,
+            })
+        }
+        fn as_staged_mut(&mut self) -> Option<&mut dyn StagedPatchSession<Output = LinearMseEval>> {
+            Some(self)
+        }
+    }
+
+    impl StagedPatchSession for LinearMseSess<'_> {
+        fn stage_patch(
+            &mut self,
+            r: PixelRect,
+            p: &FrameView<'_>,
+            _: EvalOpts<'_>,
+            decide: &mut dyn for<'a, 'b> FnMut(
+                &'a EvaluationRef<'b>,
+            )
+                -> Result<StageDecision, whereat::At<MetricError>>,
+        ) -> Result<StageDecision, whereat::At<MetricError>> {
+            let (mse, tr, tg, tb) = self.patch_eval(r, p);
+            let ev = LinearMseEval {
+                mse,
+                map: None,
+                w: self.prep.w as u32,
+                h: self.prep.h as u32,
+            };
+            let er = EvaluationRef::new(&ev);
+            let dec = decide(&er)?;
+            if dec == StageDecision::KeepAsBest {
+                self.sr = tr;
+                self.sg = tg;
+                self.sb = tb;
+                self.staged = true;
+            }
+            Ok(dec)
+        }
+        fn has_staged(&self) -> bool {
+            self.staged
+        }
+        fn commit_staged(&mut self) -> Result<(), whereat::At<MetricError>> {
+            assert!(self.staged);
+            self.staged = false;
+            core::mem::swap(&mut self.cr, &mut self.sr);
+            core::mem::swap(&mut self.cg, &mut self.sg);
+            core::mem::swap(&mut self.cb, &mut self.sb);
+            self.cur_mse = weighted_mse_planes(
+                &self.prep.r,
+                &self.prep.g,
+                &self.prep.b,
+                &self.cr,
+                &self.cg,
+                &self.cb,
+                self.prep.w,
+                self.prep.h,
+                self.prep.contrast_bias,
+            );
+            Ok(())
+        }
+        fn discard_staged(&mut self) {
+            self.staged = false;
+        }
+    }
+
+    fn make_pattern_fmt(
+        w: usize,
+        h: usize,
+        bd: u8,
+        mono: bool,
+        ss_x: usize,
+        ss_y: usize,
+    ) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
+        let shift = bd - 8;
+        let maxv = (1u32 << bd) - 1;
+        let (cw, ch) = if mono {
+            (0, 0)
+        } else {
+            (w.div_ceil(1 << ss_x), h.div_ceil(1 << ss_y))
+        };
+        let mut y = vec![0u16; w * h];
+        let mut st = 0x9e37_79b9u32;
+        for r in 0..h {
+            for c in 0..w {
+                st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = ((st >> 24) as i32 - 128) / 5;
+                let base = if r < h / 2 && c < w / 2 {
+                    90 + ((c * 90) / w.max(1)) as i32 + ((r * 60) / h.max(1)) as i32 + noise / 2
+                } else {
+                    let edge = if ((c + r / 2) % 13) < 6 { 190 } else { 65 };
+                    edge + noise
+                };
+                let v = (base.clamp(16, 235) as u32) << shift;
+                y[r * w + c] = v.min(maxv) as u16;
+            }
+        }
+        let mut u = vec![0u16; cw * ch];
+        let mut v = vec![0u16; cw * ch];
+        for r in 0..ch {
+            for c in 0..cw {
+                u[r * cw + c] = (((96 + ((c * 64) / cw.max(1))) as u32) << shift).min(maxv) as u16;
+                v[r * cw + c] = (((160 - ((r * 64) / ch.max(1))) as u32) << shift).min(maxv) as u16;
+            }
+        }
+        (y, u, v)
+    }
+
+    #[test]
+    fn tier23_pass_fusion_is_bit_identical_to_unfused_across_cases() {
+        let m_primary = LinearMse { contrast_bias: 0.0 };
+        let m_sharp = LinearMse { contrast_bias: 1.5 };
+        let m_smooth = LinearMse {
+            contrast_bias: -1.0,
+        };
+        let opts = EncodeConfig::default();
+
+        struct Case {
+            name: &'static str,
+            w: usize,
+            h: usize,
+            bd: u8,
+            mono: bool,
+            ss_x: usize,
+            ss_y: usize,
+            tile_rows: i32,
+            threads: usize,
+            iters: usize,
+            rw: f64,
+            sb_q_strength: f64,
+            enable_cdef: bool,
+            enable_lr: bool,
+            cdef_on: bool,
+            lr_on: bool,
+            patch_bias: i8,
+        }
+
+        let cases = [
+            Case {
+                name: "pass0_winner",
+                w: 128,
+                h: 128,
+                bd: 8,
+                mono: false,
+                ss_x: 1,
+                ss_y: 1,
+                tile_rows: 0,
+                threads: 1,
+                iters: 0,
+                rw: 0.0,
+                sb_q_strength: 0.0,
+                enable_cdef: true,
+                enable_lr: true,
+                cdef_on: true,
+                lr_on: true,
+                patch_bias: 1,
+            },
+            Case {
+                name: "t23_delta_q_iter_winner",
+                w: 128,
+                h: 128,
+                bd: 8,
+                mono: false,
+                ss_x: 1,
+                ss_y: 1,
+                tile_rows: 0,
+                threads: 1,
+                iters: 2,
+                rw: 0.0,
+                sb_q_strength: 0.8,
+                enable_cdef: true,
+                enable_lr: true,
+                cdef_on: true,
+                lr_on: true,
+                patch_bias: 1,
+            },
+            Case {
+                name: "t23_lr_only_resumed_lr",
+                w: 256,
+                h: 256,
+                bd: 8,
+                mono: false,
+                ss_x: 1,
+                ss_y: 1,
+                tile_rows: 0,
+                threads: 1,
+                iters: 2,
+                rw: 0.0,
+                sb_q_strength: 0.0,
+                enable_cdef: true,
+                enable_lr: true,
+                cdef_on: false,
+                lr_on: true,
+                patch_bias: 1,
+            },
+            Case {
+                name: "t23_unchanged_fastpath",
+                w: 128,
+                h: 128,
+                bd: 8,
+                mono: false,
+                ss_x: 1,
+                ss_y: 1,
+                tile_rows: 0,
+                threads: 1,
+                iters: 2,
+                rw: 100.0,
+                sb_q_strength: 0.0,
+                enable_cdef: true,
+                enable_lr: true,
+                cdef_on: true,
+                lr_on: true,
+                patch_bias: 0,
+            },
+            Case {
+                name: "t23_multitile_2t",
+                w: 128,
+                h: 256,
+                bd: 8,
+                mono: false,
+                ss_x: 1,
+                ss_y: 1,
+                tile_rows: 1,
+                threads: 2,
+                iters: 2,
+                rw: 0.0,
+                sb_q_strength: 0.0,
+                enable_cdef: true,
+                enable_lr: true,
+                cdef_on: true,
+                lr_on: true,
+                patch_bias: 1,
+            },
+            Case {
+                name: "t23_10bit_420",
+                w: 128,
+                h: 128,
+                bd: 10,
+                mono: false,
+                ss_x: 1,
+                ss_y: 1,
+                tile_rows: 0,
+                threads: 1,
+                iters: 2,
+                rw: 0.0,
+                sb_q_strength: 0.0,
+                enable_cdef: true,
+                enable_lr: true,
+                cdef_on: true,
+                lr_on: true,
+                patch_bias: 1,
+            },
+            Case {
+                name: "t23_444_8bit",
+                w: 128,
+                h: 128,
+                bd: 8,
+                mono: false,
+                ss_x: 0,
+                ss_y: 0,
+                tile_rows: 0,
+                threads: 1,
+                iters: 1,
+                rw: 0.0,
+                sb_q_strength: 0.0,
+                enable_cdef: true,
+                enable_lr: true,
+                cdef_on: true,
+                lr_on: true,
+                patch_bias: 1,
+            },
+            Case {
+                name: "t23_mono_8bit",
+                w: 128,
+                h: 128,
+                bd: 8,
+                mono: true,
+                ss_x: 1,
+                ss_y: 1,
+                tile_rows: 0,
+                threads: 1,
+                iters: 1,
+                rw: 0.0,
+                sb_q_strength: 0.0,
+                enable_cdef: true,
+                enable_lr: true,
+                cdef_on: true,
+                lr_on: true,
+                patch_bias: 1,
+            },
+            Case {
+                name: "t23_cdef_disabled_lr_only",
+                w: 256,
+                h: 256,
+                bd: 8,
+                mono: false,
+                ss_x: 1,
+                ss_y: 1,
+                tile_rows: 0,
+                threads: 1,
+                iters: 1,
+                rw: 0.0,
+                sb_q_strength: 0.0,
+                enable_cdef: false,
+                enable_lr: true,
+                cdef_on: true,
+                lr_on: true,
+                patch_bias: 1,
+            },
+        ];
+
+        let mut saw_cdef_change = false;
+        let mut saw_lr_only_change = false;
+        let mut saw_unchanged = false;
+        let mut saw_iter_delta_q_win = false;
+
+        for c in cases {
+            let (y, u, v) = make_pattern_fmt(c.w, c.h, c.bd, c.mono, c.ss_x, c.ss_y);
+            let mut cfg =
+                KeyFrameConfig::allintra_speed0(c.w, c.h, c.bd, c.mono, c.ss_x, c.ss_y, 52);
+            cfg.cpu_used = 4;
+            cfg.enable_cdef = c.enable_cdef;
+            cfg.enable_restoration = c.enable_lr;
+            cfg.tile_rows_log2 = c.tile_rows;
+            cfg.threads = c.threads;
+            cfg.color.color_primaries = 1;
+            cfg.color.transfer_characteristics = 13;
+
+            let psy_cfg = PsyRdoConfig::new()
+                .with_iterations(c.iters)
+                .with_rate_weight(c.rw)
+                .with_sb_q_strength(c.sb_q_strength)
+                .with_patch_cdef_rdo(c.cdef_on)
+                .with_patch_lr_rdo(c.lr_on);
+            let patch_m = match c.patch_bias {
+                1 => &m_sharp,
+                -1 => &m_smooth,
+                _ => &m_primary,
+            };
+            let planes = if c.mono {
+                KeyFramePlanes::new(&y, &[], &[])
+            } else {
+                KeyFramePlanes::new(&y, &u, &v)
+            };
+            let t0 = std::time::Instant::now();
+            let fused = encode_key_frame_with_psy_impl(
+                planes,
+                &cfg,
+                &opts,
+                PsyRdoRequest::new(&psy_cfg)
+                    .with_primary(&m_primary)
+                    .with_patch_metric(patch_m),
+                true,
+            )
+            .unwrap();
+            let fused_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let t1 = std::time::Instant::now();
+            let unfused = encode_key_frame_with_psy_impl(
+                planes,
+                &cfg,
+                &opts,
+                PsyRdoRequest::new(&psy_cfg)
+                    .with_primary(&m_primary)
+                    .with_patch_metric(patch_m),
+                false,
+            )
+            .unwrap();
+            let unfused_ms = t1.elapsed().as_secs_f64() * 1e3;
+            eprintln!(
+                "[pass_fusion] {}: fused={fused_ms:.1}ms unfused={unfused_ms:.1}ms (saved={:.1}%) bytes={} cdef_chg={} lr_chg={} sb_q=[{},{}]",
+                c.name,
+                (1.0 - fused_ms / unfused_ms.max(1e-9)) * 100.0,
+                fused.data().len(),
+                fused.stats().cdef_blocks_changed,
+                fused.stats().lr_units_changed,
+                fused.stats().sb_qindex_min,
+                fused.stats().sb_qindex_max,
+            );
+
+            assert_eq!(
+                fused.data(),
+                unfused.data(),
+                "case {}: fused bitstream must be bit-identical to unfused",
+                c.name
+            );
+            let fs = fused.stats();
+            let us = unfused.stats();
+            assert_eq!(fs.iterations_run, us.iterations_run);
+            assert_eq!(fs.early_stopped, us.early_stopped);
+            assert_eq!(fs.baseline_loss, us.baseline_loss);
+            assert_eq!(fs.final_loss, us.final_loss);
+            assert_eq!(fs.baseline_bytes, us.baseline_bytes);
+            assert_eq!(fs.final_bytes, us.final_bytes);
+            assert_eq!(fs.base_qindex_used, us.base_qindex_used);
+            assert_eq!(fs.sb_qindex_min, us.sb_qindex_min);
+            assert_eq!(fs.sb_qindex_max, us.sb_qindex_max);
+            assert_eq!(fs.cdef_blocks_changed, us.cdef_blocks_changed);
+            assert_eq!(fs.lr_units_changed, us.lr_units_changed);
+            assert_eq!(fs.cdef_baseline_loss, us.cdef_baseline_loss);
+            assert_eq!(fs.cdef_final_loss, us.cdef_final_loss);
+            assert_eq!(fs.lr_baseline_loss, us.lr_baseline_loss);
+            assert_eq!(fs.lr_final_loss, us.lr_final_loss);
+
+            if fs.cdef_blocks_changed > 0 {
+                saw_cdef_change = true;
+            }
+            if fs.cdef_blocks_changed == 0 && fs.lr_units_changed > 0 {
+                saw_lr_only_change = true;
+            }
+            if fs.cdef_blocks_changed == 0 && fs.lr_units_changed == 0 {
+                saw_unchanged = true;
+            }
+            if fs.sb_qindex_min < fs.sb_qindex_max && fs.iterations_run > 0 {
+                saw_iter_delta_q_win = true;
+            }
+        }
+        assert!(
+            saw_cdef_change && saw_lr_only_change && saw_unchanged && saw_iter_delta_q_win,
+            "fusion tests must exercise CDEF repack ({saw_cdef_change}), LR-only resumed repack ({saw_lr_only_change}), unchanged skip-pack ({saw_unchanged}), and winning Tier-2 delta-q iteration ({saw_iter_delta_q_win})"
+        );
+    }
 }
