@@ -501,7 +501,19 @@ jobs:
           path: upstream/build
           key: libaom-${{ runner.os }}-${{ env.LIBAOM_SHA }}-v4
       - run: cargo build -p zenav1-aom-sys-ref
-      - run: cargo clippy --profile test-fast --workspace --all-targets --features zenav1-aom-encode/__internals,zenav1-aom-decode/__internals,zenav1-aom/zencodec -- -D warnings
+      - run: cargo clippy --profile test-fast --workspace --all-targets --features zenav1-aom-encode/__internals,zenav1-aom-encode/zenpsy,zenav1-aom-decode/__internals,zenav1-aom/zencodec -- -D warnings
+      - name: zenpsy unit and contract tests (anti-vacuity)
+        run: |
+          set -o pipefail
+          cargo test --profile test-fast -p zenav1-aom-encode --features zenpsy --lib psy_rdo 2>&1 | tee psy_unit.log
+          cargo test --profile test-fast -p zenav1-aom-encode --features zenpsy --test zenpixels psy_rdo_tests 2>&1 | tee psy_int.log
+          u_pass=$(grep -oE 'test result: ok\. [0-9]+ passed' psy_unit.log | grep -oE '[0-9]+' | paste -sd+ - | bc)
+          i_pass=$(grep -oE 'test result: ok\. [0-9]+ passed' psy_int.log | grep -oE '[0-9]+' | paste -sd+ - | bc)
+          echo "zenpsy tests passed: unit=${u_pass:-0} integration=${i_pass:-0}"
+          if [ "${u_pass:-0}" -lt 2 ] || [ "${i_pass:-0}" -lt 5 ]; then
+            echo "::error::expected >= 2 unit and >= 5 integration zenpsy tests, saw unit=${u_pass:-0} integration=${i_pass:-0}" >&2
+            exit 1
+          fi
 
   # rustdoc with warnings as errors on the four published crates (what docs.rs
   # will build): broken intra-doc links, missing docs on the consumer surfaces.
@@ -515,6 +527,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p zenav1-aom-dsp -p zenav1-aom-decode -p zenav1-aom-encode -p zenav1-aom
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p zenav1-aom-encode --features zenpsy
 
   public-api:
     if: github.repository_owner == 'imazen'

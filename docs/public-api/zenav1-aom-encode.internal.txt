@@ -10,24 +10,24 @@
 ## summary
 #
 #   pub modules                                83
-#   pub types (struct/enum/trait/alias)       319
+#   pub types (struct/enum/trait/alias)       321
 #   pub consts/statics                        641
 #   free functions                            672
-#   inherent methods                         1064
-#   struct fields                            2110
+#   inherent methods                         1066
+#   struct fields                            2111
 #   enum variants                             182
 #   re-exports                                  2
-#   trait roster entries (type × trait)      1245
+#   trait roster entries (type × trait)      1248
 #   auto-trait-complete types                 292
 #   auto-trait exceptions                      14
 #
 # per-module pub lines:
 #   (root)                           22
-#   aom_encode                     5043
+#   aom_encode                     5048
 #   u16                               4
 #   u8                                4
 
-## items (5037 lines)
+## items (5042 lines)
 
 #[non_exhaustive] pub enum aom_encode::low_complexity_decode::SplitPartitionPenalty
 #[non_exhaustive] pub enum aom_encode::partition_pick::PartitionModeCache
@@ -252,6 +252,7 @@ pub aom_encode::encode_intra::UvWinner::cfl_alpha_signs: i32
 pub aom_encode::encode_intra::UvWinner::palette: core::option::Option<aom_encode::intra_uv_rd::PaletteUvPred<'a>>
 pub aom_encode::encode_intra::UvWinner::uv_mode: usize
 pub aom_encode::encode_sb::DeltaQFrameCtx::base_qindex: i32
+pub aom_encode::encode_sb::DeltaQFrameCtx::custom_sb_qindex: core::option::Option<(&'a [i32], i32)>
 pub aom_encode::encode_sb::DeltaQFrameCtx::delta_lf_present: bool
 pub aom_encode::encode_sb::DeltaQFrameCtx::delta_q_res: i32
 pub aom_encode::encode_sb::DeltaQFrameCtx::deltaq_strength: u32
@@ -3891,6 +3892,8 @@ pub fn aom_encode::pickcdef::get_cdef_filter_strengths(i32, i32) -> (i32, i32)
 pub fn aom_encode::pixel_distortion(&[i32], usize, usize, &[u16], &[u16], i32) -> i64
 pub fn aom_encode::prune_tx_2d::prune_tx_2d(&[i16], usize, usize, usize, usize, u16) -> core::option::Option<aom_encode::prune_tx_2d::PruneTx2dResult>
 pub fn aom_encode::prune_tx_2d::prune_tx_2d_dispatched(&[i16], usize, usize, usize, usize, u16) -> core::option::Option<aom_encode::prune_tx_2d::PruneTx2dResult>
+pub fn aom_encode::psy_rdo::NoEval::scores(&self) -> impl core::iter::traits::iterator::Iterator<Item = zenpsy_api::eval::Score<'_>>
+pub fn aom_encode::psy_rdo::PsyReconFormat::assert_fields_are_eq(&self)
 pub fn aom_encode::rate_model::bpmb_enumerator(bool, bool) -> i32
 pub fn aom_encode::rate_model::compute_qdelta(f64, f64, u8, i32, i32) -> i32
 pub fn aom_encode::rate_model::convert_qindex_to_q(i32, u8) -> f64
@@ -4960,6 +4963,7 @@ pub struct aom_encode::pickcdef::CdefSearchFrame<'a>
 pub struct aom_encode::pickcdef::CdefSearchResult
 pub struct aom_encode::prune_tx_2d::PruneTx2dResult
 pub struct aom_encode::prune_tx_2d_nn_weights::PruneTx2dNn
+pub struct aom_encode::psy_rdo::NoEval(_)
 pub struct aom_encode::ratectrl::FrameQParams
 pub struct aom_encode::ratectrl::MinqLuts
 pub struct aom_encode::ratectrl::PickedQ
@@ -5061,13 +5065,14 @@ pub type aom_encode::encode_intra::TxbsVec::Target = alloc::vec::Vec<aom_encode:
 pub type aom_encode::inter_frame::PredictionReferences<'a> = [core::option::Option<&'a aom_encode::inter_frame::RefFrame>; 7]
 pub type aom_encode::partition::LeafEval<'a> = (dyn core::ops::function::FnMut(i32, i32, usize, &aom_encode::partition::PartRdStats) -> aom_encode::partition::PartRdStats + 'a)
 pub type aom_encode::partition::NodeParamsFn<'a> = (dyn core::ops::function::FnMut(i32, i32, usize) -> (alloc::vec::Vec<i32>, bool, bool) + 'a)
+pub type aom_encode::psy_rdo::NoMetric::Output = aom_encode::psy_rdo::NoEval
 pub type aom_encode::rdopt_single_state::CollectMv = aom_encode::rdopt_mv::Mv
 pub type aom_encode::tx_search::TxbWinners = smallvec::SmallVec<[aom_encode::tx_search::TxbWinner; 4]>
 pub type aom_encode::var_part::Leaf8x8 = (u32, i32)
 pub use aom_encode::intrabc_search::DEFAULT_TXFM_PARTITION_CDF
 pub use aom_encode::reconstruct_txb
 
-## trait impls (268 types)
+## trait impls (271 types)
 
 aom_encode::BlockContext<'a>: Clone, Copy, Debug, TrivialClone
 aom_encode::BlockContexts: Clone, Debug, Eq, PartialEq
@@ -5228,6 +5233,9 @@ aom_encode::pass2_model::RegionType: Clone, Copy, Debug, Eq, PartialEq, TrivialC
 aom_encode::pickcdef::CdefAdaptive: Clone, Copy, Debug, Eq, PartialEq, TrivialClone
 aom_encode::pickcdef::CdefSearchFrame<'a>: Clone, Copy, TrivialClone
 aom_encode::pickcdef::CdefSearchResult: Clone, Debug
+aom_encode::psy_rdo::NoEval: zenpsy_api::eval::Evaluation
+aom_encode::psy_rdo::NoMetric: TrivialClone
+aom_encode::psy_rdo::PsyReconFormat: TrivialClone
 aom_encode::ratectrl::FrameQParams: Clone, Copy, Debug, PartialEq, TrivialClone
 aom_encode::ratectrl::MinqLuts: Clone, Debug, PartialEq
 aom_encode::ratectrl::PickedQ: Clone, Copy, Debug, Eq, PartialEq, TrivialClone

@@ -1862,6 +1862,7 @@ impl EncodeCell {
                     sb_mi,
                     delta_lf_present: dlf_present,
                     nonrd: sf.use_nonrd_pick_mode,
+                    custom_sb_qindex: None,
                 })
             } else if dq2_present {
                 Some(aom_encode::encode_sb::DeltaQFrameCtx {
@@ -1877,6 +1878,7 @@ impl EncodeCell {
                     sb_mi,
                     delta_lf_present: dlf_present,
                     nonrd: sf.use_nonrd_pick_mode,
+                    custom_sb_qindex: None,
                 })
             } else {
                 None

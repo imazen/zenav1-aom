@@ -1,3 +1,4 @@
+#![allow(clippy::items_after_test_module)]
 //! `av1_choose_var_based_partitioning` (av1/encoder/var_based_part.c) — the
 //! **KEY-frame (allintra) arm** of the variance-based partitioner that
 //! `partition_search_type == VAR_BASED_PARTITION` (allintra speed >= 7)

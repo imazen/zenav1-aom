@@ -1,3 +1,4 @@
+#![allow(clippy::items_after_test_module)]
 //! IntraBC (intra block copy) SEARCH machinery — the screen-content stills
 //! DV search + skip-arm RD (`rd_pick_intrabc_mode_sb`, rdopt.c:3427):
 //! - the source-frame hash table (`av1/encoder/hash_motion.c` + the CRC-32C

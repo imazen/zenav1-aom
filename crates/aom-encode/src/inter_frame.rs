@@ -927,6 +927,7 @@ pub(crate) fn pack_lowdelay_p_with_context(
             sb_mi,
             delta_lf_present: false,
             nonrd: false,
+            custom_sb_qindex: None,
         }),
         use_chroma_trellis_rd_mult: false,
         coeff_costs_y: &frame_real.coeff_costs_y,
