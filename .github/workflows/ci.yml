@@ -510,8 +510,8 @@ jobs:
           u_pass=$(grep -oE 'test result: ok\. [0-9]+ passed' psy_unit.log | grep -oE '[0-9]+' | paste -sd+ - | bc)
           i_pass=$(grep -oE 'test result: ok\. [0-9]+ passed' psy_int.log | grep -oE '[0-9]+' | paste -sd+ - | bc)
           echo "zenpsy tests passed: unit=${u_pass:-0} integration=${i_pass:-0}"
-          if [ "${u_pass:-0}" -lt 2 ] || [ "${i_pass:-0}" -lt 5 ]; then
-            echo "::error::expected >= 2 unit and >= 5 integration zenpsy tests, saw unit=${u_pass:-0} integration=${i_pass:-0}" >&2
+          if [ "${u_pass:-0}" -lt 3 ] || [ "${i_pass:-0}" -lt 5 ]; then
+            echo "::error::expected >= 3 unit and >= 5 integration zenpsy tests, saw unit=${u_pass:-0} integration=${i_pass:-0}" >&2
             exit 1
           fi
 
