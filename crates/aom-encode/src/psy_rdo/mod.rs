@@ -13,10 +13,13 @@
 //!   resulting per-16×16 `rdmult` multipliers into every partition node, mode,
 //!   transform, and trellis decision (optionally paired with per-SB delta-q).
 //! - **Tier 3 (post-filter `PatchSession` refinement):** refines per-64×64
-//!   CDEF strength selections and per-unit loop-restoration choices (`WIENER` /
-//!   `SGRPROJ` vs damped `0.5×` Wiener vs `RESTORE_NONE`) using a
-//!   [`zenpsy_api::PreparePatchSession`] metric with MSE-regularized hysteresis
-//!   and signaling bit-cost accounting.
+//!   CDEF strength selections (including chroma UV and provisional `0 -> 1`
+//!   table upgrades with active-block bit-cost guard) and per-unit
+//!   loop-restoration choices (`WIENER` / `SGRPROJ` vs damped `0.5×` Wiener vs
+//!   `RESTORE_NONE`) using a [`zenpsy_api::PreparePatchSession`] metric with
+//!   normative AV1 filter reconstruction, transactional `try_patch`,
+//!   `StagedPatchSession` multi-candidate staging, and MSE-regularized
+//!   hysteresis.
 
 mod color;
 mod config;
@@ -31,11 +34,12 @@ pub use config::{
 use aom_dsp::quant::av1_ac_quant_qtx;
 use aom_dsp::restore::pick::LrSearchOutcome;
 use zenpsy_api::{
-    EvalOpts, FrameView, MetricError, PreparePatchSession, PrepareReference, PreparedReference,
+    EvalOpts, EvaluationRef, FrameView, MetricError, MetricResult, PatchSession,
+    PreparePatchSession, PrepareReference, PreparedReference, WarmReference,
 };
 
-use color::{color_space_for, yuv_planes_to_rgb_buf};
-use patch_filter::{refine_cdef_with_patch_session, refine_lr_with_patch_session};
+use color::{RgbMetricBuf, resolve_recon_format};
+use patch_filter::PatchPostFilterRefiner;
 use steering::{
     compute_b16_and_sb_mse, pool_map_to_grids, qindex_closest_to_ac_qstep, update_rdmult_factors,
     update_sb_qindexes,
@@ -43,128 +47,193 @@ use steering::{
 
 use crate::key_frame::{
     EncodeConfig, KeyFrameConfig, KeyFrameError, KeyFramePlanes, KeyFramePsyOverride,
-    encode_key_frame_with_psy_override,
+    encode_key_frame_with_psy_override, psy_validate_preflight,
 };
 use crate::pickcdef::CdefSearchResult;
 use crate::rc::base_qindex_from_cq;
 
-/// Internal trait abstracting over `Option<&M>` where `M` is either
-/// [`NoMetric`] or a concrete [`PrepareReference`].
+/// Internal post-filter refinement callback borrowed by `KeyFramePsyOverride`
+/// across both CDEF and loop-restoration stages of one key-frame encode.
+pub(crate) trait PostFilterRdoRefiner {
+    #[allow(clippy::too_many_arguments)]
+    fn refine_cdef(
+        &mut self,
+        src: &[&[u16]; 3],
+        deblocked: &[&[u16]; 3],
+        skip: &[bool],
+        stride: usize,
+        mi_rows: i32,
+        mi_cols: i32,
+        cdef_res: &mut CdefSearchResult,
+        base_qindex: i32,
+        rdmult: i32,
+    ) -> Result<usize, KeyFrameError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn refine_lr(
+        &mut self,
+        src: &[&[u16]; 3],
+        deblocked: &[&[u16]; 3],
+        cur: &[&[u16]; 3],
+        stride: usize,
+        outcome: &mut LrSearchOutcome,
+        base_qindex: i32,
+        rdmult: i32,
+    ) -> Result<usize, KeyFrameError>;
+}
+
+/// Convert a `zenpsy_api` error into `At<PsyRdoError>`, preserving the full
+/// `whereat` trace without double-wrapping `At` and unifying cancellation
+/// (`ErrorKind::Stopped`) onto `PsyRdoError::Encode(KeyFrameError::Cancelled)`.
+fn metric_error(err: whereat::At<MetricError>) -> whereat::At<PsyRdoError> {
+    if let Some(reason) = zenpsy_api::stop_reason(&err) {
+        return err.map_error(|_| PsyRdoError::Encode(KeyFrameError::Cancelled(reason)));
+    }
+    err.map_error(PsyRdoError::Metric)
+}
+
+/// Select the RDO scalar score from an evaluation: explicit key if configured,
+/// otherwise [`EvaluationRef::rdo_score`] (preferring non-`Max` `LinearEnergy`,
+/// then non-`Max` scores, before `primary_score`).
+pub(super) fn select_rdo_loss(
+    eval: EvaluationRef<'_>,
+    score_key: Option<&str>,
+) -> MetricResult<f64> {
+    let score = match score_key {
+        Some(k) => eval.score(k).ok_or_else(|| {
+            whereat::at!(
+                MetricError::new(zenpsy_api::ErrorKind::UnsupportedRequest).with_message(format!(
+                    "metric evaluation does not contain score key '{k}'"
+                ))
+            )
+        })?,
+        None => eval.rdo_score().ok_or_else(|| {
+            whereat::at!(
+                MetricError::new(zenpsy_api::ErrorKind::Internal)
+                    .with_message("metric returned no usable scalar score")
+            )
+        })?,
+    };
+    score.loss().ok_or_else(|| {
+        whereat::at!(
+            MetricError::new(zenpsy_api::ErrorKind::UnsupportedInput)
+                .with_message("score lacks finite ordered perfect value")
+        )
+    })
+}
+
+// ============================================================================
+// Placeholder trait impls on `NoMetric` so `encode_key_frame_with_psy` needs
+// no private/hidden wrapper traits on its public signature.
+// ============================================================================
+
 #[doc(hidden)]
-pub trait PrimaryMetricSlot {
-    type Prepared;
-    fn prepare(
-        &self,
-        frame: &FrameView<'_>,
-        opts: EvalOpts<'_>,
-    ) -> Result<Option<Self::Prepared>, whereat::At<MetricError>>;
-    fn evaluate_and_pool(
-        &self,
-        prepared: &mut Self::Prepared,
-        candidate: &FrameView<'_>,
-        opts: EvalOpts<'_>,
-        score_key: Option<&str>,
-        map_key: Option<&str>,
-        w: usize,
-        h: usize,
-        b16_cols: usize,
-        b16_rows: usize,
-        sb_px: usize,
-        sb_cols: usize,
-        sb_rows: usize,
-    ) -> Result<(f64, Vec<f64>, Vec<f64>), whereat::At<MetricError>>;
-    fn is_present(&self) -> bool;
-    fn primary_map_key(&self) -> Option<&str>;
-}
+pub struct NoEval(());
 
-impl PrimaryMetricSlot for NoMetric {
-    type Prepared = ();
-    fn is_present(&self) -> bool {
-        false
-    }
-    fn prepare(
-        &self,
-        _: &FrameView<'_>,
-        _: EvalOpts<'_>,
-    ) -> Result<Option<()>, whereat::At<MetricError>> {
-        Ok(None)
-    }
-    fn evaluate_and_pool(
-        &self,
-        _: &mut (),
-        _: &FrameView<'_>,
-        _: EvalOpts<'_>,
-        _: Option<&str>,
-        _: Option<&str>,
-        _: usize,
-        _: usize,
-        _: usize,
-        _: usize,
-        _: usize,
-        _: usize,
-        _: usize,
-    ) -> Result<(f64, Vec<f64>, Vec<f64>), whereat::At<MetricError>> {
-        unreachable!("NoMetric is never prepared")
-    }
-    fn primary_map_key(&self) -> Option<&str> {
-        None
+impl zenpsy_api::Evaluation for NoEval {
+    fn scores(&self) -> impl Iterator<Item = zenpsy_api::Score<'_>> {
+        core::iter::empty()
     }
 }
 
-impl<M: PrepareReference> PrimaryMetricSlot for M {
-    type Prepared = PreparedReference<M::Prepared>;
-
-    fn is_present(&self) -> bool {
-        true
+impl zenpsy_api::Metric for NoMetric {
+    type Output = NoEval;
+    fn id(&self) -> zenpsy_api::MetricId {
+        unreachable!("NoMetric is a marker for an absent metric slot")
     }
-
-    fn prepare(
-        &self,
-        frame: &FrameView<'_>,
-        opts: EvalOpts<'_>,
-    ) -> Result<Option<Self::Prepared>, whereat::At<MetricError>> {
-        zenpsy_api::prepare_reference(self, frame, opts).map(Some)
+    fn evaluate(
+        &mut self,
+        _: &FrameView<'_>,
+        _: &FrameView<'_>,
+        _: EvalOpts<'_>,
+    ) -> MetricResult<Self::Output> {
+        unreachable!("NoMetric is a marker for an absent metric slot")
     }
+}
 
-    fn evaluate_and_pool(
+impl WarmReference for NoMetric {
+    type Output = NoEval;
+    fn evaluate(&mut self, _: &FrameView<'_>, _: EvalOpts<'_>) -> MetricResult<Self::Output> {
+        unreachable!("NoMetric is a marker for an absent metric slot")
+    }
+}
+
+impl PrepareReference for NoMetric {
+    type Prepared = NoMetric;
+    fn warm_reference(&self, _: &FrameView<'_>, _: EvalOpts<'_>) -> MetricResult<Self::Prepared> {
+        unreachable!("NoMetric is a marker for an absent metric slot")
+    }
+}
+
+impl PatchSession for NoMetric {
+    type Output = NoEval;
+    fn with_current(
         &self,
-        prepared: &mut Self::Prepared,
-        candidate: &FrameView<'_>,
-        opts: EvalOpts<'_>,
-        score_key: Option<&str>,
-        map_key: Option<&str>,
-        w: usize,
-        h: usize,
-        b16_cols: usize,
-        b16_rows: usize,
-        sb_px: usize,
-        sb_cols: usize,
-        sb_rows: usize,
-    ) -> Result<(f64, Vec<f64>, Vec<f64>), whereat::At<MetricError>> {
-        let mut out_loss = 0.0f64;
-        let mut b16 = vec![0.0f64; b16_cols * b16_rows];
-        let mut sb = vec![0.0f64; sb_cols * sb_rows];
-        prepared.with_evaluation(candidate, opts, &mut |eval| {
-            let score = match score_key {
-                Some(k) => eval.score(k).ok_or_else(|| {
-                    whereat::at!(
-                        MetricError::new(zenpsy_api::ErrorKind::Internal)
-                            .with_message("requested score key missing")
-                    )
-                })?,
-                None => eval.primary_score().ok_or_else(|| {
-                    whereat::at!(
-                        MetricError::new(zenpsy_api::ErrorKind::Internal)
-                            .with_message("metric returned no primary score")
-                    )
-                })?,
-            };
-            out_loss = score.loss().ok_or_else(|| {
-                whereat::at!(
-                    MetricError::new(zenpsy_api::ErrorKind::UnsupportedInput)
-                        .with_message("score lacks finite ordered perfect value")
-                )
-            })?;
+        _: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
+    ) -> MetricResult<()> {
+        unreachable!("NoMetric is a marker for an absent metric slot")
+    }
+    fn reset_candidate(
+        &mut self,
+        _: &FrameView<'_>,
+        _: EvalOpts<'_>,
+    ) -> MetricResult<Self::Output> {
+        unreachable!("NoMetric is a marker for an absent metric slot")
+    }
+    fn probe_patch(
+        &mut self,
+        _: zenpixels::PixelRect,
+        _: &FrameView<'_>,
+        _: EvalOpts<'_>,
+    ) -> MetricResult<Self::Output> {
+        unreachable!("NoMetric is a marker for an absent metric slot")
+    }
+    fn apply_patch(
+        &mut self,
+        _: zenpixels::PixelRect,
+        _: &FrameView<'_>,
+        _: EvalOpts<'_>,
+    ) -> MetricResult<Self::Output> {
+        unreachable!("NoMetric is a marker for an absent metric slot")
+    }
+}
+
+impl PreparePatchSession for NoMetric {
+    type Session<'a> = NoMetric;
+    fn warm_patch_session<'a>(
+        &'a self,
+        _: &FrameView<'_>,
+        _: EvalOpts<'_>,
+    ) -> MetricResult<Self::Session<'a>> {
+        unreachable!("NoMetric is a marker for an absent metric slot")
+    }
+}
+
+// ============================================================================
+// Internal evaluation & Tier-3 pass helpers
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn eval_primary_and_pool<P: WarmReference>(
+    prepared: &mut PreparedReference<P>,
+    candidate: &FrameView<'_>,
+    opts: EvalOpts<'_>,
+    score_key: Option<&str>,
+    map_key: Option<&str>,
+    w: usize,
+    h: usize,
+    b16_cols: usize,
+    b16_rows: usize,
+    sb_px: usize,
+    sb_cols: usize,
+    sb_rows: usize,
+) -> Result<(f64, Vec<f64>, Vec<f64>), whereat::At<PsyRdoError>> {
+    let mut out_loss = 0.0f64;
+    let mut b16 = vec![0.0f64; b16_cols * b16_rows];
+    let mut sb = vec![0.0f64; sb_cols * sb_rows];
+    prepared
+        .with_evaluation(candidate, opts, &mut |eval| {
+            out_loss = select_rdo_loss(*eval, score_key)?;
             let map = match map_key {
                 Some(k) => eval.map(k),
                 None => eval.primary_map(),
@@ -179,136 +248,115 @@ impl<M: PrepareReference> PrimaryMetricSlot for M {
                 &map, w, h, b16_cols, b16_rows, &mut b16, sb_px, sb_cols, sb_rows, &mut sb,
             )?;
             Ok(())
-        })?;
-        Ok((out_loss, b16, sb))
-    }
-
-    fn primary_map_key(&self) -> Option<&str> {
-        self.primary_map_key()
-    }
+        })
+        .map_err(metric_error)?;
+    Ok((out_loss, b16, sb))
 }
 
-/// Internal trait abstracting over `Option<&P>` where `P` is either
-/// [`NoMetric`] or a concrete [`PreparePatchSession`].
-#[doc(hidden)]
-pub trait PatchMetricSlot {
-    type Session<'s>
-    where
-        Self: 's;
-    fn is_present(&self) -> bool;
-    fn run_cdef_refine(
-        &self,
-        cfg: &KeyFrameConfig,
-        opts: &EncodeConfig<'_>,
-        psy_cfg: &PsyRdoConfig,
-        src: &[&[u16]; 3],
-        deblocked: &[&[u16]; 3],
-        skip: &[bool],
-        stride: usize,
-        mi_rows: i32,
-        mi_cols: i32,
-        cdef_res: &mut CdefSearchResult,
-        rdmult: i32,
-    ) -> Result<usize, KeyFrameError>;
-    fn run_lr_refine(
-        &self,
-        cfg: &KeyFrameConfig,
-        opts: &EncodeConfig<'_>,
-        psy_cfg: &PsyRdoConfig,
-        src: &[&[u16]; 3],
-        deblocked: &[&[u16]; 3],
-        cur: &[&[u16]; 3],
-        stride: usize,
-        outcome: &mut LrSearchOutcome,
-        rdmult: i32,
-    ) -> Result<usize, KeyFrameError>;
+fn eval_scalar<P: WarmReference>(
+    prepared: &mut PreparedReference<P>,
+    candidate: &FrameView<'_>,
+    opts: EvalOpts<'_>,
+    score_key: Option<&str>,
+) -> Result<f64, whereat::At<PsyRdoError>> {
+    let mut out_loss = 0.0f64;
+    prepared
+        .with_evaluation(candidate, opts, &mut |eval| {
+            out_loss = select_rdo_loss(*eval, score_key)?;
+            Ok(())
+        })
+        .map_err(metric_error)?;
+    Ok(out_loss)
 }
 
-impl PatchMetricSlot for NoMetric {
-    type Session<'s> = ();
-    fn is_present(&self) -> bool {
-        false
-    }
-    fn run_cdef_refine(
-        &self,
-        _: &KeyFrameConfig,
-        _: &EncodeConfig<'_>,
-        _: &PsyRdoConfig,
-        _: &[&[u16]; 3],
-        _: &[&[u16]; 3],
-        _: &[bool],
-        _: usize,
-        _: i32,
-        _: i32,
-        _: &mut CdefSearchResult,
-        _: i32,
-    ) -> Result<usize, KeyFrameError> {
-        Ok(0)
-    }
-    fn run_lr_refine(
-        &self,
-        _: &KeyFrameConfig,
-        _: &EncodeConfig<'_>,
-        _: &PsyRdoConfig,
-        _: &[&[u16]; 3],
-        _: &[&[u16]; 3],
-        _: &[&[u16]; 3],
-        _: usize,
-        _: &mut LrSearchOutcome,
-        _: i32,
-    ) -> Result<usize, KeyFrameError> {
-        Ok(0)
-    }
+struct Tier3PassResult {
+    unit: Vec<u8>,
+    reference: Option<crate::inter_frame::RefFrame>,
+    cdef_blocks_changed: usize,
+    lr_units_changed: usize,
+    cdef_baseline_loss: Option<f64>,
+    cdef_final_loss: Option<f64>,
+    lr_baseline_loss: Option<f64>,
+    lr_final_loss: Option<f64>,
+    final_loss: Option<f64>,
 }
 
-impl<P: PrepareReference> PatchMetricSlot for P
-where
-    P::Prepared: PreparePatchSession,
-{
-    type Session<'s>
-        = ()
-    where
-        Self: 's;
-
-    fn is_present(&self) -> bool {
-        true
-    }
-
-    fn run_cdef_refine(
-        &self,
-        cfg: &KeyFrameConfig,
-        opts: &EncodeConfig<'_>,
-        psy_cfg: &PsyRdoConfig,
-        src: &[&[u16]; 3],
-        deblocked: &[&[u16]; 3],
-        skip: &[bool],
-        stride: usize,
-        mi_rows: i32,
-        mi_cols: i32,
-        cdef_res: &mut CdefSearchResult,
-        rdmult: i32,
-    ) -> Result<usize, KeyFrameError> {
-        refine_cdef_with_patch_session(
-            self, cfg, opts, psy_cfg, src, deblocked, skip, stride, mi_rows, mi_cols, cdef_res,
-            rdmult,
+#[allow(clippy::too_many_arguments)]
+fn run_tier3_pass<P: PreparePatchSession>(
+    prepared: &PreparedReference<P>,
+    planes: KeyFramePlanes<'_>,
+    cfg: &KeyFrameConfig,
+    opts: &EncodeConfig<'_>,
+    eval_pulse: &dyn how_far::Pulse,
+    psy_cfg: &PsyRdoConfig,
+    patch_fmt: PsyReconFormat,
+    patch_score_key: Option<&str>,
+    base_qindex: Option<i32>,
+    rdmult_factors: Option<(&[f64], i32, i32)>,
+    sb_qindex: Option<(&[i32], i32)>,
+    keep_reference: bool,
+) -> Result<Tier3PassResult, whereat::At<PsyRdoError>> {
+    let mut refiner = PatchPostFilterRefiner::new(
+        prepared,
+        cfg,
+        opts,
+        eval_pulse,
+        psy_cfg,
+        patch_fmt,
+        patch_score_key,
+    );
+    let encode_res = {
+        let mut ov = KeyFramePsyOverride {
+            base_qindex,
+            rdmult_factors_16x16: rdmult_factors,
+            sb_qindex,
+            filter_refiner: Some(&mut refiner),
+            cdef_blocks_changed: 0,
+            lr_units_changed: 0,
+        };
+        encode_key_frame_with_psy_override(planes, cfg, opts, keep_reference, Some(&mut ov)).map(
+            |enc| {
+                (
+                    enc.unit,
+                    enc.reference.map(|(_, rf)| rf),
+                    ov.cdef_blocks_changed,
+                    ov.lr_units_changed,
+                )
+            },
         )
+    };
+    let stashed_err = refiner.metric_err.take();
+    let cdef_baseline_loss = refiner.cdef_baseline_loss;
+    let cdef_final_loss = refiner.cdef_final_loss;
+    let lr_baseline_loss = refiner.lr_baseline_loss;
+    let lr_final_loss = refiner.lr_final_loss;
+    let final_loss = refiner.final_loss;
+    match encode_res {
+        Ok((unit, reference, cdef_blocks_changed, lr_units_changed)) => Ok(Tier3PassResult {
+            unit,
+            reference,
+            cdef_blocks_changed,
+            lr_units_changed,
+            cdef_baseline_loss,
+            cdef_final_loss,
+            lr_baseline_loss,
+            lr_final_loss,
+            final_loss,
+        }),
+        Err(_) if stashed_err.is_some() => Err(metric_error(stashed_err.unwrap())),
+        Err(e) => Err(whereat::at!(PsyRdoError::Encode(e))),
     }
+}
 
-    fn run_lr_refine(
-        &self,
-        cfg: &KeyFrameConfig,
-        opts: &EncodeConfig<'_>,
-        psy_cfg: &PsyRdoConfig,
-        src: &[&[u16]; 3],
-        deblocked: &[&[u16]; 3],
-        cur: &[&[u16]; 3],
-        stride: usize,
-        outcome: &mut LrSearchOutcome,
-        rdmult: i32,
-    ) -> Result<usize, KeyFrameError> {
-        refine_lr_with_patch_session(
-            self, cfg, opts, psy_cfg, src, deblocked, cur, stride, outcome, rdmult,
-        )
+fn extra_psy_memory_bytes(w: usize, h: usize, has_primary: bool, has_patch: bool) -> u64 {
+    // Full-frame linear RGB f32 buffers (~24 B/px for src + cand/session base)
+    // plus u16 reference/scratch planes (~12 B/px). Does not include the
+    // caller-supplied metric's own internal working set.
+    let px = (w as u64).saturating_mul(h as u64);
+    if has_primary || has_patch {
+        px.saturating_mul(36)
+    } else {
+        0
     }
 }
 
@@ -318,34 +366,50 @@ where
 ///
 /// The stock C-parity path [`crate::key_frame::encode_key_frame`] is never
 /// altered; perceptual overrides are strictly local to this entry point.
-pub fn encode_key_frame_with_psy<M: PrimaryMetricSlot, P: PatchMetricSlot>(
+///
+/// Resource-limit and allocation-budget checks include encoder planes and
+/// perceptual RGB conversion scratch (~36 bytes/px), but do not include the
+/// injected metric's own internal working set.
+pub fn encode_key_frame_with_psy<M, P>(
     planes: KeyFramePlanes<'_>,
     cfg: &KeyFrameConfig,
     opts: &EncodeConfig<'_>,
     req: PsyRdoRequest<'_, M, P>,
-) -> Result<EncodedKeyFrameWithPsy, whereat::At<PsyRdoError>> {
-    encode_key_frame_with_psy_inner(planes, cfg, opts, req).map_err(|e| whereat::at!(e))
-}
+) -> Result<EncodedKeyFrameWithPsy, whereat::At<PsyRdoError>>
+where
+    M: PrepareReference,
+    P: PrepareReference,
+    P::Prepared: PreparePatchSession,
+{
+    req.config.validate().map_err(|e| whereat::at!(e))?;
+    let has_primary = req.primary.is_some();
+    let has_patch_slot = req.patch.is_some();
+    if has_patch_slot && !req.config.patch_cdef_rdo && !req.config.patch_lr_rdo {
+        return Err(whereat::at!(PsyRdoError::InvalidConfig(
+            "PsyRdoRequest::with_patch_metric requires at least one of patch_cdef_rdo or patch_lr_rdo",
+        )));
+    }
+    let has_patch = has_patch_slot;
 
-fn encode_key_frame_with_psy_inner<M: PrimaryMetricSlot, P: PatchMetricSlot>(
-    planes: KeyFramePlanes<'_>,
-    cfg: &KeyFrameConfig,
-    opts: &EncodeConfig<'_>,
-    req: PsyRdoRequest<'_, M, P>,
-) -> Result<EncodedKeyFrameWithPsy, PsyRdoError> {
-    req.config.validate()?;
-    cfg.validate_configuration()?;
-    opts.check_stop()?;
+    let extra_mem = extra_psy_memory_bytes(cfg.width, cfg.height, has_primary, has_patch);
+    if has_primary || has_patch {
+        psy_validate_preflight(planes, cfg, opts, extra_mem)
+            .map_err(|e| whereat::at!(PsyRdoError::Encode(e)))?;
+    } else {
+        cfg.validate_configuration()
+            .map_err(|e| whereat::at!(PsyRdoError::Encode(e)))?;
+    }
+    opts.check_stop()
+        .map_err(|e| whereat::at!(PsyRdoError::Encode(e)))?;
+
     let w = cfg.width;
     let h = cfg.height;
     let base_q_nominal = base_qindex_from_cq(cfg.cq_level);
 
-    // If lossless or no metric is attached, delegate cleanly to stock encode.
-    let has_primary = req.primary.is_some_and(PrimaryMetricSlot::is_present);
-    let has_patch = req.patch.is_some_and(PatchMetricSlot::is_present)
-        && (req.config.patch_cdef_rdo || req.config.patch_lr_rdo);
-    if base_q_nominal == 0 || (!has_primary && !has_patch) {
-        let out = encode_key_frame_with_psy_override(planes, cfg, opts, false, None)?;
+    // If no metric is attached, delegate cleanly to stock encode.
+    if !has_primary && !has_patch {
+        let out = encode_key_frame_with_psy_override(planes, cfg, opts, false, None)
+            .map_err(|e| whereat::at!(PsyRdoError::Encode(e)))?;
         let len = out.unit.len();
         return Ok(EncodedKeyFrameWithPsy {
             unit: out.unit,
@@ -360,78 +424,250 @@ fn encode_key_frame_with_psy_inner<M: PrimaryMetricSlot, P: PatchMetricSlot>(
         });
     }
 
-    let [src_stride_y, src_stride_u, _] =
+    if base_q_nominal == 0 {
+        return Err(whereat::at!(PsyRdoError::InvalidConfig(
+            "perceptual RDO requires lossy encoding (cq_level > 0)",
+        )));
+    }
+
+    match cfg.color.transfer_characteristics {
+        1 | 2 | 4 | 5 | 6 | 8 | 13 | 14 | 15 | 16 => {}
+        18 => {
+            return Err(whereat::at!(PsyRdoError::InvalidConfig(
+                "HLG (CICP transfer 18) is not supported on linear/sRGB perceptual RDO recon formats",
+            )));
+        }
+        _ => {
+            return Err(whereat::at!(PsyRdoError::InvalidConfig(
+                "unsupported CICP transfer_characteristics for perceptual RDO",
+            )));
+        }
+    }
+    if !cfg.monochrome
+        && !matches!(
+            cfg.color.matrix_coefficients,
+            0 | 1 | 2 | 5 | 6 | 7 | 9 | 10
+        )
+    {
+        return Err(whereat::at!(PsyRdoError::InvalidConfig(
+            "unsupported CICP matrix_coefficients for perceptual RDO",
+        )));
+    }
+
+    let [src_stride_y, src_stride_u, src_stride_v] =
         planes
             .strides()
             .unwrap_or([w, cfg.chroma_dims().0, cfg.chroma_dims().0]);
 
-    // Build source image buffer in the configured metric format (used by Tier 2).
-    let src_buf = if has_primary {
-        Some(yuv_planes_to_rgb_buf(
-            planes.y,
-            planes.u,
-            planes.v,
-            src_stride_y,
-            src_stride_u,
-            w,
-            h,
-            cfg.ss_x,
-            cfg.ss_y,
-            cfg.monochrome,
+    // Combine `opts.pulse` and `opts.stop` into a single borrowed `Pulse` so
+    // cancellation reaches metric preparation, evaluation, and patch probes.
+    let combined_pulse = match (opts.pulse, opts.stop) {
+        (Some(p), Some(s)) => Some(how_far::WithStop::borrowed(p, s)),
+        _ => None,
+    };
+    let stop_only_pulse = match (opts.pulse, opts.stop) {
+        (None, Some(s)) => Some(how_far::StopOnly::borrowed(s)),
+        _ => None,
+    };
+    let eval_pulse: &dyn how_far::Pulse = if let Some(cp) = combined_pulse.as_ref() {
+        cp
+    } else if let Some(p) = opts.pulse {
+        p
+    } else if let Some(sp) = stop_only_pulse.as_ref() {
+        sp
+    } else {
+        &how_far::NoPulse
+    };
+    let score_opts = EvalOpts::new().with_pulse(eval_pulse);
+
+    let patch_configured_fmt = req.config.patch_recon_format.unwrap_or(if has_primary {
+        PsyReconFormat::Auto
+    } else {
+        req.config.recon_format
+    });
+    let patch_fmt = req.patch.map(|pm| {
+        resolve_recon_format(
+            patch_configured_fmt,
+            pm.preferred_input_format(),
             cfg.bit_depth,
             cfg.color,
+            cfg.monochrome,
+        )
+    });
+    let primary_fmt = req.primary.map(|m| {
+        resolve_recon_format(
             req.config.recon_format,
-        ))
+            m.preferred_input_format(),
+            cfg.bit_depth,
+            cfg.color,
+            cfg.monochrome,
+        )
+    });
+    if cfg.color.transfer_characteristics == 16
+        && (patch_fmt == Some(PsyReconFormat::SrgbU8Packed)
+            || primary_fmt == Some(PsyReconFormat::SrgbU8Packed))
+    {
+        return Err(whereat::at!(PsyRdoError::InvalidConfig(
+            "PQ (CICP transfer 16) cannot be converted to SrgbU8Packed without tone mapping",
+        )));
+    }
+    let patch_score_key = req.config.patch_score_key().or_else(|| {
+        if !has_primary {
+            req.config.score_key()
+        } else {
+            None
+        }
+    });
+
+    // Build source image buffer lazily and reuse across primary/patch when their
+    // resolved formats agree.
+    let mut src_cache: Option<(PsyReconFormat, RgbMetricBuf)> = None;
+    let fill_src_for = |cache: &mut Option<(PsyReconFormat, RgbMetricBuf)>, fmt: PsyReconFormat| {
+        if cache.as_ref().is_none_or(|(f, _)| *f != fmt) {
+            let mut buf = RgbMetricBuf::new(w, h, cfg.color, fmt);
+            buf.fill_from_yuv_planes(
+                planes.y,
+                planes.u,
+                planes.v,
+                src_stride_y,
+                src_stride_u,
+                src_stride_v,
+                w,
+                h,
+                cfg.ss_x,
+                cfg.ss_y,
+                cfg.monochrome,
+                cfg.bit_depth,
+                cfg.color,
+            );
+            *cache = Some((fmt, buf));
+        }
+    };
+
+    // Prepare Tier-3 patch reference FIRST (once!) and fail fast on
+    // `!supports_patch_session()` before preparing Tier-2 or running encodes.
+    let mut prepared_patch = if let Some(pm) = req.patch {
+        let pfmt = patch_fmt.expect("patch_fmt");
+        fill_src_for(&mut src_cache, pfmt);
+        let src_view = src_cache.as_ref().expect("src_cache").1.as_frame_view();
+        let prep =
+            zenpsy_api::prepare_reference(pm, &src_view, score_opts).map_err(metric_error)?;
+        if !prep.supports_patch_session() {
+            return Err(metric_error(whereat::at!(
+                MetricError::new(zenpsy_api::ErrorKind::UnsupportedRequest).with_message(
+                    "patch metric does not support PatchSession for its active configuration"
+                )
+            )));
+        }
+        Some(prep)
     } else {
         None
     };
 
     // Tier-3-only fast path (single encode with CDEF/LR patch refinement).
-    if !has_primary {
-        let patch_m = req.patch.expect("has_patch implies Some");
-        let (unit, cdef_chg, lr_chg) = encode_once_with_hooks(
+    if req.primary.is_none() {
+        drop(src_cache);
+        let prep_p = prepared_patch.as_mut().expect("prepared_patch");
+        let pfmt = patch_fmt.expect("patch_fmt");
+        let pass = run_tier3_pass(
+            prep_p,
             planes,
             cfg,
             opts,
+            eval_pulse,
             req.config,
+            pfmt,
+            patch_score_key,
             None,
             None,
             None,
-            Some(patch_m),
-            false,
+            true,
         )?;
-        let bytes = unit.len();
+        let bytes = pass.unit.len();
+        let final_loss = if let Some(fl) = pass.final_loss {
+            Some(fl)
+        } else if let Some(ref_frame) = pass.reference.as_ref() {
+            let mut fb = RgbMetricBuf::new(w, h, cfg.color, pfmt);
+            fb.fill_from_yuv_planes(
+                &ref_frame.y,
+                &ref_frame.u,
+                &ref_frame.v,
+                ref_frame.stride,
+                ref_frame.stride_uv,
+                ref_frame.stride_uv,
+                w,
+                h,
+                cfg.ss_x,
+                cfg.ss_y,
+                cfg.monochrome,
+                cfg.bit_depth,
+                cfg.color,
+            );
+            Some(eval_scalar(
+                prep_p,
+                &fb.as_frame_view(),
+                score_opts,
+                patch_score_key,
+            )?)
+        } else {
+            None
+        };
+        let baseline_loss = if pass.cdef_blocks_changed == 0 && pass.lr_units_changed == 0 {
+            final_loss
+        } else if let (Some(fl), Some(cb), Some(cf), Some(lb), Some(lf)) = (
+            final_loss,
+            pass.cdef_baseline_loss,
+            pass.cdef_final_loss,
+            pass.lr_baseline_loss,
+            pass.lr_final_loss,
+        ) {
+            Some(fl + (cb - cf) + (lb - lf))
+        } else if pass.lr_baseline_loss.is_some() {
+            pass.lr_baseline_loss
+        } else if let (Some(fl), Some(cb), Some(cf)) =
+            (final_loss, pass.cdef_baseline_loss, pass.cdef_final_loss)
+        {
+            Some(fl + (cb - cf))
+        } else {
+            final_loss
+        };
         return Ok(EncodedKeyFrameWithPsy {
-            unit,
+            unit: pass.unit,
             stats: PsyRdoStats {
+                baseline_loss,
+                final_loss,
                 baseline_bytes: bytes,
                 final_bytes: bytes,
                 base_qindex_used: base_q_nominal,
                 sb_qindex_min: base_q_nominal,
                 sb_qindex_max: base_q_nominal,
-                cdef_blocks_changed: cdef_chg,
-                lr_units_changed: lr_chg,
+                cdef_blocks_changed: pass.cdef_blocks_changed,
+                lr_units_changed: pass.lr_units_changed,
+                cdef_baseline_loss: pass.cdef_baseline_loss,
+                cdef_final_loss: pass.cdef_final_loss,
+                lr_baseline_loss: pass.lr_baseline_loss,
+                lr_final_loss: pass.lr_final_loss,
                 ..PsyRdoStats::default()
             },
         });
     }
 
-    let primary = req.primary.expect("has_primary");
-    let src_rgb = src_buf.as_ref().expect("src_buf");
-    let color_space = color_space_for(cfg.color, req.config.recon_format);
-    let src_view = src_rgb.as_frame_view(w as u32, h as u32, &color_space);
+    let primary = req.primary.expect("primary checked Some");
+    let p_fmt = primary_fmt.expect("primary_fmt");
+    fill_src_for(&mut src_cache, p_fmt);
+    let src_view = src_cache.as_ref().expect("src_cache").1.as_frame_view();
     let map_req = req
         .config
         .map_key
         .as_deref()
         .or_else(|| primary.primary_map_key());
     let base_opts = match map_req {
-        Some(k) => EvalOpts::new().with_map(k),
-        None => EvalOpts::new().with_native_map(),
+        Some(k) => score_opts.with_map(k),
+        None => score_opts.with_native_map(),
     };
-    let mut prepared = primary
-        .prepare(&src_view, base_opts)?
-        .expect("primary metric prepared");
+    let mut prepared =
+        zenpsy_api::prepare_reference(primary, &src_view, base_opts).map_err(metric_error)?;
+    drop(src_cache);
 
     let mi_cols = ((w + 7) & !7) / 4;
     let mi_rows = ((h + 7) & !7) / 4;
@@ -441,16 +677,21 @@ fn encode_key_frame_with_psy_inner<M: PrimaryMetricSlot, P: PatchMetricSlot>(
     let sb_cols = w.div_ceil(sb_px);
     let sb_rows = h.div_ceil(sb_px);
 
+    // Reusable full-frame RGB conversion buffer across all Tier-2 iterations.
+    let mut cand_rgb = RgbMetricBuf::new(w, h, cfg.color, p_fmt);
+
     // ---- Pass 0: stock baseline encode (with reference reconstruction) ----
-    let base_enc = encode_key_frame_with_psy_override(planes, cfg, opts, true, None)?;
+    let base_enc = encode_key_frame_with_psy_override(planes, cfg, opts, true, None)
+        .map_err(|e| whereat::at!(PsyRdoError::Encode(e)))?;
     let baseline_bytes = base_enc.unit.len();
     let (_, base_ref) = base_enc.reference.expect("keep_reference = true");
 
-    let mut cand_rgb = yuv_planes_to_rgb_buf(
+    cand_rgb.fill_from_yuv_planes(
         &base_ref.y,
         &base_ref.u,
         &base_ref.v,
         base_ref.stride,
+        base_ref.stride_uv,
         base_ref.stride_uv,
         w,
         h,
@@ -459,11 +700,10 @@ fn encode_key_frame_with_psy_inner<M: PrimaryMetricSlot, P: PatchMetricSlot>(
         cfg.monochrome,
         cfg.bit_depth,
         cfg.color,
-        req.config.recon_format,
     );
-    let (mut cur_loss, mut cur_b16_d, mut cur_sb_d) = primary.evaluate_and_pool(
+    let (mut cur_loss, mut cur_b16_d, mut cur_sb_d) = eval_primary_and_pool(
         &mut prepared,
-        &cand_rgb.as_frame_view(w as u32, h as u32, &color_space),
+        &cand_rgb.as_frame_view(),
         base_opts,
         req.config.score_key.as_deref(),
         map_req,
@@ -512,9 +752,8 @@ fn encode_key_frame_with_psy_inner<M: PrimaryMetricSlot, P: PatchMetricSlot>(
     let mut early_stopped = false;
 
     for iter in 0..req.config.iterations {
-        opts.check_stop()?;
-        // Compute updated per-16x16 rdmult factors via Lagrangian marginal
-        // sensitivity `sens = (d_norm / (m_norm + 0.05)) * lam_norm`.
+        opts.check_stop()
+            .map_err(|e| whereat::at!(PsyRdoError::Encode(e)))?;
         let use_lambda = req.config.lambda_strength > 0.0;
         let use_sb_q = req.config.sb_q_strength > 0.0 && base_q_nominal > 0;
         if !use_lambda && !use_sb_q {
@@ -562,21 +801,22 @@ fn encode_key_frame_with_psy_inner<M: PrimaryMetricSlot, P: PatchMetricSlot>(
             base_qindex: bq_arg,
             rdmult_factors_16x16: rd_arg,
             sb_qindex: sb_arg,
-            cdef_refiner: None,
-            lr_refiner: None,
+            filter_refiner: None,
             cdef_blocks_changed: 0,
             lr_units_changed: 0,
         };
-        let enc = encode_key_frame_with_psy_override(planes, cfg, opts, true, Some(&mut psy_ov))?;
+        let enc = encode_key_frame_with_psy_override(planes, cfg, opts, true, Some(&mut psy_ov))
+            .map_err(|e| whereat::at!(PsyRdoError::Encode(e)))?;
         iterations_run += 1;
         let iter_bytes = enc.unit.len();
         let (_, iter_ref) = enc.reference.expect("keep_reference = true");
 
-        cand_rgb = yuv_planes_to_rgb_buf(
+        cand_rgb.fill_from_yuv_planes(
             &iter_ref.y,
             &iter_ref.u,
             &iter_ref.v,
             iter_ref.stride,
+            iter_ref.stride_uv,
             iter_ref.stride_uv,
             w,
             h,
@@ -585,11 +825,10 @@ fn encode_key_frame_with_psy_inner<M: PrimaryMetricSlot, P: PatchMetricSlot>(
             cfg.monochrome,
             cfg.bit_depth,
             cfg.color,
-            req.config.recon_format,
         );
-        let (iter_loss, next_b16_d, next_sb_d) = primary.evaluate_and_pool(
+        let (iter_loss, next_b16_d, next_sb_d) = eval_primary_and_pool(
             &mut prepared,
-            &cand_rgb.as_frame_view(w as u32, h as u32, &color_space),
+            &cand_rgb.as_frame_view(),
             base_opts,
             req.config.score_key.as_deref(),
             map_req,
@@ -616,21 +855,15 @@ fn encode_key_frame_with_psy_inner<M: PrimaryMetricSlot, P: PatchMetricSlot>(
             sb_rows,
         );
 
-        // Update closed-loop iso-bitrate feedback from observed byte ratio.
         let byte_ratio = (iter_bytes as f64) / (baseline_bytes.max(1) as f64);
         let log_br = byte_ratio.max(0.25).ln();
         if use_lambda {
-            // Higher rdmult -> fewer bytes; positive log_br => raise rdmult bias.
             rate_lambda_bias = (rate_lambda_bias + 1.25 * log_br).clamp(-0.6, 0.8);
         }
         if use_sb_q || req.config.base_q_recenter {
-            // Higher qstep -> fewer bytes; positive log_br => raise qstep bias.
             rate_qstep_bias = (rate_qstep_bias + 0.45 * log_br).clamp(-0.35, 0.45);
         }
 
-        // Anti-Goodhart conservative RD acceptance guard:
-        // On upward byte drift (`byte_ratio > 1.0`), enforce `beta >= 1.0 * rate_weight`
-        // so byte inflation without steeper perceptual gain is rejected.
         let rd_obj = if req.config.rate_weight <= 0.0 {
             if baseline_loss > 1e-12 {
                 iter_loss / baseline_loss
@@ -675,28 +908,62 @@ fn encode_key_frame_with_psy_inner<M: PrimaryMetricSlot, P: PatchMetricSlot>(
     // ---- Optional Tier-3 final polish pass on top of best Tier-2 plan ----
     let mut cdef_blocks_changed = 0usize;
     let mut lr_units_changed = 0usize;
-    if has_patch {
-        let patch_m = req.patch.expect("has_patch");
+    let mut cdef_baseline_loss = None;
+    let mut cdef_final_loss = None;
+    let mut lr_baseline_loss = None;
+    let mut lr_final_loss = None;
+    if let Some(prep_p) = prepared_patch.as_ref() {
+        let pfmt = patch_fmt.expect("patch_fmt");
         let rd_arg =
             best_has_rdmult.then_some((best_rdmult.as_slice(), b16_cols as i32, b16_rows as i32));
         let sb_arg = best_has_sb_q.then_some((best_sb_q.as_slice(), req.config.delta_q_res));
         let bq_arg = (best_base_q != base_q_nominal).then_some(best_base_q);
-        let (t3_unit, cdef_chg, lr_chg) = encode_once_with_hooks(
+        let pass = run_tier3_pass(
+            prep_p,
             planes,
             cfg,
             opts,
+            eval_pulse,
             req.config,
+            pfmt,
+            patch_score_key,
             bq_arg,
             rd_arg,
             sb_arg,
-            Some(patch_m),
-            false,
+            true,
         )?;
-        cdef_blocks_changed = cdef_chg;
-        lr_units_changed = lr_chg;
-        if cdef_chg > 0 || lr_chg > 0 {
-            best_bytes = t3_unit.len();
-            best_unit = t3_unit;
+        cdef_blocks_changed = pass.cdef_blocks_changed;
+        lr_units_changed = pass.lr_units_changed;
+        cdef_baseline_loss = pass.cdef_baseline_loss;
+        cdef_final_loss = pass.cdef_final_loss;
+        lr_baseline_loss = pass.lr_baseline_loss;
+        lr_final_loss = pass.lr_final_loss;
+        if cdef_blocks_changed > 0 || lr_units_changed > 0 {
+            best_bytes = pass.unit.len();
+            best_unit = pass.unit;
+            if let Some(ref_frame) = pass.reference.as_ref() {
+                cand_rgb.fill_from_yuv_planes(
+                    &ref_frame.y,
+                    &ref_frame.u,
+                    &ref_frame.v,
+                    ref_frame.stride,
+                    ref_frame.stride_uv,
+                    ref_frame.stride_uv,
+                    w,
+                    h,
+                    cfg.ss_x,
+                    cfg.ss_y,
+                    cfg.monochrome,
+                    cfg.bit_depth,
+                    cfg.color,
+                );
+                best_loss = eval_scalar(
+                    &mut prepared,
+                    &cand_rgb.as_frame_view(),
+                    score_opts,
+                    req.config.score_key.as_deref(),
+                )?;
+            }
         }
     }
 
@@ -722,70 +989,10 @@ fn encode_key_frame_with_psy_inner<M: PrimaryMetricSlot, P: PatchMetricSlot>(
             sb_qindex_max: sb_max,
             cdef_blocks_changed,
             lr_units_changed,
+            cdef_baseline_loss,
+            cdef_final_loss,
+            lr_baseline_loss,
+            lr_final_loss,
         },
     })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn encode_once_with_hooks<P: PatchMetricSlot>(
-    planes: KeyFramePlanes<'_>,
-    cfg: &KeyFrameConfig,
-    opts: &EncodeConfig<'_>,
-    psy_cfg: &PsyRdoConfig,
-    base_qindex: Option<i32>,
-    rdmult_factors: Option<(&[f64], i32, i32)>,
-    sb_qindex: Option<(&[i32], i32)>,
-    patch_metric: Option<&P>,
-    keep_reference: bool,
-) -> Result<(Vec<u8>, usize, usize), KeyFrameError> {
-    let mut cdef_fn = |src: &[&[u16]; 3],
-                       deblocked: &[&[u16]; 3],
-                       skip: &[bool],
-                       stride: usize,
-                       mi_rows: i32,
-                       mi_cols: i32,
-                       cdef_res: &mut CdefSearchResult,
-                       rdmult: i32|
-     -> Result<usize, KeyFrameError> {
-        if let Some(pm) = patch_metric
-            && psy_cfg.patch_cdef_rdo
-        {
-            pm.run_cdef_refine(
-                cfg, opts, psy_cfg, src, deblocked, skip, stride, mi_rows, mi_cols, cdef_res,
-                rdmult,
-            )
-        } else {
-            Ok(0)
-        }
-    };
-    let mut lr_fn = |src: &[&[u16]; 3],
-                     deblocked: &[&[u16]; 3],
-                     cur: &[&[u16]; 3],
-                     stride: usize,
-                     outcome: &mut LrSearchOutcome,
-                     rdmult: i32|
-     -> Result<usize, KeyFrameError> {
-        if let Some(pm) = patch_metric
-            && psy_cfg.patch_lr_rdo
-        {
-            pm.run_lr_refine(
-                cfg, opts, psy_cfg, src, deblocked, cur, stride, outcome, rdmult,
-            )
-        } else {
-            Ok(0)
-        }
-    };
-    let use_cdef_hook = patch_metric.is_some() && psy_cfg.patch_cdef_rdo;
-    let use_lr_hook = patch_metric.is_some() && psy_cfg.patch_lr_rdo;
-    let mut ov = KeyFramePsyOverride {
-        base_qindex,
-        rdmult_factors_16x16: rdmult_factors,
-        sb_qindex,
-        cdef_refiner: use_cdef_hook.then_some(&mut cdef_fn),
-        lr_refiner: use_lr_hook.then_some(&mut lr_fn),
-        cdef_blocks_changed: 0,
-        lr_units_changed: 0,
-    };
-    let enc = encode_key_frame_with_psy_override(planes, cfg, opts, keep_reference, Some(&mut ov))?;
-    Ok((enc.unit, ov.cdef_blocks_changed, ov.lr_units_changed))
 }

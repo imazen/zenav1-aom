@@ -3342,37 +3342,39 @@ pub(crate) struct KeyFramePsyOverride<'a> {
     pub(crate) rdmult_factors_16x16: Option<(&'a [f64], i32, i32)>,
     /// Optional per-SB qindex override `(grid, delta_q_res)`.
     pub(crate) sb_qindex: Option<(&'a [i32], i32)>,
-    /// Optional Tier-3 CDEF refiner invoked right after `av1_cdef_search` and
-    /// before `p.cdef` header stamping / `cdef_frame_pulse`.
-    #[allow(clippy::type_complexity)]
-    pub(crate) cdef_refiner: Option<
-        &'a mut dyn FnMut(
-            &[&[u16]; 3],
-            &[&[u16]; 3],
-            &[bool],
-            usize,
-            i32,
-            i32,
-            &mut crate::pickcdef::CdefSearchResult,
-            i32,
-        ) -> Result<usize, KeyFrameError>,
-    >,
-    /// Optional Tier-3 loop-restoration refiner invoked right after
-    /// `pick_filter_restoration_pulse` and before `p.restoration` stamping /
-    /// bitstream packing.
-    #[allow(clippy::type_complexity)]
-    pub(crate) lr_refiner: Option<
-        &'a mut dyn FnMut(
-            &[&[u16]; 3],
-            &[&[u16]; 3],
-            &[&[u16]; 3],
-            usize,
-            &mut aom_dsp::restore::pick::LrSearchOutcome,
-            i32,
-        ) -> Result<usize, KeyFrameError>,
-    >,
+    /// Optional Tier-3 post-filter refiner (CDEF + loop restoration) invoked
+    /// after stock CDEF/LR search and before header stamping / filter application.
+    pub(crate) filter_refiner: Option<&'a mut dyn crate::psy_rdo::PostFilterRdoRefiner>,
     pub(crate) cdef_blocks_changed: usize,
     pub(crate) lr_units_changed: usize,
+}
+
+#[cfg(feature = "zenpsy")]
+pub(crate) fn psy_validate_preflight(
+    planes: KeyFramePlanes<'_>,
+    cfg: &KeyFrameConfig,
+    opts: &EncodeConfig<'_>,
+    extra_mem_bytes: u64,
+) -> Result<(), KeyFrameError> {
+    cfg.validate_configuration()?;
+    if cfg.superres_denom != 0 {
+        return Err(KeyFrameError::Unsupported(
+            "superres is not supported with perceptual RDO",
+        ));
+    }
+    if cfg.sb_size_128 {
+        return Err(KeyFrameError::Unsupported(
+            "128x128 superblocks are not supported with perceptual RDO",
+        ));
+    }
+    cfg.check_limits(&opts.limits)?;
+    opts.check_alloc_budget(
+        cfg.estimate()
+            .peak_memory_bytes
+            .saturating_add(extra_mem_bytes),
+    )?;
+    validate_planes(planes, cfg)?;
+    Ok(())
 }
 
 #[cfg(feature = "zenpsy")]
@@ -5042,10 +5044,10 @@ fn encode_key_frame_body(
                 .map_err(KeyFrameError::Cancelled)?;
                 #[cfg(feature = "zenpsy")]
                 if let Some(psy_ov) = psy.as_deref_mut()
-                    && let Some(refiner) = psy_ov.cdef_refiner.as_deref_mut()
+                    && let Some(refiner) = psy_ov.filter_refiner.as_deref_mut()
                 {
                     let skip: Vec<bool> = mi_grid.iter().map(|m| m.skip_txfm).collect();
-                    let changed = refiner(
+                    let changed = refiner.refine_cdef(
                         &[src_y.as_slice(), src_u.as_slice(), src_v.as_slice()],
                         &[
                             deblocked_y.as_slice(),
@@ -5057,6 +5059,7 @@ fn encode_key_frame_body(
                         mi_rows,
                         mi_cols,
                         &mut cdef_res,
+                        qindex,
                         rdmult,
                     )?;
                     psy_ov.cdef_blocks_changed = changed;
@@ -5228,9 +5231,9 @@ fn encode_key_frame_body(
                 .map_err(KeyFrameError::Cancelled)?;
                 #[cfg(feature = "zenpsy")]
                 if let Some(psy_ov) = psy
-                    && let Some(refiner) = psy_ov.lr_refiner.as_deref_mut()
+                    && let Some(refiner) = psy_ov.filter_refiner.as_deref_mut()
                 {
-                    let changed = refiner(
+                    let changed = refiner.refine_lr(
                         &[src_y.as_slice(), src_u.as_slice(), src_v.as_slice()],
                         &[
                             deblocked_y.as_slice(),
@@ -5244,6 +5247,7 @@ fn encode_key_frame_body(
                         ],
                         stride,
                         &mut outcome,
+                        qindex,
                         rdmult,
                     )?;
                     psy_ov.lr_units_changed = changed;

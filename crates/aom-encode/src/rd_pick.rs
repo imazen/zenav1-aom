@@ -906,14 +906,12 @@ pub fn rd_pick_intra_mode_sb(
         .as_ref()
         .map_or_else(Default::default, |w| w.motion_mode.clone());
     let motion = inter_win.as_ref().and_then(|w| w.motion);
-    let skippable = inter_win.as_ref().map_or_else(
-        || {
-            y.skippable
-                && match &uv_outcome {
-                    RdPickUvOutcome::Searched(w, _) => w.skippable,
-                    _ => true,
-                }
-        },
+    let skippable = inter_win.as_ref().map_or(
+        y.skippable
+            && match &uv_outcome {
+                RdPickUvOutcome::Searched(w, _) => w.skippable,
+                _ => true,
+            },
         |w| w.skippable,
     );
     let (inter_tx_size, tx_type_map) = match inter_win {

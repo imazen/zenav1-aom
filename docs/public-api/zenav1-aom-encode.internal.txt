@@ -10,25 +10,24 @@
 ## summary
 #
 #   pub modules                                83
-#   pub types (struct/enum/trait/alias)       327
+#   pub types (struct/enum/trait/alias)       321
 #   pub consts/statics                        641
-#   free functions                            673
-#   inherent methods                         1085
+#   free functions                            672
+#   inherent methods                         1066
 #   struct fields                            2111
 #   enum variants                             182
 #   re-exports                                  2
-#   trait roster entries (type × trait)      1250
-#   conditional trait impls (verbatim)          1
+#   trait roster entries (type × trait)      1248
 #   auto-trait-complete types                 292
 #   auto-trait exceptions                      14
 #
 # per-module pub lines:
-#   (root)                           31
-#   aom_encode                     5065
+#   (root)                           22
+#   aom_encode                     5048
 #   u16                               4
 #   u8                                4
 
-## items (5068 lines)
+## items (5042 lines)
 
 #[non_exhaustive] pub enum aom_encode::low_complexity_decode::SplitPartitionPenalty
 #[non_exhaustive] pub enum aom_encode::partition_pick::PartitionModeCache
@@ -2885,13 +2884,6 @@ pub enum aom_encode::speed_features::MvSearchMethod
 pub enum aom_encode::superres_select::SuperresAutoSearchType
 pub enum aom_encode::tpl_model::GopLengthVerdict
 pub enum aom_encode::tx_search::TxPruneType
-pub fn M::evaluate_and_pool(&self, &mut Self::Prepared, &zenpsy_api::frame::FrameView<'_>, zenpsy_api::metric::EvalOpts<'_>, core::option::Option<&str>, core::option::Option<&str>, usize, usize, usize, usize, usize, usize, usize) -> core::result::Result<(f64, alloc::vec::Vec<f64>, alloc::vec::Vec<f64>), whereat::at::At<zenpsy_api::error::MetricError>>
-pub fn M::is_present(&self) -> bool
-pub fn M::prepare(&self, &zenpsy_api::frame::FrameView<'_>, zenpsy_api::metric::EvalOpts<'_>) -> core::result::Result<core::option::Option<Self::Prepared>, whereat::at::At<zenpsy_api::error::MetricError>>
-pub fn M::primary_map_key(&self) -> core::option::Option<&str>
-pub fn P::is_present(&self) -> bool
-pub fn P::run_cdef_refine(&self, &aom_encode::key_frame::KeyFrameConfig, &aom_encode::key_frame::EncodeConfig<'_>, &aom_encode::psy_rdo::PsyRdoConfig, &[&[u16]; 3], &[&[u16]; 3], &[bool], usize, i32, i32, &mut aom_encode::pickcdef::CdefSearchResult, i32) -> core::result::Result<usize, aom_encode::key_frame::KeyFrameError>
-pub fn P::run_lr_refine(&self, &aom_encode::key_frame::KeyFrameConfig, &aom_encode::key_frame::EncodeConfig<'_>, &aom_encode::psy_rdo::PsyRdoConfig, &[&[u16]; 3], &[&[u16]; 3], &[&[u16]; 3], usize, &mut aom_dsp::restore::pick::LrSearchOutcome, i32) -> core::result::Result<usize, aom_encode::key_frame::KeyFrameError>
 pub fn aom_encode::BlockContext<'a>::clone(&self) -> aom_encode::BlockContext<'a>
 pub fn aom_encode::BlockContext<'a>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn aom_encode::BlockContexts::assert_fields_are_eq(&self)
@@ -3900,21 +3892,8 @@ pub fn aom_encode::pickcdef::get_cdef_filter_strengths(i32, i32) -> (i32, i32)
 pub fn aom_encode::pixel_distortion(&[i32], usize, usize, &[u16], &[u16], i32) -> i64
 pub fn aom_encode::prune_tx_2d::prune_tx_2d(&[i16], usize, usize, usize, usize, u16) -> core::option::Option<aom_encode::prune_tx_2d::PruneTx2dResult>
 pub fn aom_encode::prune_tx_2d::prune_tx_2d_dispatched(&[i16], usize, usize, usize, usize, u16) -> core::option::Option<aom_encode::prune_tx_2d::PruneTx2dResult>
-pub fn aom_encode::psy_rdo::NoMetric::evaluate_and_pool(&self, &mut (), &zenpsy_api::frame::FrameView<'_>, zenpsy_api::metric::EvalOpts<'_>, core::option::Option<&str>, core::option::Option<&str>, usize, usize, usize, usize, usize, usize, usize) -> core::result::Result<(f64, alloc::vec::Vec<f64>, alloc::vec::Vec<f64>), whereat::at::At<zenpsy_api::error::MetricError>>
-pub fn aom_encode::psy_rdo::NoMetric::is_present(&self) -> bool
-pub fn aom_encode::psy_rdo::NoMetric::prepare(&self, &zenpsy_api::frame::FrameView<'_>, zenpsy_api::metric::EvalOpts<'_>) -> core::result::Result<core::option::Option<()>, whereat::at::At<zenpsy_api::error::MetricError>>
-pub fn aom_encode::psy_rdo::NoMetric::primary_map_key(&self) -> core::option::Option<&str>
-pub fn aom_encode::psy_rdo::NoMetric::run_cdef_refine(&self, &aom_encode::key_frame::KeyFrameConfig, &aom_encode::key_frame::EncodeConfig<'_>, &aom_encode::psy_rdo::PsyRdoConfig, &[&[u16]; 3], &[&[u16]; 3], &[bool], usize, i32, i32, &mut aom_encode::pickcdef::CdefSearchResult, i32) -> core::result::Result<usize, aom_encode::key_frame::KeyFrameError>
-pub fn aom_encode::psy_rdo::NoMetric::run_lr_refine(&self, &aom_encode::key_frame::KeyFrameConfig, &aom_encode::key_frame::EncodeConfig<'_>, &aom_encode::psy_rdo::PsyRdoConfig, &[&[u16]; 3], &[&[u16]; 3], &[&[u16]; 3], usize, &mut aom_dsp::restore::pick::LrSearchOutcome, i32) -> core::result::Result<usize, aom_encode::key_frame::KeyFrameError>
-pub fn aom_encode::psy_rdo::PatchMetricSlot::is_present(&self) -> bool
-pub fn aom_encode::psy_rdo::PatchMetricSlot::run_cdef_refine(&self, &aom_encode::key_frame::KeyFrameConfig, &aom_encode::key_frame::EncodeConfig<'_>, &aom_encode::psy_rdo::PsyRdoConfig, &[&[u16]; 3], &[&[u16]; 3], &[bool], usize, i32, i32, &mut aom_encode::pickcdef::CdefSearchResult, i32) -> core::result::Result<usize, aom_encode::key_frame::KeyFrameError>
-pub fn aom_encode::psy_rdo::PatchMetricSlot::run_lr_refine(&self, &aom_encode::key_frame::KeyFrameConfig, &aom_encode::key_frame::EncodeConfig<'_>, &aom_encode::psy_rdo::PsyRdoConfig, &[&[u16]; 3], &[&[u16]; 3], &[&[u16]; 3], usize, &mut aom_dsp::restore::pick::LrSearchOutcome, i32) -> core::result::Result<usize, aom_encode::key_frame::KeyFrameError>
-pub fn aom_encode::psy_rdo::PrimaryMetricSlot::evaluate_and_pool(&self, &mut Self::Prepared, &zenpsy_api::frame::FrameView<'_>, zenpsy_api::metric::EvalOpts<'_>, core::option::Option<&str>, core::option::Option<&str>, usize, usize, usize, usize, usize, usize, usize) -> core::result::Result<(f64, alloc::vec::Vec<f64>, alloc::vec::Vec<f64>), whereat::at::At<zenpsy_api::error::MetricError>>
-pub fn aom_encode::psy_rdo::PrimaryMetricSlot::is_present(&self) -> bool
-pub fn aom_encode::psy_rdo::PrimaryMetricSlot::prepare(&self, &zenpsy_api::frame::FrameView<'_>, zenpsy_api::metric::EvalOpts<'_>) -> core::result::Result<core::option::Option<Self::Prepared>, whereat::at::At<zenpsy_api::error::MetricError>>
-pub fn aom_encode::psy_rdo::PrimaryMetricSlot::primary_map_key(&self) -> core::option::Option<&str>
+pub fn aom_encode::psy_rdo::NoEval::scores(&self) -> impl core::iter::traits::iterator::Iterator<Item = zenpsy_api::eval::Score<'_>>
 pub fn aom_encode::psy_rdo::PsyReconFormat::assert_fields_are_eq(&self)
-pub fn aom_encode::psy_rdo::encode_key_frame_with_psy<M: aom_encode::psy_rdo::PrimaryMetricSlot, P: aom_encode::psy_rdo::PatchMetricSlot>(aom_encode::key_frame::KeyFramePlanes<'_>, &aom_encode::key_frame::KeyFrameConfig, &aom_encode::key_frame::EncodeConfig<'_>, aom_encode::psy_rdo::PsyRdoRequest<'_, M, P>) -> core::result::Result<aom_encode::psy_rdo::EncodedKeyFrameWithPsy, whereat::at::At<aom_encode::psy_rdo::PsyRdoError>>
 pub fn aom_encode::rate_model::bpmb_enumerator(bool, bool) -> i32
 pub fn aom_encode::rate_model::compute_qdelta(f64, f64, u8, i32, i32) -> i32
 pub fn aom_encode::rate_model::convert_qindex_to_q(i32, u8) -> f64
@@ -4984,6 +4963,7 @@ pub struct aom_encode::pickcdef::CdefSearchFrame<'a>
 pub struct aom_encode::pickcdef::CdefSearchResult
 pub struct aom_encode::prune_tx_2d::PruneTx2dResult
 pub struct aom_encode::prune_tx_2d_nn_weights::PruneTx2dNn
+pub struct aom_encode::psy_rdo::NoEval(_)
 pub struct aom_encode::ratectrl::FrameQParams
 pub struct aom_encode::ratectrl::MinqLuts
 pub struct aom_encode::ratectrl::PickedQ
@@ -5079,20 +5059,13 @@ pub struct aom_encode::var_tx::VarTxEnv<'a>
 pub struct aom_encode::var_tx::VarTxLeaf
 pub struct aom_encode::var_tx::VarTxResult
 pub trait aom_encode::lf_search::LfTrialPixel: core::marker::Copy + core::marker::Send + core::marker::Sync + core::marker::Sized
-pub trait aom_encode::psy_rdo::PatchMetricSlot
-pub trait aom_encode::psy_rdo::PrimaryMetricSlot
 pub trait aom_encode::temporal_filter::TfPixel: core::marker::Copy
 pub trait aom_encode::temporal_filter::TfPixelMut: core::marker::Copy
-pub type M::Prepared = zenpsy_api::metric::PreparedReference<<M as zenpsy_api::metric::PrepareReference>::Prepared>
-pub type P::Session<'s> where Self: 's = ()
 pub type aom_encode::encode_intra::TxbsVec::Target = alloc::vec::Vec<aom_encode::encode_intra::TxbEncode>
 pub type aom_encode::inter_frame::PredictionReferences<'a> = [core::option::Option<&'a aom_encode::inter_frame::RefFrame>; 7]
 pub type aom_encode::partition::LeafEval<'a> = (dyn core::ops::function::FnMut(i32, i32, usize, &aom_encode::partition::PartRdStats) -> aom_encode::partition::PartRdStats + 'a)
 pub type aom_encode::partition::NodeParamsFn<'a> = (dyn core::ops::function::FnMut(i32, i32, usize) -> (alloc::vec::Vec<i32>, bool, bool) + 'a)
-pub type aom_encode::psy_rdo::NoMetric::Prepared = ()
-pub type aom_encode::psy_rdo::NoMetric::Session<'s> = ()
-pub type aom_encode::psy_rdo::PatchMetricSlot::Session<'s> where Self: 's
-pub type aom_encode::psy_rdo::PrimaryMetricSlot::Prepared
+pub type aom_encode::psy_rdo::NoMetric::Output = aom_encode::psy_rdo::NoEval
 pub type aom_encode::rdopt_single_state::CollectMv = aom_encode::rdopt_mv::Mv
 pub type aom_encode::tx_search::TxbWinners = smallvec::SmallVec<[aom_encode::tx_search::TxbWinner; 4]>
 pub type aom_encode::var_part::Leaf8x8 = (u32, i32)
@@ -5101,7 +5074,6 @@ pub use aom_encode::reconstruct_txb
 
 ## trait impls (271 types)
 
-M: aom_encode::psy_rdo::PrimaryMetricSlot
 aom_encode::BlockContext<'a>: Clone, Copy, Debug, TrivialClone
 aom_encode::BlockContexts: Clone, Debug, Eq, PartialEq
 aom_encode::OptimizeInputs<'a>: Clone, Copy, TrivialClone
@@ -5261,7 +5233,8 @@ aom_encode::pass2_model::RegionType: Clone, Copy, Debug, Eq, PartialEq, TrivialC
 aom_encode::pickcdef::CdefAdaptive: Clone, Copy, Debug, Eq, PartialEq, TrivialClone
 aom_encode::pickcdef::CdefSearchFrame<'a>: Clone, Copy, TrivialClone
 aom_encode::pickcdef::CdefSearchResult: Clone, Debug
-aom_encode::psy_rdo::NoMetric: TrivialClone, aom_encode::psy_rdo::PatchMetricSlot, aom_encode::psy_rdo::PrimaryMetricSlot
+aom_encode::psy_rdo::NoEval: zenpsy_api::eval::Evaluation
+aom_encode::psy_rdo::NoMetric: TrivialClone
 aom_encode::psy_rdo::PsyReconFormat: TrivialClone
 aom_encode::ratectrl::FrameQParams: Clone, Copy, Debug, PartialEq, TrivialClone
 aom_encode::ratectrl::MinqLuts: Clone, Debug, PartialEq
@@ -5372,7 +5345,6 @@ aom_encode::var_tx::VarTxLeaf: Clone, Debug
 aom_encode::video::GoodVideoConfig: TrivialClone
 u16: aom_encode::lf_search::LfTrialPixel, aom_encode::temporal_filter::TfPixel, aom_encode::temporal_filter::TfPixelMut
 u8: aom_encode::lf_search::LfTrialPixel, aom_encode::temporal_filter::TfPixel, aom_encode::temporal_filter::TfPixelMut
-impl<P: zenpsy_api::metric::PrepareReference> aom_encode::psy_rdo::PatchMetricSlot for P where <P as zenpsy_api::metric::PrepareReference>::Prepared: zenpsy_api::patch::PreparePatchSession
 
 ## auto traits
 

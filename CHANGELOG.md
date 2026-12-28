@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+- **Dependency-injected perceptual RDO (`zenpsy` feature on `zenav1-aom-encode`):**
+  - Added `aom_encode::psy_rdo` (`PsyRdoConfig`, `PsyRdoRequest`, `PsyRdoStats`, `PsyReconFormat`, `PsyRdoError`, `EncodedKeyFrameWithPsy`, `encode_key_frame_with_psy`) against `zenpsy-api 0.1.3`.
+  - Supports Tier-2 closed-loop spatial per-16x16 `rdmult` and per-superblock `delta_q` steering, and Tier-3 post-filter CDEF and loop-restoration refinement via `PreparePatchSession`, `try_patch`, and `StagedPatchSession` with bit-exact normative AV1 CDEF (luma + chroma) and Wiener/SGR loop-restoration unit predictors.
+  - Defaults to `PsyReconFormat::Auto` driven by `Metric::preferred_input_format()` on 8-bit SDR BT.709 color inputs, tags PQ linear light with `DiffuseWhite::BT2408` and BT.2408 luminance scaling, preserves exact CICP primaries via `Primaries::from_cicp`, forwards `EncodeConfig` stop/pulse cancellation into metric evaluations, and reports per-stage CDEF/LR telemetry.
+
 ## [0.2.0] - 2026-12-14
 
 Public API surface cleanup across all four publishable crates so default

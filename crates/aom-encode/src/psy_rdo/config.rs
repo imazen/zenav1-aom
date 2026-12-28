@@ -11,7 +11,7 @@ pub enum PsyRdoError {
     /// Underlying key-frame encoding error (validation, limits, cancellation).
     Encode(KeyFrameError),
     /// Perceptual metric preparation or evaluation error.
-    Metric(whereat::At<MetricError>),
+    Metric(MetricError),
     /// Invalid perceptual RDO configuration.
     InvalidConfig(&'static str),
 }
@@ -34,20 +34,20 @@ impl From<KeyFrameError> for PsyRdoError {
     }
 }
 
-impl From<whereat::At<MetricError>> for PsyRdoError {
-    fn from(e: whereat::At<MetricError>) -> Self {
-        Self::Metric(e)
-    }
-}
-
 /// Pixel format delivered to the perceptual metric for reference and
 /// reconstructed frames.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PsyReconFormat {
+    /// Automatically select the lowest-overhead format from each metric's
+    /// [`zenpsy_api::Metric::preferred_input_format`] on 8-bit SDR BT.709 color
+    /// inputs, falling back to [`Self::LinearRgbF32Planar`] for unspecified
+    /// metrics, 10-/12-bit inputs, HDR transfers (PQ), wide-gamut or unknown
+    /// primaries, and monochrome inputs.
+    #[default]
+    Auto,
     /// Planar `f32` linear RGB (zero-copy `PlanarView`, preferred for
     /// linear-light metrics).
-    #[default]
     LinearRgbF32Planar,
     /// Interleaved packed `f32` linear RGB (`PixelView` `RgbF32`).
     LinearRgbF32Packed,
@@ -70,7 +70,9 @@ pub struct PsyRdoConfig {
     pub(super) patch_cdef_rdo: bool,
     pub(super) patch_lr_rdo: bool,
     pub(super) recon_format: PsyReconFormat,
+    pub(super) patch_recon_format: Option<PsyReconFormat>,
     pub(super) score_key: Option<String>,
+    pub(super) patch_score_key: Option<String>,
     pub(super) map_key: Option<String>,
 }
 
@@ -87,8 +89,10 @@ impl Default for PsyRdoConfig {
             base_q_recenter: true,
             patch_cdef_rdo: true,
             patch_lr_rdo: true,
-            recon_format: PsyReconFormat::LinearRgbF32Planar,
+            recon_format: PsyReconFormat::Auto,
+            patch_recon_format: None,
             score_key: None,
+            patch_score_key: None,
             map_key: None,
         }
     }
@@ -172,17 +176,45 @@ impl PsyRdoConfig {
         self
     }
 
-    /// Choose the pixel representation supplied to the perceptual metric.
+    /// Choose the pixel representation supplied to the perceptual metric(s).
+    ///
+    /// Defaults to [`PsyReconFormat::Auto`], which resolves independently per
+    /// attached metric slot via [`zenpsy_api::Metric::preferred_input_format`].
+    /// Use [`Self::with_patch_recon_format`] to override the Tier-3 patch
+    /// metric slot separately.
     #[must_use]
     pub fn with_recon_format(mut self, format: PsyReconFormat) -> Self {
         self.recon_format = format;
         self
     }
 
-    /// Override the scalar score key read from metric evaluations.
+    /// Override the pixel representation supplied to the Tier-3 patch metric
+    /// independently of [`Self::with_recon_format`].
+    #[must_use]
+    pub fn with_patch_recon_format(mut self, format: PsyReconFormat) -> Self {
+        self.patch_recon_format = Some(format);
+        self
+    }
+
+    /// Override the scalar score key read from the primary (Tier-2) metric
+    /// instead of [`zenpsy_api::EvaluationRef::rdo_score`].
+    ///
+    /// Also applies to Tier-3 when no separate primary metric or
+    /// [`Self::with_patch_score_key`] is set.
     #[must_use]
     pub fn with_score_key(mut self, key: impl Into<String>) -> Self {
         self.score_key = Some(key.into());
+        self
+    }
+
+    /// Override the scalar score key read from the Tier-3 patch metric
+    /// independently of [`Self::with_score_key`].
+    ///
+    /// When unset on a heterogeneous Tier-2 + Tier-3 request, Tier-3 selects
+    /// its scalar via [`zenpsy_api::EvaluationRef::rdo_score`].
+    #[must_use]
+    pub fn with_patch_score_key(mut self, key: impl Into<String>) -> Self {
+        self.patch_score_key = Some(key.into());
         self
     }
 
@@ -253,16 +285,28 @@ impl PsyRdoConfig {
         self.patch_lr_rdo
     }
 
-    /// Pixel format supplied to the perceptual metric.
+    /// Pixel format supplied to the perceptual metric(s).
     #[must_use]
     pub const fn recon_format(&self) -> PsyReconFormat {
         self.recon_format
     }
 
-    /// Explicit scalar score key, if set.
+    /// Explicit pixel format override for the Tier-3 patch metric, if set.
+    #[must_use]
+    pub const fn patch_recon_format(&self) -> Option<PsyReconFormat> {
+        self.patch_recon_format
+    }
+
+    /// Explicit scalar score key for the primary metric, if set.
     #[must_use]
     pub fn score_key(&self) -> Option<&str> {
         self.score_key.as_deref()
+    }
+
+    /// Explicit scalar score key for the Tier-3 patch metric, if set.
+    #[must_use]
+    pub fn patch_score_key(&self) -> Option<&str> {
+        self.patch_score_key.as_deref()
     }
 
     /// Explicit spatial map key, if set.
@@ -272,6 +316,9 @@ impl PsyRdoConfig {
     }
 
     pub(super) fn validate(&self) -> Result<(), PsyRdoError> {
+        if self.iterations > 8 {
+            return Err(PsyRdoError::InvalidConfig("iterations must be in 0..=8"));
+        }
         if !self.lambda_strength.is_finite() || self.lambda_strength < 0.0 {
             return Err(PsyRdoError::InvalidConfig(
                 "lambda_strength must be finite >= 0",
@@ -280,6 +327,11 @@ impl PsyRdoConfig {
         if !self.sb_q_strength.is_finite() || self.sb_q_strength < 0.0 {
             return Err(PsyRdoError::InvalidConfig(
                 "sb_q_strength must be finite >= 0",
+            ));
+        }
+        if !(0..=127).contains(&self.max_sb_delta_q) {
+            return Err(PsyRdoError::InvalidConfig(
+                "max_sb_delta_q must be in 0..=127",
             ));
         }
         if !self.max_rdmult_factor.is_finite() || self.max_rdmult_factor < 1.0 {
@@ -309,11 +361,18 @@ pub struct PsyRdoStats {
     pub iterations_run: usize,
     /// Whether Tier-2 stopped early due to convergence or RD rejection.
     pub early_stopped: bool,
-    /// Lower-is-better perceptual loss of the stock baseline pass (if primary metric ran).
+    /// Lower-is-better perceptual loss of the stock baseline pass (if a metric ran).
+    ///
+    /// For Tier-2 requests this is the primary metric's iteration-0 loss. For
+    /// standalone Tier-3 requests where CDEF refinement ran on a frame that
+    /// also runs loop restoration, this is an estimate (`final_loss` plus the
+    /// refined stage delta(s)); inspect `cdef_baseline_loss`/`cdef_final_loss`
+    /// and `lr_baseline_loss`/`lr_final_loss` for exact per-stage measurements.
     pub baseline_loss: Option<f64>,
-    /// Lower-is-better perceptual loss of the shipped pass (if primary metric ran).
+    /// Lower-is-better perceptual loss of the shipped decoded pass (if a metric ran).
     pub final_loss: Option<f64>,
-    /// Encoded bitstream size of the stock baseline pass in bytes.
+    /// Encoded bitstream size of the stock baseline pass in bytes (for
+    /// standalone Tier-3 single-pass encodes, equals `final_bytes`).
     pub baseline_bytes: usize,
     /// Encoded bitstream size of the shipped pass in bytes.
     pub final_bytes: usize,
@@ -327,6 +386,14 @@ pub struct PsyRdoStats {
     pub cdef_blocks_changed: usize,
     /// Number of luma loop-restoration units changed by Tier-3 patch RDO.
     pub lr_units_changed: usize,
+    /// Exact patch-metric loss immediately before Tier-3 CDEF refinement, if it ran.
+    pub cdef_baseline_loss: Option<f64>,
+    /// Exact patch-metric loss immediately after Tier-3 CDEF refinement, if it ran.
+    pub cdef_final_loss: Option<f64>,
+    /// Exact patch-metric loss immediately before Tier-3 LR refinement, if it ran.
+    pub lr_baseline_loss: Option<f64>,
+    /// Exact patch-metric loss immediately after Tier-3 LR refinement, if it ran.
+    pub lr_final_loss: Option<f64>,
 }
 
 /// Encoded AV1 key-frame temporal unit paired with [`PsyRdoStats`].
@@ -358,8 +425,8 @@ impl EncodedKeyFrameWithPsy {
 }
 
 /// Marker type for an omitted Tier-2 or Tier-3 metric slot in [`PsyRdoRequest`].
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NoMetric;
+#[derive(Clone, Copy, Debug)]
+pub struct NoMetric(());
 
 /// Composable perceptual RDO request binding a [`PsyRdoConfig`] with optional
 /// Tier-2 primary (`PrepareReference`) and/or Tier-3 patch (`PreparePatchSession`)
