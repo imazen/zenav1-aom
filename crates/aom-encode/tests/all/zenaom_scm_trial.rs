@@ -5,13 +5,15 @@
 //!
 //! What is asserted here, and what is deliberately not: `LibaomExact`
 //! stays byte-identical to C's ONE-PASS stream on every cell; `Zenaom`
-//! flips `allow_screen_content_tools` on the detector-negative-but-
-//! profitable cells and produces a conformant stream. The trial DECISION
-//! agrees with C's own (`AOM_SCT_TRIAL_DBG` / `AOM_SCT_C_DBG` prints show
-//! the same win/lose on every cell of the sweep). Byte-identity to C's
-//! TWO-PASS stream is NOT the gate: the last pass encodes at a
-//! stats-derived qindex, so only the decision (and, on 256x256 cq32 s0,
-//! coincidentally the bytes) can match.
+//! flips `allow_screen_content_tools` when the trial satisfies BOTH C's
+//! v3.15 PSNR margin AND Zenaom's empirical rate-compensated guard
+//! (`psnr_diff - 6.0 * log2(b1 / b0) >= 0.05 dB` using the trial passes'
+//! coded tile bytes), rejecting rate-inflating false flips on flat
+//! anti-aliased illustrations where C's rate-blind two-pass trial flips,
+//! while keeping UI/text and small-patch wins and producing a conformant
+//! stream. Byte-identity to C's TWO-PASS stream is NOT the gate: the last
+//! pass encodes at a stats-derived qindex, so only the decision (and, on
+//! 256x256 cq32 s0, coincidentally the bytes) can match.
 
 use aom_encode::key_frame::{KeyFrameConfig, KeyFrameMode, KeyFramePlanes, encode_key_frame};
 use aom_sys_ref as c;
@@ -307,7 +309,7 @@ fn patched_sample_amp(
 /// (`psnr_diff > 0.1 && palette_ratio >= 0.05 && psnr_diff / palette_ratio > 2`)
 /// decides the trial. Prints the port's trial numbers (`AOM_SCT_TRIAL_DBG=1`)
 /// next to both sides' header bit. `#[ignore]`d: a measurement tool, not a gate —
-/// the gate is `zenaom_trial_decision_matches_c_on_the_ratio_arm_cells`.
+/// the gate is `zenaom_trial_ratio_arm_and_rate_guard_cells`.
 #[test]
 #[ignore]
 fn probe_ratio_is_large_2_cells() {
@@ -338,7 +340,7 @@ fn probe_ratio_is_large_2_cells() {
     }
 }
 
-/// The new v3.15 win arm, end to end, against C's own trial.
+/// The v3.15 `ratio_is_large_2` arm paired with Zenaom's rate-aware trial guard.
 ///
 /// `ratio_is_large_2` (`encoder_utils.c`, libaom `577e360c9a`) is
 /// `psnr_diff > 0.1 && palette_ratio >= 0.05 && psnr_diff / palette_ratio > 2`.
@@ -347,51 +349,67 @@ fn probe_ratio_is_large_2_cells() {
 /// 0.9 dB arm and `psnr_diff / palette_ratio` is between 2 and 4 (so neither the
 /// 0.9 dB arm nor the `> 4` arm fires):
 ///
-/// | cell | psnr_diff | palette_ratio | diff / ratio |
-/// |---|---|---|---|
-/// | 256x128 patch64x64 amp25 | 0.2509 | 0.125 | 2.01 |
-/// | 256x128 patch64x64 amp35 | 0.2742 | 0.125 | 2.19 |
-/// | 256x128 patch64x64 amp50 | 0.4085 | 0.125 | 3.27 |
-/// | 256x128 patch80x64 amp35 | 0.2836 | 0.125 | 2.27 |
-/// | 256x128 patch80x64 amp50 | 0.3862 | 0.125 | 3.09 |
-/// | 256x256 patch64x64 amp25 | 0.1276 | 0.0625 | 2.04 |
-/// | 256x256 patch64x64 amp35 | 0.1629 | 0.0625 | 2.61 |
-/// | 256x256 patch64x64 amp50 | 0.2230 | 0.0625 | 3.57 |
-/// | 256x256 patch80x64 amp50 | 0.1935 | 0.0625 | 3.10 |
-/// | 256x256 patch96x64 amp25 | 0.1305 | 0.0625 | 2.09 |
-/// | 256x256 patch96x64 amp35 | 0.1444 | 0.0625 | 2.31 |
+/// | cell | psnr_diff | palette_ratio | diff / ratio | trial b0 -> b1 | iso (dB) | C 2-pass | Zenaom |
+/// |---|---|---|---|---|---|---|---|
+/// | 256x128 patch64x64 amp25 | 0.2509 | 0.125 | 2.01 | 73 -> 91 | -1.66 | yes | no |
+/// | 256x128 patch64x64 amp35 | 0.2742 | 0.125 | 2.19 | 94 -> 95 | +0.18 | yes | yes |
+/// | 256x128 patch64x64 amp50 | 0.4085 | 0.125 | 3.27 | 118 -> 98 | +2.02 | yes | yes |
+/// | 256x128 patch80x64 amp35 | 0.2836 | 0.125 | 2.27 | 103 -> 100 | +0.54 | yes | yes |
+/// | 256x128 patch80x64 amp50 | 0.3862 | 0.125 | 3.09 | 139 -> 119 | +1.73 | yes | yes |
+/// | 256x256 patch64x64 amp25 | 0.1276 | 0.0625 | 2.04 | 104 -> 114 | -0.67 | yes | no |
+/// | 256x256 patch64x64 amp35 | 0.1629 | 0.0625 | 2.61 | 127 -> 125 | +0.30 | yes | yes |
+/// | 256x256 patch64x64 amp50 | 0.2230 | 0.0625 | 3.57 | 151 -> 121 | +2.14 | yes | yes |
+/// | 256x256 patch80x64 amp50 | 0.1935 | 0.0625 | 3.10 | 176 -> 149 | +1.64 | yes | yes |
+/// | 256x256 patch96x64 amp25 | 0.1305 | 0.0625 | 2.09 | 125 -> 137 | -0.66 | yes | no |
+/// | 256x256 patch96x64 amp35 | 0.1444 | 0.0625 | 2.31 | 148 -> 142 | +0.50 | yes | yes |
 ///
-/// Under the v3.14.1 rule every one of them is a "no" (that is what the port
-/// computed before this change), and the one-pass `LibaomExact` stream never runs
-/// the trial at all — so a pass here means the port's NEW arm and the v3.15.1
-/// oracle's NEW arm agree on the bit a decoder reads: `allow_screen_content_tools`.
+/// Under the v3.14.1 rule every one of them is a "no", and the one-pass
+/// `LibaomExact` stream never runs the trial at all. Under v3.15.1 + Zenaom's
+/// rate-aware guard, all 8 `amp35`/`amp50` cells agree with C two-pass (`yes`),
+/// while the 3 low-contrast `amp25` cells whose pass-1 trial at `q=244`
+/// inflates trial bytes (`iso = -0.66..-1.66 dB`) are rejected by Zenaom while
+/// C's rate-blind two-pass oracle still flips.
 ///
 /// **Honest limit, measured:** on cells within ~7% of the `diff / ratio = 2` line
 /// the two sides can disagree, because C's two-pass trial PSNRs are not the port's
 /// to the last digit (256x128 patch80x64 amp25: port 24.7455 / 24.9816, C 24.7149 /
 /// 24.9699 — 0.003-0.03 dB apart; the port says no at 1.89, C says yes). Those cells
-/// are deliberately not here; this is a decision-agreement gate, not a numeric one.
+/// are deliberately not here; this is a decision gate for the v3.15 ratio arm
+/// paired with Zenaom's rate guard, not a numeric PSNR parity gate.
 #[test]
-fn zenaom_trial_decision_matches_c_on_the_ratio_arm_cells() {
+fn zenaom_trial_ratio_arm_and_rate_guard_cells() {
     c::ref_init();
-    // Six of the eleven measured cells (one per size / patch / contrast corner); all
-    // eleven pass, the rest only add ~35 s of multi-pass encodes.
-    let arm_only = [
-        (256usize, 128usize, 64usize, 64usize, 25i32),
-        (256, 128, 64, 64, 50),
+    // Iso-rate winners at trial q=244 on libaom v3.15's `ratio_is_large_2` arm
+    // (pass 1 cuts trial bytes -2.9%..-16.9% with iso +0.54..+2.02 dB): BOTH C
+    // two-pass and Zenaom's rate-aware trial flip.
+    let rd_winners = [
+        (256usize, 128usize, 64usize, 64usize, 50i32),
         (256, 128, 80, 64, 35),
-        (256, 256, 64, 64, 25),
         (256, 256, 80, 64, 50),
+    ];
+    // Low-contrast `amp25` cells whose pass-1 trial at q=244 inflates trial
+    // bytes +9.6%..+24.7% for +0.13..+0.25 dB (iso -0.66..-1.66 dB under the
+    // empirical 6.0 dB/doubling compensation; full-encode results are mixed
+    // across CQs). C's rate-blind two-pass trial still flips; Zenaom's rate
+    // guard rejects them cleanly.
+    let rate_inflating = [
+        (256usize, 128usize, 64usize, 64usize, 25i32),
+        (256, 256, 64, 64, 25),
         (256, 256, 96, 64, 25),
     ];
-    // And a few where the trial genuinely declines (diff / ratio < 2, or below 0.1 dB):
+    // Cells where the trial genuinely declines (diff / ratio < 2, or below 0.1 dB):
     // both sides must say no, so the arm is not simply "always yes".
     let declines = [
         (256usize, 128usize, 64usize, 64usize, 15i32),
         (256, 256, 96, 64, 15),
     ];
-    for &(w, h, pw, ph, amp) in arm_only.iter().chain(declines.iter()) {
-        let expect = arm_only.contains(&(w, h, pw, ph, amp));
+    for &(w, h, pw, ph, amp) in rd_winners
+        .iter()
+        .chain(rate_inflating.iter())
+        .chain(declines.iter())
+    {
+        let expect_zen = rd_winners.contains(&(w, h, pw, ph, amp));
+        let expect_c = expect_zen || rate_inflating.contains(&(w, h, pw, ph, amp));
         let label = format!("{w}x{h} patch{pw}x{ph} amp{amp}");
         let (y, u, v) = planes_of(w, h, patched_sample_amp(w, h, pw, ph, amp));
         let mut cfg = cfg_for(w, h, 32, 0, KeyFrameMode::Zenaom);
@@ -405,14 +423,14 @@ fn zenaom_trial_decision_matches_c_on_the_ratio_arm_cells() {
             !header_sct(&exact),
             "{label}: LibaomExact must not run the trial"
         );
-        assert_eq!(header_sct(&zen), expect, "{label}: port trial decision");
+        assert_eq!(header_sct(&zen), expect_zen, "{label}: port trial decision");
         assert_eq!(
             header_sct(&c2),
-            expect,
+            expect_c,
             "{label}: C two-pass trial decision"
         );
         // Conformance of the flipped stream through the real C decoder.
-        if expect {
+        if expect_zen {
             let c_dec = c::ref_decode_av1_kf(&zen, w, h);
             let p_dec = aom_decode::frame::decode_frame_obus(&zen)
                 .unwrap_or_else(|e| panic!("{label}: port decode: {e}"));
@@ -423,4 +441,135 @@ fn zenaom_trial_decision_matches_c_on_the_ratio_arm_cells() {
             );
         }
     }
+}
+
+/// Small UI patch inside a larger photographic frame (`512x512` with `64x64`
+/// UI patch -> `palette_ratio = 0.0156`, below 2.5%): trial pass 1 strongly
+/// wins on both PSNR and bytes (`b0 ~ 343 -> b1 ~ 241`, `iso ~ +3.15 dB`), so
+/// the rate-aware guard must allow the flip (no artificial palette-ratio floor
+/// blocking C's `palette_ratio >= 0.0001` small-patch escape hatch).
+#[test]
+fn zenaom_rate_guard_preserves_small_patch_ui_win() {
+    c::ref_init();
+    let (w, h) = (512usize, 512usize);
+    let (y, u, v) = planes_of(w, h, patched_sample(w, h, 64, 64));
+    let mut cfg = cfg_for(w, h, 32, 3, KeyFrameMode::Zenaom);
+    cfg.screen_likelihood = Some(1.0);
+    let zen = port(&y, &u, &v, &cfg);
+    let exact = port(&y, &u, &v, &cfg_for(w, h, 32, 3, KeyFrameMode::LibaomExact));
+    assert!(
+        !header_sct(&exact),
+        "LibaomExact must stay detector-negative"
+    );
+    assert!(
+        header_sct(&zen),
+        "Zenaom rate guard must preserve small-patch UI win (palette_ratio=0.0156, iso>+3 dB)"
+    );
+    let c_dec = c::ref_decode_av1_kf(&zen, w, h);
+    let p_dec = aom_decode::frame::decode_frame_obus(&zen).expect("port decode");
+    assert_eq!(
+        (&p_dec.y, &p_dec.u, &p_dec.v),
+        (&c_dec.y, &c_dec.u, &c_dec.v)
+    );
+}
+
+/// Deterministic flat anti-aliased illustration: overlapping radially-shaded
+/// discs with soft anti-aliased boundaries on a solid canvas. Mirrors the
+/// real flat-illustration failure mode where C's rate-blind trial flips on
+/// ~1.6% palette usage while inflating trial bytes (`iso < 0`) and full-encode
+/// bytes (`cq=44`: `892 B -> 899 B` `+0.78%` for `+0.048 dB` at speed 0;
+/// `seed=19` at speed 4 with CDEF+LR: `cq=44` `+3.12%` bytes for `+0.13 dB`,
+/// `cq=54` `+2.04%` bytes for `+0.02 dB`).
+fn flat_aa_illustration_planes(n: usize, seed: u32) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
+    let mut s = seed.wrapping_mul(2_654_435_761) | 1;
+    let mut rnd = |m: u32| {
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        s % m
+    };
+    let mut img = vec![[240.0f64, 236.0, 220.0]; n * n];
+    for _ in 0..16 + (seed as usize % 8) {
+        let (cx, cy, r) = (
+            rnd(n as u32) as f64,
+            rnd(n as u32) as f64,
+            14.0 + rnd(n as u32 / 5) as f64,
+        );
+        let col = [rnd(256) as f64, rnd(256) as f64, rnd(256) as f64];
+        let soft = 1.5 + rnd(3) as f64;
+        for y in 0..n {
+            for x in 0..n {
+                let d = ((x as f64 - cx).powi(2) + (y as f64 - cy).powi(2)).sqrt();
+                let t = ((r - d) / soft + 0.5).clamp(0.0, 1.0);
+                if t > 0.0 {
+                    let sh = 1.0 - 0.08 * (d / r).min(1.0);
+                    let p = &mut img[y * n + x];
+                    for k in 0..3 {
+                        p[k] += (col[k] * sh - p[k]) * t;
+                    }
+                }
+            }
+        }
+    }
+    let ycc: Vec<[f64; 3]> = img
+        .iter()
+        .map(|p| {
+            let y = 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2];
+            [y, (p[2] - y) / 1.772 + 128.0, (p[0] - y) / 1.402 + 128.0]
+        })
+        .collect();
+    let y: Vec<u16> = ycc
+        .iter()
+        .map(|p| p[0].round().clamp(0.0, 255.0) as u16)
+        .collect();
+    let h = n / 2;
+    let sub = |k: usize| -> Vec<u16> {
+        (0..h * h)
+            .map(|i| {
+                let (r, c) = (i / h * 2, i % h * 2);
+                ((ycc[r * n + c][k]
+                    + ycc[r * n + c + 1][k]
+                    + ycc[(r + 1) * n + c][k]
+                    + ycc[(r + 1) * n + c + 1][k])
+                    / 4.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u16
+            })
+            .collect()
+    };
+    (y, sub(1), sub(2))
+}
+
+/// Regression guard for flat anti-aliased illustrations: C's rate-blind
+/// two-pass trial flips `allow_screen_content_tools` on when pass 1 inflates
+/// trial bytes (`b0=366 -> b1=376`, `iso=-0.0113 dB`), whereas `Zenaom`'s
+/// rate-aware guard rejects the flip and stays identical to `LibaomExact`.
+/// Note: this cell sits 0.06 dB below the `+0.05 dB` threshold (`366` vs `376`
+/// trial bytes), so unrelated search changes could shift its margin.
+#[test]
+fn zenaom_rate_guard_rejects_flat_aa_illustration_byte_inflation() {
+    c::ref_init();
+    let n = 256usize;
+    let (y, u, v) = flat_aa_illustration_planes(n, 20);
+    let exact = port(&y, &u, &v, &cfg_for(n, n, 44, 0, KeyFrameMode::LibaomExact));
+    let mut cfg = cfg_for(n, n, 44, 0, KeyFrameMode::Zenaom);
+    cfg.screen_likelihood = Some(1.0);
+    let zen = port(&y, &u, &v, &cfg);
+    let c2 = c_two_pass(&y, &u, &v, n, n, 44, 0);
+    assert!(
+        !header_sct(&exact),
+        "flat AA illustration must stay detector-negative under LibaomExact"
+    );
+    assert!(
+        header_sct(&c2),
+        "anti-vacuity: C's rate-blind two-pass trial must flip on this flat AA illustration"
+    );
+    assert!(
+        !header_sct(&zen),
+        "Zenaom's rate-aware guard must reject the byte-inflating flat AA illustration flip"
+    );
+    assert_eq!(
+        zen, exact,
+        "rejected trial must leave stream identical to LibaomExact"
+    );
 }

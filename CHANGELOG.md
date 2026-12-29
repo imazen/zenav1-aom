@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+- **`KeyFrameMode::Zenaom` rate-aware screen-content trial (`zenav1-aom-encode`):**
+  - Accumulate coded tile bytes during `scm_trial_run_pass` (zero extra compute) and require positive rate-compensated PSNR (`psnr_diff - 6.0 * log2(b1 / b0) >= 0.05 dB`) on top of libaom v3.15's PSNR margin in `scm_trial_determine`. Eliminates rate-inflating false flips on flat anti-aliased illustrations while preserving UI/text and small-patch wins. `KeyFrameMode::LibaomExact` is untouched and remains byte-identical to libaom one-pass.
+
 ### Added
 - **Dependency-injected perceptual RDO (`zenpsy` feature on `zenav1-aom-encode`):**
   - Added `aom_encode::psy_rdo` (`PsyRdoConfig`, `PsyRdoRequest`, `PsyRdoStats`, `PsyReconFormat`, `PsyRdoError`, `EncodedKeyFrameWithPsy`, `encode_key_frame_with_psy`) against `zenpsy-api 0.1.3`.

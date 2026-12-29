@@ -532,9 +532,13 @@ pub enum KeyFrameMode {
     /// cheap `FIXED_PARTITION`/`BLOCK_32X32` trial encodes at
     /// `q = max(q_orig, 244)` are compared by all-plane PSNR, and
     /// `allow_screen_content_tools` flips on when the tools-on pass wins
-    /// by C's own margin (`psnr_diff > 0.9 dB`, or
-    /// `psnr_diff / palette_ratio > 4` with `palette_ratio >= 1e-4`, or — libaom v3.15 —
-    /// `psnr_diff > 0.1 && palette_ratio >= 0.05 && psnr_diff / palette_ratio > 2`).
+    /// C's v3.15 PSNR margin (`psnr_diff > 0.9 dB`, or
+    /// `psnr_diff / palette_ratio > 4` with `palette_ratio >= 1e-4`, or
+    /// `psnr_diff > 0.1 && palette_ratio >= 0.05 && psnr_diff / palette_ratio > 2`)
+    /// **and** clears an empirical rate-compensated iso-rate guard using the
+    /// trial passes' coded tile bytes
+    /// (`psnr_diff - 6.0 * log2(bytes1 / bytes0) >= 0.05 dB`), preventing
+    /// rate-inflating false flips on flat anti-aliased illustrations.
     ///
     /// To keep the common photographic path from paying for two trial
     /// encodes it almost never needs, the trial is NOMINATED only when the
@@ -2495,7 +2499,7 @@ fn scm_trial_run_pass(
     q_trial: i32,
     trial_lossless: bool,
     deltaq: Option<crate::encode_sb::DeltaQFrameCtx<'_>>,
-) -> (u64, u64, u64, u64) {
+) -> (u64, u64, u64, u64, u64) {
     let cfg = inp.cfg;
     let tools = &cfg.tools;
     let quality = &cfg.quality;
@@ -2650,6 +2654,7 @@ fn scm_trial_run_pass(
     let mut recon_u = inp.src_u.to_vec();
     let mut recon_v = inp.src_v.to_vec();
     let mut palette_pixels = 0u64;
+    let mut trial_bytes = 0u64;
     for &(r0, c0, r1, c1, n_tr, n_tc) in inp.tile_grid {
         env.tile_row_start = r0;
         env.tile_col_start = c0;
@@ -2677,7 +2682,7 @@ fn scm_trial_run_pass(
             None,
         )
         .expect("the SCM trial carries no stop token");
-        let _ = scratch.done();
+        trial_bytes += scratch.done().len() as u64;
         let (sb_r0, sb_c0) = (r0 / inp.sb_mi, c0 / inp.sb_mi);
         for (i, tree) in t.iter().enumerate() {
             let sb_r = sb_r0 + i as i32 / n_tc;
@@ -2702,7 +2707,7 @@ fn scm_trial_run_pass(
             scm_plane_sse(inp.src_v, &recon_v, inp.stride, inp.enc_cw, inp.ch),
         )
     };
-    (sse_y, sse_u, sse_v, palette_pixels)
+    (sse_y, sse_u, sse_v, palette_pixels, trial_bytes)
 }
 
 /// `av1_determine_sc_tools_with_encoding` (encoder_utils.c:1220-1316), the
@@ -2710,10 +2715,12 @@ fn scm_trial_run_pass(
 /// `q = max(q_orig, 244)` (q_orig when the frame is coded-lossless —
 /// `is_lossless_requested`), pass 0 with screen-content tools off and pass 1
 /// on, then `screen_content_tools_determination`'s decision (:1161-1188):
-/// flip `allow_screen_content_tools` on when the trial shows a coding gain
-/// (`psnr_diff > 0.9` dB, or `psnr_diff / palette_ratio > 4` at
-/// `palette_ratio >= 0.0001`, or the v3.15 `ratio_is_large_2` arm), restoring
-/// every original detector flag on a negative decision. Callers gate on C's skip conditions
+/// flip `allow_screen_content_tools` on when the trial satisfies C's v3.15
+/// PSNR margin (`psnr_diff > 0.9` dB, or `psnr_diff / palette_ratio > 4` at
+/// `palette_ratio >= 0.0001`, or `ratio_is_large_2`) **and** clears the
+/// empirical rate-compensated guard (`psnr_diff - 6.0 * log2(b1 / b0) >= 0.05`
+/// dB using coded tile bytes from both trial passes), restoring every original
+/// detector flag on a negative decision. Callers gate on C's skip conditions
 /// (encoder_utils.c:1235-1237) plus the zenaom nomination; `sct` enters as
 /// the detector's decision and leaves as the FINAL decision the frame
 /// header/search then use.
@@ -2862,11 +2869,12 @@ fn scm_trial_determine(inp: &ScmTrialInputs<'_>, sct: &mut ScreenContentDecision
     });
     let mut palette_pixel_num = 0u64;
     let mut psnr = [0.0f64; 2];
+    let mut bytes = [0u64; 2];
     let peak = ((1i64 << inp.bd) - 1) as f64;
     let samples = (inp.enc_w * inp.h) as f64 + 2.0 * (inp.enc_cw * inp.ch) as f64;
     for pass in 0..2 {
         let trial_allow_sct = pass == 1;
-        let (sse_y, sse_u, sse_v, pal_px) = scm_trial_run_pass(
+        let (sse_y, sse_u, sse_v, pal_px, tbytes) = scm_trial_run_pass(
             inp,
             trial_allow_sct,
             &sf_trial,
@@ -2891,6 +2899,7 @@ fn scm_trial_determine(inp: &ScmTrialInputs<'_>, sct: &mut ScreenContentDecision
         // reset per `av1_encode_frame` (encodeframe.c:2769) — only the LAST
         // pass's count is live at the decision.
         palette_pixel_num = pal_px;
+        bytes[pass] = tbytes;
         psnr[pass] = scm_sse_to_psnr(samples, peak, (sse_y + sse_u + sse_v) as f64);
     }
     // `screen_content_tools_determination`'s pass-1 decision
@@ -2901,16 +2910,30 @@ fn scm_trial_determine(inp: &ScmTrialInputs<'_>, sct: &mut ScreenContentDecision
     // modest PSNR gain comes with a sizeable palette share.
     let ratio_is_large_2 =
         psnr_diff > 0.1 && palette_ratio >= 0.05 && psnr_diff / palette_ratio > 2.0;
-    let win = psnr_diff > 0.9
+    let c_psnr_win = psnr_diff > 0.9
         || (palette_ratio >= 0.0001 && psnr_diff / palette_ratio > 4.0)
         || ratio_is_large_2;
+    // Empirical rate-aware RD guard: C's trial discards coded tile bytes and
+    // flips solely on raw PSNR at q>=244. On flat anti-aliased illustrations,
+    // unquantized palette entries spend extra trial bytes for modest YUV MSE
+    // gain (negative iso-rate PSNR), regressing perceptual BD-rate. Compensate
+    // trial PSNR empirically by 6.0 dB per trial-byte doubling (fit on disjoint
+    // flat-illustration vs UI/text calibration images) and require >= +0.05 dB.
+    const SCM_TRIAL_ISO_RATE_DB_PER_DOUBLING: f64 = 6.0;
+    const SCM_TRIAL_MIN_ISO_PSNR_DIFF_DB: f64 = 0.05;
+    let byte_ratio = bytes[1].max(1) as f64 / bytes[0].max(1) as f64;
+    let iso_psnr_diff = psnr_diff - SCM_TRIAL_ISO_RATE_DB_PER_DOUBLING * byte_ratio.log2();
+    let win = c_psnr_win && iso_psnr_diff >= SCM_TRIAL_MIN_ISO_PSNR_DIFF_DB;
     if aom_dsp::trace_on!(aom_dsp::trace::Trace::SctTrial) {
         aom_dsp::trace_out!(
-            "[sct-trial] q={} psnr0={:.4} psnr1={:.4} diff={:.4} pal_px={} ratio={:.5} win={}",
+            "[sct-trial] q={} psnr0={:.4} psnr1={:.4} diff={:.4} b0={} b1={} iso={:.4} pal_px={} ratio={:.5} win={}",
             q_trial,
             psnr[0],
             psnr[1],
             psnr_diff,
+            bytes[0],
+            bytes[1],
+            iso_psnr_diff,
             palette_pixel_num,
             palette_ratio,
             win

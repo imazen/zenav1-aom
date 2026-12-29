@@ -288,6 +288,8 @@ worker; slack 1.34x (1024 s0) .. 3.21x (1x1).
 
 ### KB-67 — Encoder/mode split: `KeyFrameMode::{LibaomExact, Zenaom}` — the SCM trial lands as the first opt-in zenaom deviation, margin-gated — LANDED 2026-09-13
 
+**Update (rate-aware trial guard):** `scm_trial_run_pass` accumulates coded tile bytes (zero extra encode work) and `scm_trial_determine` requires `psnr_diff - 6.0 * log2(b1 / b0) >= 0.05 dB` on top of C's v3.15 PSNR margin, eliminating rate-inflating false flips on flat anti-aliased illustrations while keeping small-patch and UI/text wins. `LibaomExact` remains untouched and byte-identical to libaom one-pass.
+
 - **What changed.** KB-66 resolved the SCM trial as unreachable-in-envelope
   for libaom parity; the user then split behaviour into two explicit modes
   on `KeyFrameConfig`: `LibaomExact` (default — audited C behaviour, byte
@@ -320,8 +322,10 @@ worker; slack 1.34x (1024 s0) .. 3.21x (1x1).
   (`photo=124` of 128 blocks on the synthetic photo cell).
 - **Measured behaviour** (`zenaom_scm_trial.rs`, all asserted):
   `LibaomExact` byte-identical to C one-pass on every cell incl. cells the
-  trial would flip; `Zenaom` flips exactly the cells C's own two-pass trial
-  flips (decision agreement on the sweep — port `win=true` ⟺ C `win=1`),
+  trial would flip; `Zenaom` flips when the trial satisfies BOTH C's v3.15
+  PSNR margin AND the rate-aware iso-rate guard (rejecting rate-inflating
+  false flips such as flat anti-aliased illustrations where C's rate-blind
+  trial flips while keeping UI/text and small-patch wins), and
   flipped streams conformant through the real C decoder; on the 256x256
   cq32 s0 flip cell the zenaom stream was even byte-identical to C's
   `LAST_PASS` stream. Photo cells: gate stays shut, stream identical.
