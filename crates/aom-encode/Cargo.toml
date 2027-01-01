@@ -40,7 +40,7 @@ name = "aom_encode"
 # is `unsafe` inside the dependency (not in this crate).
 #
 # `smallvec` rather than `tinyvec`, MEASURED not assumed — see the record's A/B.
-smallvec = "1"
+smallvec = "2"
 # Consolidated DSP/entropy kernels (was: aom-transform/quant/txb/recon/entropy/
 # dist/intra/convolve/loopfilter/cdef — folded into aom-dsp per GitHub #2). The
 # reuse notes that lived here (subpel filter tables for aom_upsampled_pred;
@@ -118,7 +118,7 @@ zenavif-serialize = "0.2.0"
 # a DIFFERENT reason (a standalone multi-purpose extraction CLI, not a test
 # dependency) -- `zenavif-serialize` above is the precedent for taking a
 # zenavif-family crate as a direct dev-dependency here.
-zenavif-parse = "0.6.2"
+zenavif-parse = "0.7.1"
 
 # The consolidated harness reaches into this crate's internals, so it requires
 # the `__internals` feature. `internals_feature_guard` is deliberately NOT
