@@ -21,15 +21,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "almost-enough"
-version = "0.4.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2040cad221332dbe816267e6f2b55032f53a297ceb4d97f8e612df471aa6dbc"
-dependencies = [
- "enough",
-]
-
-[[package]]
 name = "anstyle"
 version = "1.0.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -741,9 +732,9 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "smallvec"
-version = "1.16.6"
+version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+checksum = "67e30a71d94fb456138fe66a47afec4a944113e0ae911e6f58237c089ed39915"
 
 [[package]]
 name = "spin"
@@ -1179,7 +1170,7 @@ dependencies = [
  "zenav1-aom-dsp",
  "zenav1-aom-encode",
  "zenav1-aom-sys-ref",
- "zenpixels 0.6.0",
+ "zenpixels",
 ]
 
 [[package]]
@@ -1219,9 +1210,9 @@ dependencies = [
  "zenav1-aom-sys-ref",
  "zenavif-parse",
  "zenavif-serialize",
- "zencodec 0.2.0",
+ "zencodec",
  "zencodec-testkit",
- "zenpixels 0.6.0",
+ "zenpixels",
  "zenpsy-api",
 ]
 
@@ -1239,9 +1230,9 @@ dependencies = [
 
 [[package]]
 name = "zenavif-parse"
-version = "0.6.2"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35ea3a5640719078e3d91e5feab60dd5d7cff3c34bf5c666925044745c58569d"
+checksum = "ced0e373875085d5a580b0bcfcdbcd0ca1b841a4ba40c5944084c824d52efd79"
 dependencies = [
  "arrayvec",
  "bitreader",
@@ -1250,14 +1241,15 @@ dependencies = [
  "fallible_collections",
  "leb128",
  "log",
- "zencodec 0.1.26",
+ "whereat",
+ "zencodec",
 ]
 
 [[package]]
 name = "zenavif-serialize"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18367bf89c3d3f767a791c43638faa660d797b9f175158287e675c2e7c0d8225"
+checksum = "efb1de8fceb15de878e3f7e5755d8c9d6a2276cbecc07f8a6e126df681d513ac"
 dependencies = [
  "arrayvec",
  "whereat",
@@ -1288,18 +1280,6 @@ dependencies = [
 
 [[package]]
 name = "zencodec"
-version = "0.1.26"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be4b0d4108a8f062c85090bf8d0e6dd00fea976ffacc0e4f3cb6b03284a75531"
-dependencies = [
- "almost-enough",
- "enough",
- "whereat",
- "zenpixels 0.2.16",
-]
-
-[[package]]
-name = "zencodec"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dab4e272f3da44a1570399832108007da33b25651b5ede25f52aaeb0cd4b8848"
@@ -1309,7 +1289,7 @@ dependencies = [
  "how-far",
  "spin",
  "whereat",
- "zenpixels 0.6.0",
+ "zenpixels",
 ]
 
 [[package]]
@@ -1320,8 +1300,8 @@ checksum = "6ef31d8edd15035b1fcf0d870854494c27589dea86f5d135dd4217c7f4186d45"
 dependencies = [
  "enough",
  "how-far",
- "zencodec 0.2.0",
- "zenpixels 0.6.0",
+ "zencodec",
+ "zenpixels",
 ]
 
 [[package]]
@@ -1334,10 +1314,10 @@ dependencies = [
  "how-far-along",
  "how-far-really",
  "whereat",
- "zencodec 0.2.0",
+ "zencodec",
  "zencodec-io",
  "zenmeta",
- "zenpixels 0.6.0",
+ "zenpixels",
 ]
 
 [[package]]
@@ -1356,18 +1336,8 @@ version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f48f9eb3cc5b843c3fdb6186e3fb06b4f08f602c94a7d6d5d1fff0c971afe0f7"
 dependencies = [
- "zencodec 0.2.0",
- "zenpixels 0.6.0",
-]
-
-[[package]]
-name = "zenpixels"
-version = "0.2.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5851fd39b312749a3c367a0cd3522bd95d43276cfa613e9c18df748447cef3a8"
-dependencies = [
- "bytemuck",
- "whereat",
+ "zencodec",
+ "zenpixels",
 ]
 
 [[package]]
@@ -1398,7 +1368,7 @@ dependencies = [
  "magetypes",
  "once_cell",
  "whereat",
- "zenpixels 0.6.0",
+ "zenpixels",
 ]
 
 [[package]]
@@ -1423,7 +1393,7 @@ dependencies = [
  "how-far",
  "magetypes",
  "whereat",
- "zenpixels 0.6.0",
+ "zenpixels",
  "zenpixels-convert",
 ]
 
