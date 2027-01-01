@@ -227,10 +227,11 @@ fn eval_primary_and_pool<P: WarmReference>(
     sb_px: usize,
     sb_cols: usize,
     sb_rows: usize,
-) -> Result<(f64, Vec<f64>, Vec<f64>), whereat::At<PsyRdoError>> {
+) -> Result<(f64, Vec<f64>, Vec<f64>, bool), whereat::At<PsyRdoError>> {
     let mut out_loss = 0.0f64;
     let mut b16 = vec![0.0f64; b16_cols * b16_rows];
     let mut sb = vec![0.0f64; sb_cols * sb_rows];
+    let mut is_perceptual_distance = false;
     prepared
         .with_evaluation(candidate, opts, &mut |eval| {
             out_loss = select_rdo_loss(*eval, score_key)?;
@@ -244,13 +245,13 @@ fn eval_primary_and_pool<P: WarmReference>(
                         .with_message("metric evaluation returned no spatial distortion map")
                 )
             })?;
-            pool_map_to_grids(
+            is_perceptual_distance = pool_map_to_grids(
                 &map, w, h, b16_cols, b16_rows, &mut b16, sb_px, sb_cols, sb_rows, &mut sb,
             )?;
             Ok(())
         })
         .map_err(metric_error)?;
-    Ok((out_loss, b16, sb))
+    Ok((out_loss, b16, sb, is_perceptual_distance))
 }
 
 fn eval_scalar<P: WarmReference>(
@@ -754,20 +755,21 @@ where
         cfg.bit_depth,
         cfg.color,
     );
-    let (mut cur_loss, mut cur_b16_d, mut cur_sb_d) = eval_primary_and_pool(
-        &mut prepared,
-        &cand_rgb.as_frame_view(),
-        base_opts,
-        req.config.score_key.as_deref(),
-        map_req,
-        w,
-        h,
-        b16_cols,
-        b16_rows,
-        sb_px,
-        sb_cols,
-        sb_rows,
-    )?;
+    let (mut cur_loss, mut cur_b16_d, mut cur_sb_d, is_perceptual_distance) =
+        eval_primary_and_pool(
+            &mut prepared,
+            &cand_rgb.as_frame_view(),
+            base_opts,
+            req.config.score_key.as_deref(),
+            map_req,
+            w,
+            h,
+            b16_cols,
+            b16_rows,
+            sb_px,
+            sb_cols,
+            sb_rows,
+        )?;
     let baseline_loss = cur_loss;
 
     let (mut cur_b16_mse, mut cur_sb_mse) = compute_b16_and_sb_mse(
@@ -819,6 +821,7 @@ where
                 &mut cur_rdmult,
                 &cur_b16_d,
                 &cur_b16_mse,
+                is_perceptual_distance,
                 step,
                 req.config.max_rdmult_factor,
                 rate_lambda_bias,
@@ -830,6 +833,7 @@ where
                 &mut cur_sb_q,
                 &cur_sb_d,
                 &cur_sb_mse,
+                is_perceptual_distance,
                 base_q_nominal,
                 cfg.bit_depth,
                 step,
@@ -884,7 +888,7 @@ where
             cfg.bit_depth,
             cfg.color,
         );
-        let (iter_loss, next_b16_d, next_sb_d) = eval_primary_and_pool(
+        let (iter_loss, next_b16_d, next_sb_d, _) = eval_primary_and_pool(
             &mut prepared,
             &cand_rgb.as_frame_view(),
             base_opts,

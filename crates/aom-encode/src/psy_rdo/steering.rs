@@ -1,7 +1,7 @@
 //! Tier-2 Lagrangian marginal sensitivity, bit-mass centering, and spatial map pooling.
 
 use aom_dsp::quant::av1_ac_quant_qtx;
-use zenpsy_api::{MapView, MetricError};
+use zenpsy_api::{MapView, MetricError, ScoreScale};
 
 /// Damping floor added to normalized block MSE in the Lagrangian marginal
 /// sensitivity ratio `d_norm / (m_norm + delta) * lam_norm`.
@@ -63,13 +63,18 @@ pub(super) fn compute_b16_and_sb_mse(
     (b16_sum, sb_sum)
 }
 
-/// Compute active-block Lagrangian marginal sensitivity
-/// `sens_i = (d_i / mean_d_act) / (m_i / mean_m_act + 0.05) * (lam_i / lam_geo)`
-/// plus active bit-mass weights `sqrt(m_i / mean_m_act)`.
+/// Compute active-block Lagrangian marginal sensitivity:
+/// - `LinearEnergy` / unspecified (`d ∝ amp²`, matching `MSE ∝ amp²`):
+///   `sens_i = (d_i / mean_d_act) / (m_i / mean_m_act + 0.05) * (lam_i / lam_geo)`
+/// - `PerceptualDistance` (`d ∝ amp¹`, matched against `RMSE = sqrt(MSE) ∝ amp¹`):
+///   `sens_i = (d_i / mean_d_act) / (sqrt(m_i / mean_m_act) + 0.05) * sqrt(lam_i / lam_geo)`
+///
+/// Also returns active bit-mass weights `sqrt(m_i / mean_m_act)`.
 fn compute_lagrangian_sensitivity(
     densities: &[f64],
     mses: &[f64],
     cur_lambdas: &[f64],
+    is_perceptual_distance: bool,
 ) -> (Vec<f64>, Vec<f64>, Vec<bool>) {
     let n = densities.len().min(mses.len()).min(cur_lambdas.len());
     let mut sens = vec![1.0f64; n];
@@ -122,7 +127,11 @@ fn compute_lagrangian_sensitivity(
         let d_norm = densities[i] / mean_d;
         let m_norm = mses[i] / mean_m;
         let lam_norm = cur_lambdas[i].clamp(0.05, 20.0) / geo_lam;
-        let s = (d_norm / (m_norm + SENSITIVITY_MSE_DELTA)) * lam_norm;
+        let s = if is_perceptual_distance {
+            (d_norm / (m_norm.sqrt() + SENSITIVITY_MSE_DELTA)) * lam_norm.sqrt()
+        } else {
+            (d_norm / (m_norm + SENSITIVITY_MSE_DELTA)) * lam_norm
+        };
         sens[i] = s.clamp(0.05, 20.0);
         weights[i] = m_norm.sqrt().max(1e-3);
     }
@@ -135,6 +144,7 @@ pub(super) fn update_rdmult_factors(
     factors: &mut [f64],
     densities: &[f64],
     mses: &[f64],
+    is_perceptual_distance: bool,
     strength: f64,
     max_factor: f64,
     rate_lambda_bias: f64,
@@ -143,7 +153,8 @@ pub(super) fn update_rdmult_factors(
     if n == 0 || strength <= 0.0 {
         return;
     }
-    let (sens, weights, active) = compute_lagrangian_sensitivity(densities, mses, factors);
+    let (sens, weights, active) =
+        compute_lagrangian_sensitivity(densities, mses, factors, is_perceptual_distance);
 
     // Center `ln(sens)` over active bit-mass so spatial redistribution is
     // zero-mean in active log-space before adding closed-loop rate bias.
@@ -201,6 +212,7 @@ pub(super) fn update_sb_qindexes(
     sb_q: &mut [i32],
     sb_d: &[f64],
     sb_mse: &[f64],
+    is_perceptual_distance: bool,
     base_q_nominal: i32,
     bd: u8,
     strength: f64,
@@ -221,7 +233,8 @@ pub(super) fn update_sb_qindexes(
             (qs / base_qstep).powi(2)
         })
         .collect();
-    let (sens, weights, active) = compute_lagrangian_sensitivity(sb_d, sb_mse, &cur_lams);
+    let (sens, weights, active) =
+        compute_lagrangian_sensitivity(sb_d, sb_mse, &cur_lams, is_perceptual_distance);
 
     let mut sum_w = 0.0f64;
     let mut sum_w_ln = 0.0f64;
@@ -313,7 +326,7 @@ pub(super) fn pool_map_to_grids(
     sb_cols: usize,
     sb_rows: usize,
     sb_out: &mut [f64],
-) -> Result<(), whereat::At<MetricError>> {
+) -> Result<bool, whereat::At<MetricError>> {
     b16_out.fill(0.0);
     sb_out.fill(0.0);
     let mut b16_w = vec![0.0f64; b16_cols * b16_rows];
@@ -379,5 +392,39 @@ pub(super) fn pool_map_to_grids(
             sb_out[i] /= sb_w[i];
         }
     }
-    Ok(())
+    Ok(map.spec.scale() == ScoreScale::PerceptualDistance)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_lagrangian_sensitivity;
+
+    #[test]
+    fn perceptual_distance_matches_rmse_dimensionally() {
+        // Two blocks with identical perceptual masking sensitivity S = 1 but 2x amplitude
+        // (4x MSE): m_norm = [0.4, 1.6] with SENSITIVITY_MSE_DELTA = 0.05.
+        let mses = [1.0, 4.0];
+        let lams = [1.0, 1.0];
+        let d_amp = [1.0, 2.0];
+        let (sens_pd, _, _) = compute_lagrangian_sensitivity(&d_amp, &mses, &lams, true);
+        let expect_pd = (0.4_f64.sqrt() + 0.05) / (0.4_f64.sqrt() + 0.025);
+        assert!(
+            ((sens_pd[1] / sens_pd[0]) - expect_pd).abs() < 1e-9,
+            "PerceptualDistance ratio mismatch: got {}, expected {expect_pd}",
+            sens_pd[1] / sens_pd[0]
+        );
+
+        let d_energy = [1.0, 4.0];
+        let (sens_en, _, _) = compute_lagrangian_sensitivity(&d_energy, &mses, &lams, false);
+        let expect_en = (1.6 / 1.65) / (0.4 / 0.45);
+        assert!(
+            ((sens_en[1] / sens_en[0]) - expect_en).abs() < 1e-9,
+            "LinearEnergy ratio mismatch: got {}, expected {expect_en}",
+            sens_en[1] / sens_en[0]
+        );
+
+        // Contrast: feeding amplitude-scaled d_amp into LinearEnergy drops ratio to ~0.545 (2x off).
+        let (sens_mismatch, _, _) = compute_lagrangian_sensitivity(&d_amp, &mses, &lams, false);
+        assert!(sens_mismatch[1] / sens_mismatch[0] < 0.6);
+    }
 }
